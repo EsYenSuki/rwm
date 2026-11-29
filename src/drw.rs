@@ -4,17 +4,18 @@
 //! canvas, no glyph rasterization and no GPU readback in this path.
 
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int};
+use std::ffi::{CString, c_char, c_int};
 use std::ptr;
 
 use image::imageops::{FilterType, resize};
 
 use x11::xft::{
     XftColor, XftColorAllocValue, XftColorFree, XftDraw, XftDrawChange, XftDrawCreate,
-    XftDrawDestroy, XftDrawSetClip, XftDrawSetClipRectangles, XftDrawStringUtf8,
+    XftDrawDestroy, XftDrawSetClip, XftDrawSetClipRectangles, XftDrawStringUtf8, XftFont,
+    XftFontOpenName, XftTextExtentsUtf8,
 };
 use x11::xlib::{self, Display, Drawable, GC, Pixmap, Visual, XImage, XRectangle, ZPixmap};
-use x11::xrender::{self, Picture, XLinearGradient, XPointFixed, XRenderColor};
+use x11::xrender::{self, Picture, XGlyphInfo, XLinearGradient, XPointFixed, XRenderColor};
 
 use crate::bar::{
     BORDERPX, CLIENT_ICON_LEFT_PAD, CLIENT_ICON_SPACING, CLOCKPAD, CLRBORDER, HORIZPADBAR,
@@ -42,6 +43,103 @@ fn color_key(c: [f32; 4]) -> u32 {
         | u32::from((c[2].clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
+/// Supersampling factor for the battery raster. The shapes are tiny, so 8×8
+/// samples per pixel gives smooth edges at a negligible cost (and the result
+/// is cached between state changes).
+const BATTERY_AA: usize = 8;
+
+/// Signed distance to a rounded rectangle: negative inside, zero on the edge.
+fn rounded_rect_distance(x: f64, y: f64, cx: f64, cy: f64, hw: f64, hh: f64, r: f64) -> f64 {
+    let qx = (x - cx).abs() - (hw - r);
+    let qy = (y - cy).abs() - (hh - r);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+/// The terminal is the right half of a circle, with a 1-unit gap after the
+/// rectangle: centre (46, 12.5), radius 5 in 51×25 space. It ends exactly at
+/// the right edge of the gauge.
+fn battery_nub_inside(x: f64, y: f64) -> bool {
+    x >= 46.0 && (x - 46.0).hypot(y - 12.5) <= 5.0
+}
+
+fn point_in_polygon(x: f64, y: f64, pts: &[(f64, f64)]) -> bool {
+    let mut inside = false;
+    for i in 0..pts.len() {
+        let (x1, y1) = pts[i];
+        let (x2, y2) = pts[(i + 1) % pts.len()];
+        if (y1 > y) != (y2 > y) && x < (x2 - x1) * (y - y1) / (y2 - y1) + x1 {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// Rasterize the battery body, level, terminal and bolt into premultiplied
+/// 0xAARRGGBB pixels. Coverage comes from supersampling, so corners and the
+/// semicircular terminal are antialiased without any font glyphs.
+fn battery_pixels(
+    gauge: crate::status::BatteryGauge,
+    w: u32,
+    h: u32,
+    fg: [f32; 4],
+    bg: [f32; 4],
+    bolt_x: f64,
+) -> Vec<u32> {
+    let percent = gauge.percent.clamp(0, 100) as f64;
+    let fill_x = 44.0 * percent / 100.0;
+    let nub_alpha = 0.5 + 0.5 * percent / 100.0;
+    let bolt = [
+        (bolt_x + 5.5, 5.5),
+        (bolt_x, 13.0),
+        (bolt_x + 10.5, 13.0),
+        (bolt_x + 3.5, 19.5),
+    ];
+    let inv_samples = 1.0 / (BATTERY_AA * BATTERY_AA) as f64;
+    let mut pixels = Vec::with_capacity((w * h) as usize);
+
+    for sy in 0..h {
+        for sx in 0..w {
+            let (mut body, mut fill, mut nub, mut bolt_hits) = (0usize, 0usize, 0usize, 0usize);
+            for sub_y in 0..BATTERY_AA {
+                let py = (sy as f64 + (sub_y as f64 + 0.5) / BATTERY_AA as f64) * 25.0 / h as f64;
+                for sub_x in 0..BATTERY_AA {
+                    let px =
+                        (sx as f64 + (sub_x as f64 + 0.5) / BATTERY_AA as f64) * 51.0 / w as f64;
+                    if rounded_rect_distance(px, py, 23.0, 12.5, 22.0, 12.5, 8.0) <= 0.0 {
+                        body += 1;
+                        if px <= fill_x {
+                            fill += 1;
+                        }
+                    }
+                    if battery_nub_inside(px, py) {
+                        nub += 1;
+                    }
+                    if gauge.charging && point_in_polygon(px, py, &bolt) {
+                        bolt_hits += 1;
+                    }
+                }
+            }
+            // Layers share the fg color, so their alpha composes directly.
+            let a_body = 0.5 * body as f64 * inv_samples;
+            let a_fill = fill as f64 * inv_samples;
+            let a_nub = nub_alpha * nub as f64 * inv_samples;
+            let a_fg = 1.0 - (1.0 - a_fill) * (1.0 - a_body) * (1.0 - a_nub);
+            let a_bolt = bolt_hits as f64 * inv_samples;
+            let alpha = a_fg * (1.0 - a_bolt) + a_bolt;
+            // Keep premultiplied channels: XRender's ARGB32 format expects them.
+            let light = a_fg * (1.0 - a_bolt);
+            let r = fg[0] as f64 * light + bg[0] as f64 * a_bolt;
+            let g = fg[1] as f64 * light + bg[1] as f64 * a_bolt;
+            let b = fg[2] as f64 * light + bg[2] as f64 * a_bolt;
+            let byte = |v: f64| -> u32 { (v.clamp(0.0, 1.0) * 255.0).round() as u32 };
+            pixels.push(
+                byte(alpha) << 24 | byte(r) << 16 | byte(g) << 8 | byte(b),
+            );
+        }
+    }
+    pixels
+}
+
 /// Cached artwork picture: `XRenderComposite` uses it directly, so a new cover
 /// only uploads pixels when the artwork (or the panel size) actually changes.
 /// Holding the `Arc` keeps its address reserved, so a later cover cannot reuse
@@ -64,6 +162,24 @@ struct CachedClientIcon {
     picture: Picture,
 }
 
+/// The battery raster only changes with its state, colors and bar height.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BatteryKey {
+    percent: i32,
+    charging: bool,
+    bolt_x: i32,
+    fg: u32,
+    bg: u32,
+    w: u32,
+    h: u32,
+}
+
+struct CachedBattery {
+    key: BatteryKey,
+    pixmap: Pixmap,
+    picture: Picture,
+}
+
 /// The drawing context: one display, one offscreen drawable, one GC, one Xft
 /// drawable and one XRender picture, exactly like C's `Drw`.
 pub struct Drw {
@@ -82,6 +198,8 @@ pub struct Drw {
     colors: HashMap<u32, XftColor>,
     artwork: Option<CachedArtwork>,
     client_icon: Option<CachedClientIcon>,
+    battery: Option<CachedBattery>,
+    battery_font: *mut XftFont,
 }
 
 impl Drw {
@@ -130,6 +248,8 @@ impl Drw {
                 colors: HashMap::new(),
                 artwork: None,
                 client_icon: None,
+                battery: None,
+                battery_font: ptr::null_mut(),
             })
         }
     }
@@ -796,6 +916,12 @@ impl Drw {
         let mut x = HORIZPADBAR / 2;
         for run in runs {
             let fg = col(run.fg);
+            if let Some(gauge) = run.battery {
+                let w = crate::status::battery_width(h);
+                self.battery(m, x, y, h, gauge, fg, col(run.bg));
+                x += w;
+                continue;
+            }
             if run.scroll {
                 self.scroll_text(m, x, y, h, &run.text, fg, progress, scroll);
                 x += (m.text_width(&run.text) + 2 * MPRIS_SCROLL_PAD).clamp(1, MPRIS_WIDTH);
@@ -814,6 +940,161 @@ impl Drw {
                 x += tw;
             }
         }
+    }
+
+    /// Small font used only for the gauge's numeric label, so the digits fit
+    /// the smaller rectangle. Loaded once and reused like the other Xft fonts.
+    fn battery_digits_font(&mut self) -> *mut XftFont {
+        if self.battery_font.is_null() {
+            let name = CString::new("Iosevka Medium:style:medium:size=9").unwrap_or_default();
+            unsafe {
+                self.battery_font = XftFontOpenName(self.dpy, self.screen, name.as_ptr());
+            }
+        }
+        self.battery_font
+    }
+
+    fn battery_label_width(&mut self, label: &str) -> i32 {
+        let font = self.battery_digits_font();
+        if font.is_null() {
+            return 0;
+        }
+        let mut ext: XGlyphInfo = unsafe { std::mem::zeroed() };
+        unsafe {
+            XftTextExtentsUtf8(
+                self.dpy,
+                font,
+                label.as_ptr(),
+                label.len() as c_int,
+                &mut ext,
+            );
+        }
+        ext.xOff as i32
+    }
+
+    /// Draws the digits with the small font; falls back to the bar font only
+    /// if the font could not be loaded.
+    fn battery_label(&mut self, m: &Metrics, x: i32, y: i32, h: i32, label: &str, color: [f32; 4]) {
+        let font = self.battery_digits_font();
+        if font.is_null() {
+            self.text_transparent(m, x, y, m.text_width(label), h, 0, label, color);
+            return;
+        }
+        let clr = self.color(color);
+        let baseline = unsafe { y + (h - (*font).height) / 2 + (*font).ascent };
+        unsafe {
+            XftDrawStringUtf8(
+                self.xft_draw,
+                &clr,
+                font,
+                x,
+                baseline,
+                label.as_ptr(),
+                label.len() as c_int,
+            );
+        }
+    }
+
+    /// Paints an antialiased battery gauge: rounded body, level fill,
+    /// semicircular terminal, percentage and an optional charge bolt. The
+    /// raster is cached as an XRender picture and only rebuilt on state change.
+    #[allow(clippy::too_many_arguments)]
+    fn battery(
+        &mut self,
+        m: &Metrics,
+        x: i32,
+        y: i32,
+        h: i32,
+        gauge: crate::status::BatteryGauge,
+        fg: [f32; 4],
+        bg: [f32; 4],
+    ) {
+        let bh = crate::status::battery_height(h);
+        let by = y + (h - bh) / 2;
+        let w = crate::status::battery_width(h);
+        let percent = gauge.percent.clamp(0, 100);
+        let body_x = x + (w / 51).max(1);
+        let body_w = (w * 44) / 51;
+
+        // Center the number, or the bolt + number as one group, in the body.
+        let label = percent.to_string();
+        let label_w = self.battery_label_width(&label);
+        let bolt_w = (body_w * 11 / 44).max(3);
+        let group_w = if gauge.charging {
+            bolt_w + label_w
+        } else {
+            label_w
+        };
+        // With a bolt, nudge the whole group one pixel left; without one the
+        // digits stay exactly centered in the rectangle.
+        let center_pad = (body_w - group_w).max(0) / 2;
+        let group_x = body_x + center_pad.saturating_sub(if gauge.charging { 1 } else { 0 });
+        let bolt_px = if gauge.charging { group_x } else { body_x };
+        let bolt_x = 1.0 + (bolt_px - x) as f64 * 44.0 / body_w as f64;
+        let label_x = group_x + if gauge.charging { bolt_w } else { 0 };
+        let fill_w = body_w * percent / 100;
+
+        let key = BatteryKey {
+            percent,
+            charging: gauge.charging,
+            bolt_x: bolt_x.round() as i32,
+            fg: color_key(fg),
+            bg: color_key(bg),
+            w: w as u32,
+            h: bh as u32,
+        };
+        let cached = self
+            .battery
+            .as_ref()
+            .filter(|cached| cached.key == key)
+            .map(|cached| cached.picture);
+        let picture = if let Some(picture) = cached {
+            picture
+        } else {
+            let pixels = battery_pixels(gauge, w as u32, bh as u32, fg, bg, bolt_x);
+            match self.argb_picture(&pixels, w as u32, bh as u32) {
+                Some((pixmap, picture)) => {
+                    if let Some(old) = self.battery.take() {
+                        unsafe {
+                            if old.picture != 0 {
+                                xrender::XRenderFreePicture(self.dpy, old.picture);
+                            }
+                            xlib::XFreePixmap(self.dpy, old.pixmap);
+                        }
+                    }
+                    self.battery = Some(CachedBattery { key, pixmap, picture });
+                    picture
+                }
+                None => 0,
+            }
+        };
+
+        if picture != 0 {
+            self.pic(x, by, w as u32, bh as u32, picture);
+        } else {
+            // Without XRender still show the state, just without smooth edges.
+            self.rect(body_x, by, body_w, bh, fg);
+            self.rect(body_x, by, fill_w, bh, fg);
+            self.rect(
+                body_x + body_w + 1,
+                by + bh / 3,
+                w - body_w - 1,
+                bh / 3,
+                fg,
+            );
+        }
+
+        // Dark digits over the filled part, light ones over the empty part, so
+        // the number stays readable at every charge level.
+        if fill_w > 0 {
+            self.set_clip(body_x, by, fill_w, bh);
+            self.battery_label(m, label_x, by, bh, &label, bg);
+        }
+        if fill_w < body_w {
+            self.set_clip(body_x + fill_w, by, body_w - fill_w, bh);
+            self.battery_label(m, label_x, by, bh, &label, col(0xf8f8f2));
+        }
+        self.clear_clip();
     }
 
     /// The center clock, anchored in the middle of the window like dwm.
@@ -1088,18 +1369,38 @@ impl Drw {
     }
 }
 
-/// Cover-fit the artwork into the panel: centre-crop the source to the panel's
-/// aspect, then scale once with Lanczos3. The artwork arrives at its native
-/// resolution, so this is the only resampling step and a small cover never
-/// gets blown up twice.
+/// Wrap an RGBA byte slice as an `image` buffer without copying the pixels.
+fn rgba_image(pixels: &[u8], w: u32, h: u32) -> image::RgbaImage {
+    image::RgbaImage::from_fn(w, h, |x, y| {
+        let i = (y * w + x) as usize * 4;
+        image::Rgba([pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]])
+    })
+}
+
+/// Cover-fit the artwork into the panel. Covers narrower than the panel are
+/// first enlarged to the panel width with Lanczos3, preserving their aspect,
+/// so a low-resolution thumbnail fills the field instead of being sampled as
+/// a tiny centre strip. The crop then matches the panel aspect before the
+/// final resize.
 fn cover_pixels(art: &crate::mpris::Artwork, w: u32, h: u32) -> Option<Vec<u32>> {
-    let (sw, sh) = (art.width as u32, art.height as u32);
+    let (mut sw, mut sh) = (art.width as u32, art.height as u32);
     if sw == 0 || sh == 0 || w == 0 || h == 0 {
         return None;
     }
     if art.rgba.len() < sw as usize * sh as usize * 4 {
         return None;
     }
+    let upscaled;
+    let pixels: &[u8] = if sw < w {
+        let scale = w as f64 / sw as f64;
+        let new_h = (sh as f64 * scale).round().max(1.0) as u32;
+        let source = rgba_image(&art.rgba, sw, sh);
+        upscaled = resize(&source, w, new_h, FilterType::Lanczos3).into_raw();
+        (sw, sh) = (w, new_h);
+        &upscaled
+    } else {
+        &art.rgba
+    };
     let aspect = w as f64 / h as f64;
     let (cw, ch) = if sw as f64 > sh as f64 * aspect {
         (((sh as f64 * aspect).round() as u32).clamp(1, sw), sh)
@@ -1109,12 +1410,7 @@ fn cover_pixels(art: &crate::mpris::Artwork, w: u32, h: u32) -> Option<Vec<u32>>
     let (x0, y0) = ((sw - cw) / 2, (sh - ch) / 2);
     let cropped = image::RgbaImage::from_fn(cw, ch, |x, y| {
         let i = ((y + y0) * sw + x + x0) as usize * 4;
-        image::Rgba([
-            art.rgba[i],
-            art.rgba[i + 1],
-            art.rgba[i + 2],
-            art.rgba[i + 3],
-        ])
+        image::Rgba([pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]])
     });
     let scaled = if cw == w && ch == h {
         cropped
@@ -1152,6 +1448,15 @@ impl Drop for Drw {
                 }
                 xlib::XFreePixmap(self.dpy, icon.pixmap);
             }
+            if let Some(battery) = self.battery.take() {
+                if battery.picture != 0 {
+                    xrender::XRenderFreePicture(self.dpy, battery.picture);
+                }
+                xlib::XFreePixmap(self.dpy, battery.pixmap);
+            }
+            if !self.battery_font.is_null() {
+                x11::xft::XftFontClose(self.dpy, self.battery_font);
+            }
             if self.picture != 0 {
                 xrender::XRenderFreePicture(self.dpy, self.picture);
             }
@@ -1177,6 +1482,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn battery_pixels_antialias_corners_and_fill_boundary() {
+        let fg = col(0x96cdfb);
+        let bg = col(0x1e1d2d);
+        let pixels = battery_pixels(
+            crate::status::BatteryGauge {
+                percent: 50,
+                charging: false,
+            },
+            51,
+            25,
+            fg,
+            bg,
+            8.0,
+        );
+        let alpha = |x: usize, y: usize| -> u32 { pixels[y * 51 + x] >> 24 };
+        assert_eq!(alpha(10, 12), 255); // filled part
+        assert_eq!(alpha(35, 12), 128); // unfilled half at 0.5 opacity
+        let corner = alpha(7, 0);
+        assert!(corner > 0 && corner < 255, "corner should be smooth, got {corner}");
+    }
+
+    #[test]
+    fn battery_nub_is_a_right_semicircle() {
+        assert!(battery_nub_inside(48.5, 12.5)); // near the centre line
+        assert!(!battery_nub_inside(48.5, 4.5)); // outside the circle above
+        assert!(!battery_nub_inside(44.5, 12.5)); // left of the body edge
+    }
+
+    #[test]
     fn cover_pixels_scales_native_art_once_to_panel_size() {
         let mut rgba = Vec::with_capacity(336 * 188 * 4);
         for _ in 0..336 * 188 {
@@ -1190,6 +1524,22 @@ mod tests {
         let pixels = cover_pixels(&art, 600, 60).expect("cover pixels");
         assert_eq!(pixels.len(), 600 * 60);
         assert!(pixels.iter().all(|&p| p == 0xff28_5078));
+    }
+
+    #[test]
+    fn cover_pixels_upscales_low_res_cover_to_panel_width() {
+        let mut rgba = Vec::with_capacity(64 * 64 * 4);
+        for _ in 0..64 * 64 {
+            rgba.extend_from_slice(&[200, 100, 50, 255]);
+        }
+        let art = crate::mpris::Artwork {
+            rgba,
+            width: 64,
+            height: 64,
+        };
+        let pixels = cover_pixels(&art, 394, 76).expect("cover pixels");
+        assert_eq!(pixels.len(), 394 * 76);
+        assert!(pixels.iter().all(|&p| p == 0xffc8_6432));
     }
 
     #[test]

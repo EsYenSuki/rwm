@@ -18,6 +18,28 @@ pub enum StatusToken {
     Rect(i32, i32, u32, u32),
 }
 
+/// Battery state for the drawn gauge. The icon is geometry, not a font glyph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatteryGauge {
+    pub percent: i32,
+    pub charging: bool,
+}
+
+/// Reference size of the drawn battery, used to scale it to the bar height.
+const BATTERY_REF_W: i32 = 51;
+const BATTERY_REF_H: i32 = 25;
+
+/// The gauge is deliberately smaller than the bar's full content height.
+pub fn battery_height(content_h: i32) -> i32 {
+    ((content_h * 9) / 10).clamp(12, 24)
+}
+
+/// Width of the drawn gauge for a given bar content height. Both the painter
+/// and the bar geometry use this so the reserved space matches the pixels.
+pub fn battery_width(content_h: i32) -> i32 {
+    (battery_height(content_h) * BATTERY_REF_W) / BATTERY_REF_H
+}
+
 /// One painted run of the status bar: a string and the two colors it is drawn
 /// with. Layout and color decisions live in `Status::runs`, so the renderer
 /// never has to interpret markup characters to know what to draw.
@@ -28,6 +50,8 @@ pub struct StatusRun {
     pub bg: u32,
     /// Draw with the animated, clipped scroll field instead of plain text.
     pub scroll: bool,
+    /// When set, draw a battery gauge instead of `text`.
+    pub battery: Option<BatteryGauge>,
 }
 
 /// The top-right bar's state as typed values. Icons are derived from the
@@ -39,8 +63,8 @@ pub struct Status {
     pub custom: Option<String>,
     /// Scrolling title while a player is playing, empty otherwise.
     pub playing: Option<String>,
-    pub battery_icon: &'static str,
     pub battery_percent: i32,
+    pub battery_charging: bool,
     pub cpu_percent: f32,
     pub mem_icon: &'static str,
     pub mem_text: String,
@@ -59,8 +83,8 @@ impl Status {
         format!(
             "{}:{}:{}:{}:{}:{}:{}:{}:{}",
             self.playing.as_deref().unwrap_or(""),
-            self.battery_icon,
             self.battery_percent,
+            self.battery_charging,
             self.cpu_percent,
             self.mem_icon,
             self.mem_text,
@@ -93,78 +117,104 @@ impl Status {
                     fg: SAV,
                     bg: DIM,
                     scroll: false,
+                    battery: None,
                 },
                 StatusRun {
                     text: " ".into(),
                     fg: SAV,
                     bg: DIM,
                     scroll: false,
+                    battery: None,
                 },
                 StatusRun {
                     text: " ".into(),
                     fg: DIM,
                     bg: DIM,
                     scroll: false,
+                    battery: None,
                 },
                 StatusRun {
                     text: " 󰎆".into(),
                     fg: DIM,
                     bg: PLAY_BG,
                     scroll: false,
+                    battery: None,
                 },
                 StatusRun {
                     text: format!(" {playing}"),
                     fg: DIM,
                     bg: PLAY_BG,
                     scroll: true,
+                    battery: None,
                 },
                 StatusRun {
                     text: " ".into(),
                     fg: mem_fg,
                     bg: DIM,
                     scroll: false,
+                    battery: None,
                 },
                 StatusRun {
                     text: format!(" {}", self.mem_icon),
                     fg: mem_fg,
                     bg: WIFI_BG,
                     scroll: false,
+                    battery: None,
                 },
                 StatusRun {
                     text: " ".into(),
                     fg: mem_fg,
                     bg: WIFI_BG,
                     scroll: false,
+                    battery: None,
                 },
                 StatusRun {
                     text: " ".into(),
                     fg: DIM,
                     bg: DIM,
                     scroll: false,
+                    battery: None,
                 },
                 StatusRun {
                     text: format!(" {}", self.wifi_icon),
                     fg: DIM,
                     bg: WIFI_BG,
                     scroll: false,
+                    battery: None,
                 },
+                // Trailing padding keeps the WiFi background the same shape as
+                // the memory cell's background.
+                StatusRun {
+                    text: " ".into(),
+                    fg: VAL,
+                    bg: WIFI_BG,
+                    scroll: false,
+                    battery: None,
+                },
+                // Single gap between the WiFi cell and the battery gauge.
                 StatusRun {
                     text: " ".into(),
                     fg: DIM,
-                    bg: WIFI_BG,
+                    bg: DIM,
                     scroll: false,
+                    battery: None,
                 },
                 StatusRun {
-                    text: format!(" {}", self.battery_icon),
+                    text: String::new(),
                     fg: BAT,
                     bg: DIM,
                     scroll: false,
+                    battery: Some(BatteryGauge {
+                        percent: self.battery_percent,
+                        charging: self.battery_charging,
+                    }),
                 },
                 StatusRun {
                     text: " ".into(),
                     fg: BAT,
                     bg: DIM,
                     scroll: false,
+                    battery: None,
                 },
             ];
             return runs;
@@ -176,96 +226,109 @@ impl Status {
                 fg: SAV,
                 bg: DIM,
                 scroll: false,
-            },
-            StatusRun {
-                text: self.battery_icon.into(),
-                fg: BAT,
-                bg: DIM,
-                scroll: false,
-            },
-            StatusRun {
-                text: format!(" {}%", self.battery_percent),
-                fg: BAT,
-                bg: DIM,
-                scroll: false,
-            },
-            StatusRun {
-                text: " ".into(),
-                fg: DIM,
-                bg: DIM,
-                scroll: false,
+                battery: None,
             },
             StatusRun {
                 text: " ".into(),
                 fg: DIM,
                 bg: CPU_BG,
                 scroll: false,
+                battery: None,
             },
             StatusRun {
                 text: " ".into(),
                 fg: VAL,
                 bg: CPU_BG,
                 scroll: false,
+                battery: None,
             },
             StatusRun {
                 text: format!(" {:>4.1}% ", self.cpu_percent),
                 fg: VAL,
                 bg: VAL_BG,
                 scroll: false,
+                battery: None,
             },
             StatusRun {
                 text: " ".into(),
                 fg: mem_fg,
                 bg: DIM,
                 scroll: false,
+                battery: None,
             },
             StatusRun {
                 text: format!(" {}", self.mem_icon),
                 fg: mem_fg,
                 bg: CPU_BG,
                 scroll: false,
+                battery: None,
             },
             StatusRun {
                 text: " ".into(),
                 fg: VAL,
                 bg: CPU_BG,
                 scroll: false,
+                battery: None,
             },
             StatusRun {
                 text: format!(" {} ", self.mem_text),
                 fg: VAL,
                 bg: VAL_BG,
                 scroll: false,
+                battery: None,
             },
             StatusRun {
                 text: " ".into(),
                 fg: DIM,
                 bg: DIM,
                 scroll: false,
+                battery: None,
             },
             StatusRun {
                 text: format!(" {}", self.wifi_icon),
                 fg: DIM,
                 bg: WIFI_BG,
                 scroll: false,
+                battery: None,
             },
             StatusRun {
                 text: " ".into(),
                 fg: VAL,
                 bg: WIFI_BG,
                 scroll: false,
+                battery: None,
             },
             StatusRun {
                 text: format!(" {} ", self.wifi_text),
                 fg: VAL,
                 bg: VAL_BG,
                 scroll: false,
+                battery: None,
             },
+            // One gap after the WiFi cell, as in MPRIS mode.
             StatusRun {
                 text: " ".into(),
                 fg: NORM,
                 bg: DIM,
                 scroll: false,
+                battery: None,
+            },
+            StatusRun {
+                text: String::new(),
+                fg: BAT,
+                bg: DIM,
+                scroll: false,
+                battery: Some(BatteryGauge {
+                    percent: self.battery_percent,
+                    charging: self.battery_charging,
+                }),
+            },
+            StatusRun {
+                text: " ".into(),
+                fg: BAT,
+                bg: DIM,
+                scroll: false,
+                battery: None,
             },
         ]
     }
@@ -454,8 +517,8 @@ impl StatusSampler {
             cached_status: Status {
                 custom: None,
                 playing: None,
-                battery_icon: "󰁹",
                 battery_percent: 100,
+                battery_charging: false,
                 cpu_percent: 0.0,
                 mem_icon: "󰾆",
                 mem_text: "0Mi".into(),
@@ -490,8 +553,8 @@ impl StatusSampler {
             return Status {
                 custom: Some(custom.clone()),
                 playing: None,
-                battery_icon: "",
                 battery_percent: 0,
+                battery_charging: false,
                 cpu_percent: 0.0,
                 mem_icon: "",
                 mem_text: String::new(),
@@ -548,18 +611,6 @@ impl StatusSampler {
         let (cap, charging) = Self::read_battery();
         let (wifi_ok, ssid, wicon) = self.get_wifi();
 
-        let battery_icon = if charging {
-            "󰂄"
-        } else if cap >= 90 {
-            "󰁹"
-        } else if cap >= 50 {
-            "󰁿"
-        } else if cap >= 20 {
-            "󰁼"
-        } else {
-            "󰁺"
-        };
-
         let mem_icon = if mem_percent < 40 {
             "󰾆"
         } else if mem_percent < 80 {
@@ -571,8 +622,8 @@ impl StatusSampler {
         Status {
             custom: None,
             playing: mpris_player.map(|player| player.scroll_text()),
-            battery_icon,
             battery_percent: cap,
+            battery_charging: charging,
             cpu_percent: cpu,
             mem_icon,
             mem_text,
@@ -942,6 +993,14 @@ mod tests {
             runs.iter()
                 .any(|run| run.text == " 󰎆" && run.bg == 0xb8e9b4)
         );
+        let battery_index = runs
+            .iter()
+            .position(|run| run.battery.is_some())
+            .expect("battery run");
+        assert_eq!(runs[battery_index - 1].text, " ");
+        assert_eq!(runs[battery_index - 1].bg, 0x1e1d2d);
+        assert_eq!(runs[battery_index - 2].text, " ");
+        assert_eq!(runs[battery_index - 2].bg, 0x96cdfb);
     }
 
     #[test]
@@ -981,10 +1040,11 @@ mod tests {
             runs.iter()
                 .any(|run| run.text == " " && run.bg == 0xa6e3a1)
         );
-        assert!(
-            runs.iter()
-                .any(|run| run.fg == 0x96cdfb && run.text.contains('%'))
-        );
+        assert!(runs.iter().any(|run| run.fg == 0x96cdfb
+            && run.battery == Some(BatteryGauge {
+                percent: status.battery_percent,
+                charging: status.battery_charging,
+            })));
     }
 
     #[test]
@@ -1003,8 +1063,8 @@ mod tests {
         let status = Status {
             custom: None,
             playing: None,
-            battery_icon: "󰁹",
             battery_percent: 85,
+            battery_charging: false,
             cpu_percent: 12.3,
             mem_icon: "󰾆",
             mem_text: "3.2Gi".into(),
@@ -1017,13 +1077,47 @@ mod tests {
         assert_eq!(
             texts,
             [
-                "  ", "󰁹", " 85%", " ", " ", " ", " 12.3% ", " ", " 󰾆", " ", " 3.2Gi ", " ", " 󰤨",
-                " ", " MyWiFi ", " ",
+                "  ", " ", " ", " 12.3% ", " ", " 󰾆", " ", " 3.2Gi ", " ", " 󰤨", " ",
+                " MyWiFi ", " ", "", " ",
             ]
         );
-        assert_eq!(runs[4].bg, 0xa6e3a1);
-        assert_eq!(runs[6].bg, 0x282737);
-        assert_eq!(runs[9].bg, 0xa6e3a1);
-        assert_eq!(runs[12].bg, 0x96cdfb);
+        assert_eq!(
+            runs[13].battery,
+            Some(BatteryGauge {
+                percent: 85,
+                charging: false
+            })
+        );
+        assert_eq!(runs[13].fg, 0x96cdfb);
+        assert_eq!(runs[1].bg, 0xa6e3a1);
+        assert_eq!(runs[3].bg, 0x282737);
+        assert_eq!(runs[5].bg, 0xa6e3a1);
+        assert_eq!(runs[9].bg, 0x96cdfb);
+    }
+
+    #[test]
+    fn test_battery_gauge_scales_with_bar_height() {
+        assert_eq!(battery_width(21), 36);
+        assert!(battery_width(16) < battery_width(21));
+        assert_eq!(battery_width(0), battery_width(10));
+    }
+
+    #[test]
+    fn test_battery_key_tracks_charging_state() {
+        let mut status = Status {
+            custom: None,
+            playing: None,
+            battery_percent: 50,
+            battery_charging: false,
+            cpu_percent: 0.0,
+            mem_icon: "",
+            mem_text: String::new(),
+            mem_warn: false,
+            wifi_icon: "",
+            wifi_text: String::new(),
+        };
+        let key = status.key();
+        status.battery_charging = true;
+        assert_ne!(status.key(), key);
     }
 }

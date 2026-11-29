@@ -174,6 +174,8 @@ impl Metrics {
             .map(|run| {
                 if run.scroll {
                     (self.text_width(&run.text) + 2 * MPRIS_SCROLL_PAD).clamp(1, MPRIS_WIDTH)
+                } else if run.battery.is_some() {
+                    crate::status::battery_width(self.font_h + 2)
                 } else {
                     self.text_width(&run.text)
                 }
