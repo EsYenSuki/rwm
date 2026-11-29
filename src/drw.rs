@@ -946,7 +946,7 @@ impl Drw {
     /// the smaller rectangle. Loaded once and reused like the other Xft fonts.
     fn battery_digits_font(&mut self) -> *mut XftFont {
         if self.battery_font.is_null() {
-            let name = CString::new("Iosevka Medium:style:medium:size=9").unwrap_or_default();
+            let name = CString::new("Iosevka:style=Heavy:size=9").unwrap_or_default();
             unsafe {
                 self.battery_font = XftFontOpenName(self.dpy, self.screen, name.as_ptr());
             }
@@ -1020,18 +1020,18 @@ impl Drw {
         let label = percent.to_string();
         let label_w = self.battery_label_width(&label);
         let bolt_w = (body_w * 11 / 44).max(3);
+        let gap = if gauge.charging { 1 } else { 0 };
         let group_w = if gauge.charging {
-            bolt_w + label_w
+            bolt_w + gap + label_w
         } else {
             label_w
         };
-        // With a bolt, nudge the whole group one pixel left; without one the
-        // digits stay exactly centered in the rectangle.
-        let center_pad = (body_w - group_w).max(0) / 2;
-        let group_x = body_x + center_pad.saturating_sub(if gauge.charging { 1 } else { 0 });
+        // The group is centered again; only the internal bolt-to-text gap is
+        // widened when the bolt is present.
+        let group_x = body_x + (body_w - group_w).max(0) / 2;
         let bolt_px = if gauge.charging { group_x } else { body_x };
         let bolt_x = 1.0 + (bolt_px - x) as f64 * 44.0 / body_w as f64;
-        let label_x = group_x + if gauge.charging { bolt_w } else { 0 };
+        let label_x = group_x + if gauge.charging { bolt_w + gap } else { 0 };
         let fill_w = body_w * percent / 100;
 
         let key = BatteryKey {
@@ -1084,17 +1084,8 @@ impl Drw {
             );
         }
 
-        // Dark digits over the filled part, light ones over the empty part, so
-        // the number stays readable at every charge level.
-        if fill_w > 0 {
-            self.set_clip(body_x, by, fill_w, bh);
-            self.battery_label(m, label_x, by, bh, &label, bg);
-        }
-        if fill_w < body_w {
-            self.set_clip(body_x + fill_w, by, body_w - fill_w, bh);
-            self.battery_label(m, label_x, by, bh, &label, col(0xf8f8f2));
-        }
-        self.clear_clip();
+        // One constant color for the digits, independent of the fill level.
+        self.battery_label(m, label_x, by, bh, &label, bg);
     }
 
     /// The center clock, anchored in the middle of the window like dwm.
