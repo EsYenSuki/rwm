@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Instant;
@@ -13,6 +13,7 @@ use zbus::zvariant::OwnedValue;
 
 const PLAYER_PATH: &str = "/org/mpris/MediaPlayer2";
 const PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
+const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 
 #[derive(Debug)]
 pub struct Artwork {
@@ -111,7 +112,7 @@ impl Snapshot {
 }
 
 pub fn start_monitor() -> Receiver<Snapshot> {
-    let (sender, receiver) = mpsc::sync_channel(1);
+    let (sender, receiver) = mpsc::channel();
     let _ = thread::Builder::new()
         .name("rwm-mpris".into())
         .spawn(move || monitor_loop(sender));
@@ -122,7 +123,7 @@ pub fn start_monitor() -> Receiver<Snapshot> {
 /// track, artist, cover and playback state; NameOwnerChanged covers players
 /// appearing or leaving; Seeked covers position jumps. Ordinary playback
 /// position is interpolated locally by `Snapshot::current_progress`.
-fn monitor_loop(sender: SyncSender<Snapshot>) {
+fn monitor_loop(sender: Sender<Snapshot>) {
     let Ok(listener) = Connection::session() else {
         return;
     };
@@ -150,24 +151,39 @@ fn monitor_loop(sender: SyncSender<Snapshot>) {
 
     let mut art_url = String::new();
     let mut artwork = None;
-    if !publish(&sender, &caller, &mut art_url, &mut artwork) {
+    if !publish(&sender, &caller, &mut art_url, &mut artwork, None) {
         return;
     }
     let events = MessageIterator::from(&listener);
     for message in events {
-        if message.is_ok() && !publish(&sender, &caller, &mut art_url, &mut artwork) {
+        let Ok(message) = message else {
+            continue;
+        };
+        // The signal body carries the authoritative new value. Reading the
+        // property immediately can still see the old one when a player emits
+        // PropertiesChanged before committing its state.
+        let volume = properties_changed_volume(&message);
+        if !publish(&sender, &caller, &mut art_url, &mut artwork, volume) {
             return;
         }
     }
 }
 
 fn publish(
-    sender: &SyncSender<Snapshot>,
+    sender: &Sender<Snapshot>,
     caller: &Connection,
     art_url: &mut String,
     artwork: &mut Option<Arc<Artwork>>,
+    volume_override: Option<(String, f32)>,
 ) -> bool {
     let mut snapshot = read_player(caller);
+    if snapshot.present {
+        if let Some((sender, volume)) = volume_override {
+            if sender_owns(caller, &sender, &snapshot.service) {
+                snapshot.volume = volume;
+            }
+        }
+    }
     if snapshot.art_url != *art_url {
         if let Some(art) = load_artwork(&snapshot.art_url) {
             *artwork = Some(Arc::new(art));
@@ -180,10 +196,57 @@ fn publish(
         }
     }
     snapshot.artwork = artwork.clone();
-    match sender.try_send(snapshot) {
-        Ok(()) | Err(TrySendError::Full(_)) => true,
-        Err(TrySendError::Disconnected(_)) => false,
+    send_snapshot(sender, snapshot)
+}
+
+/// Deserialize the Volume field from an MPRIS PropertiesChanged signal and
+/// return it with the signal sender's unique bus name.
+fn properties_changed_volume(message: &zbus::message::Message) -> Option<(String, f32)> {
+    let header = message.header();
+    if header.interface().map(|name| name.as_str()) != Some(PROPERTIES_INTERFACE)
+        || header.member().map(|name| name.as_str()) != Some("PropertiesChanged")
+    {
+        return None;
     }
+    let (_, changed, _): (String, HashMap<String, OwnedValue>, Vec<String>) =
+        message.body().deserialize().ok()?;
+    let volume: f64 = changed.get("Volume")?.try_into().ok()?;
+    Some((header.sender()?.to_string(), volume.clamp(0.0, 1.0) as f32))
+}
+
+/// Whether the signal came from the player whose snapshot we are publishing.
+fn sender_owns(caller: &Connection, sender: &str, service: &str) -> bool {
+    if sender.is_empty() || service.is_empty() {
+        return false;
+    }
+    let Ok(dbus) = zbus::blocking::fdo::DBusProxy::new(caller) else {
+        return false;
+    };
+    let Ok(name) = zbus::names::BusName::try_from(service) else {
+        return false;
+    };
+    dbus.get_name_owner(name)
+        .map(|owner| owner.as_str() == sender)
+        .unwrap_or(false)
+}
+
+/// Queue a snapshot without ever discarding the newest one. The WM drains the
+/// channel and keeps only the last snapshot before drawing.
+fn send_snapshot(sender: &Sender<Snapshot>, snapshot: Snapshot) -> bool {
+    sender.send(snapshot).is_ok()
+}
+
+/// Read the selected player's current volume directly from D-Bus. Used when
+/// the MPRIS panel expands so the bar shows the app's value, not a local value
+/// left over from a previous drag or scroll.
+pub fn volume_now(service: &str) -> Option<f32> {
+    if service.is_empty() {
+        return None;
+    }
+    let caller = Connection::session().ok()?;
+    let proxy = zbus::blocking::Proxy::new(&caller, service, PLAYER_PATH, PLAYER_INTERFACE).ok()?;
+    let volume = proxy.get_property::<f64>("Volume").ok()?;
+    Some(volume.clamp(0.0, 1.0) as f32)
 }
 
 fn read_player(caller: &Connection) -> Snapshot {
@@ -644,10 +707,48 @@ mod tests {
     }
 
     #[test]
+    fn reads_volume_from_properties_changed_signal() {
+        let mut changed = HashMap::new();
+        changed.insert("Volume".to_string(), OwnedValue::from(0.42f64));
+        let message =
+            zbus::message::Message::signal(PLAYER_PATH, PROPERTIES_INTERFACE, "PropertiesChanged")
+                .expect("build signal")
+                .sender(":1.42")
+                .expect("set signal sender")
+                .build(&(PLAYER_INTERFACE, changed, Vec::<String>::new()))
+                .expect("serialize signal body");
+
+        let (sender, volume) = properties_changed_volume(&message).expect("volume in signal");
+        assert_eq!(sender, ":1.42");
+        assert!((volume - 0.42).abs() < 0.0001);
+    }
+
+    #[test]
     fn volume_curve_round_trips() {
         for volume in [0.0, 0.1, 0.35, 0.75, 1.0] {
             assert!((slider_volume(volume_position(volume)) - volume).abs() < 0.0001);
         }
+    }
+
+    #[test]
+    fn queued_snapshot_keeps_the_newest_volume() {
+        let (tx, rx) = mpsc::channel();
+        let old = Snapshot {
+            title: "old".into(),
+            volume: 0.1,
+            ..Snapshot::default()
+        };
+        let new = Snapshot {
+            title: "new".into(),
+            volume: 0.2,
+            ..Snapshot::default()
+        };
+        assert!(send_snapshot(&tx, old));
+        assert!(send_snapshot(&tx, new));
+
+        let latest = rx.try_iter().last().expect("latest snapshot");
+        assert_eq!(latest.title, "new");
+        assert!((latest.volume - 0.2).abs() < 0.0001);
     }
 
     #[test]

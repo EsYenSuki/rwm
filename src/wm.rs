@@ -6056,6 +6056,14 @@ impl Wm {
                                 self.update_mpris_marker_class(mi)?;
                             }
                         } else if !self.mpris_hovered {
+                            // Drain queued snapshots first, then fetch the
+                            // app's actual volume before expanding: a previous
+                            // bar drag/scroll may have left a local optimistic
+                            // value in the snapshot.
+                            let _ = self.update_mpris();
+                            if let Some(volume) = crate::mpris::volume_now(&self.mpris.service) {
+                                self.mpris.volume = volume;
+                            }
                             self.mpris_hovered = true;
                             self.bar_dirty = true;
                             self.resize_bar_win(mi)?;

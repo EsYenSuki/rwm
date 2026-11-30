@@ -1113,8 +1113,9 @@ impl Drw {
         );
     }
 
-    /// The two-row MPRIS panel: cover art, gradient, controls, volume slider,
-    /// scrolling title and progress.
+    /// The two-row MPRIS panel. Cover art stays visible behind the controls
+    /// and status row when a player provides it; without artwork the panel
+    /// falls back to the normal bar colors and cell backgrounds.
     #[allow(clippy::too_many_arguments)]
     pub fn mpris_panel(
         &mut self,
@@ -1126,15 +1127,22 @@ impl Drw {
         marker_hovered: bool,
     ) {
         let bh = (self.h as i32) / 2;
+        let sbh = bh - BORDERPX * 2;
         let panel_h = self.h as i32;
         let norm = scheme_norm();
-        self.rect(0, 0, w, panel_h, norm.bg);
-        if let Some(art) = player.artwork.as_ref() {
-            if let Some(pic) = self.artwork_picture(art, w as u32, panel_h as u32) {
-                self.pic(0, 0, w as u32, panel_h as u32, pic);
-            }
-        }
-        self.gradient(0, 0, w as u32, panel_h as u32, norm.bg);
+        self.rect(0, 0, w, panel_h, col(CLRBORDER));
+        self.rect(0, BORDERPX, w, panel_h - BORDERPX * 2, norm.bg);
+        let art = player
+            .artwork
+            .as_ref()
+            .and_then(|art| self.artwork_picture(art, w as u32, panel_h as u32));
+        let has_art = if let Some(pic) = art {
+            self.pic(0, 0, w as u32, panel_h as u32, pic);
+            self.gradient(0, 0, w as u32, panel_h as u32, norm.bg);
+            true
+        } else {
+            false
+        };
 
         let (slider_x, slider_w) = mpris_slider_span(w);
         let volume_x = slider_x + slider_w + 6;
@@ -1143,40 +1151,45 @@ impl Drw {
         let control_y = bh + 4;
         let control_h = (bh - 8).max(1);
         let fg = scheme_title().fg;
+        let cell = Scheme { fg, bg: norm.bg };
         let playback = if player.playing { "" } else { "" };
-        self.text_transparent(m, 10, control_y, 28, control_h, 0, playback, fg);
-        self.text_transparent(m, previous_x, control_y, 28, control_h, 0, "", fg);
-        self.text_transparent(m, next_x, control_y, 28, control_h, 0, "", fg);
+        for (x, text) in [(10, playback), (previous_x, ""), (next_x, "")] {
+            if has_art {
+                self.text_transparent(m, x, control_y, 28, control_h, 0, text, fg);
+            } else {
+                self.text(m, x, control_y, 28, control_h, 0, text, cell);
+            }
+        }
 
         let track_y = bh + bh / 2 - 2;
         let fill_w =
             (slider_w as f32 * crate::mpris::volume_position(player.volume)).round() as i32;
         let knob_w = crate::bar::mpris_knob(w, bh, player.volume, marker_hovered).2;
-        let mut empty = col(0xA6DA95);
-        empty[3] = 0.55;
-        self.rect_alpha(slider_x, track_y, slider_w, 4, empty);
-        self.rect(slider_x, track_y, fill_w, 4, col(0xB8E9B4));
-        self.rect(slider_x + fill_w, track_y + 1, knob_w / 2, 2, col(0xB8E9B4));
-        self.text_transparent(
-            m,
-            volume_x,
-            control_y,
-            38,
-            control_h,
-            0,
-            &format!("{}%", (player.volume * 100.0).round() as u32),
-            fg,
-        );
+        if has_art {
+            let mut empty = col(0xA6DA95);
+            empty[3] = 0.55;
+            self.rect_alpha(slider_x, track_y, slider_w, 4, empty);
+        } else {
+            self.rect(slider_x, track_y, slider_w, 4, col(0x282737));
+        }
+        self.rect(slider_x, track_y, fill_w, 4, col(0xa6e3a1));
+        self.rect(slider_x + fill_w, track_y + 1, knob_w / 2, 2, col(0xb8e9b4));
+        let volume = format!("{}%", (player.volume * 100.0).round() as u32);
+        if has_art {
+            self.text_transparent(m, volume_x, control_y, 38, control_h, 0, &volume, fg);
+        } else {
+            self.text(m, volume_x, control_y, 38, control_h, 0, &volume, cell);
+        }
 
         let y = BORDERPX + VERTPADBAR / 2;
         self.paint_runs(
             m,
             &status.runs(),
             y,
-            bh - VERTPADBAR,
+            sbh - VERTPADBAR,
             scroll,
             player.progress,
-            true,
+            has_art,
         );
     }
 

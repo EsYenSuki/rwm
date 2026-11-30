@@ -1,9 +1,10 @@
 use std::fs;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::bar::col;
 
@@ -437,67 +438,149 @@ pub fn parse_status(text: &str) -> Vec<StatusToken> {
     tokens
 }
 
-/// Watches NetworkManager D-Bus signals and sets a flag when the active
-/// connection may have changed. Returns the flag plus whether the signal
-/// source is available; when it is not, the sampler keeps its slow fallback
-/// poll for setups that use iwctl or similar.
-pub fn start_wifi_monitor() -> (Arc<AtomicBool>, bool) {
-    let dirty = Arc::new(AtomicBool::new(false));
-    let Ok(conn) = zbus::blocking::Connection::system() else {
-        return (dirty, false);
-    };
-    let Ok(dbus) = zbus::blocking::fdo::DBusProxy::new(&conn) else {
-        return (dirty, false);
-    };
-    // Without NetworkManager there are no signals to listen for (iwctl and
-    // friends use other mechanisms), so keep the slow fallback poll.
-    let Ok(names) = dbus.list_names() else {
-        return (dirty, false);
-    };
-    if !names
-        .iter()
-        .any(|name| name.as_str() == "org.freedesktop.NetworkManager")
-    {
-        return (dirty, false);
-    }
-    let rules = [
-        "type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
-        "type='signal',sender='org.freedesktop.NetworkManager',member='StateChanged'",
-    ];
-    for rule in rules {
-        let Ok(parsed) = zbus::OwnedMatchRule::try_from(rule) else {
-            continue;
-        };
-        if dbus.add_match_rule(parsed.into()).is_err() {
-            return (dirty, false);
+/// Hard deadline for every status helper process. `Command::output()` would
+/// wait forever on a stalled NetworkManager D-Bus call and freeze the WM's
+/// single main loop; the worker kills the child instead.
+const WIFI_COMMAND_TIMEOUT: Duration = Duration::from_millis(500);
+/// Coalesce signal bursts (a disconnect emits many) into at most one read per
+/// this interval.
+const WIFI_MIN_REFRESH: Duration = Duration::from_millis(500);
+/// Background cadence for setups without NetworkManager signals.
+const WIFI_FALLBACK_INTERVAL: Duration = Duration::from_secs(3);
+const WIFI_TICK: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone)]
+struct WifiReading {
+    ok: bool,
+    ssid: String,
+    icon: &'static str,
+}
+
+impl Default for WifiReading {
+    fn default() -> Self {
+        Self {
+            ok: false,
+            ssid: String::new(),
+            icon: "󰤭",
         }
     }
-    let writer = dirty.clone();
-    if thread::Builder::new()
-        .name("rwm-wifi".into())
-        .spawn(move || {
-            let events = zbus::blocking::MessageIterator::from(&conn);
-            for _ in events {
-                writer.store(true, Ordering::Release);
-            }
-        })
-        .is_err()
-    {
-        return (dirty, false);
+}
+
+/// Network status is gathered entirely off the main thread. The WM only
+/// copies the cached tuple, so a slow `nmcli`/D-Bus call can never stall
+/// drawing or input handling.
+struct WifiMonitor {
+    reading: Arc<Mutex<WifiReading>>,
+}
+
+impl WifiMonitor {
+    fn start() -> Self {
+        let reading = Arc::new(Mutex::new(WifiReading::default()));
+        // Start with one read as soon as the worker runs.
+        let dirty = Arc::new(AtomicBool::new(true));
+
+        let worker_dirty = Arc::clone(&dirty);
+        let worker_reading = Arc::clone(&reading);
+        let _ = thread::Builder::new()
+            .name("rwm-wifi".into())
+            .spawn(move || Self::read_loop(worker_dirty, worker_reading));
+
+        let signal_dirty = Arc::clone(&dirty);
+        let _ = thread::Builder::new()
+            .name("rwm-wifi-dbus".into())
+            .spawn(move || Self::listen_network_manager(signal_dirty));
+
+        Self { reading }
     }
-    (dirty, true)
+
+    /// D-Bus setup happens here, not in `StatusSampler::new()`. If
+    /// NetworkManager is absent or slow to answer, the read loop still
+    /// refreshes on its own 3 s cadence.
+    fn listen_network_manager(dirty: Arc<AtomicBool>) {
+        let Ok(conn) = zbus::blocking::Connection::system() else {
+            return;
+        };
+        let Ok(dbus) = zbus::blocking::fdo::DBusProxy::new(&conn) else {
+            return;
+        };
+        let Ok(names) = dbus.list_names() else {
+            return;
+        };
+        if !names
+            .iter()
+            .any(|name| name.as_str() == "org.freedesktop.NetworkManager")
+        {
+            return;
+        }
+        let rules = [
+            "type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
+            "type='signal',sender='org.freedesktop.NetworkManager',member='StateChanged'",
+        ];
+        for rule in rules {
+            let Ok(parsed) = zbus::OwnedMatchRule::try_from(rule) else {
+                continue;
+            };
+            if dbus.add_match_rule(parsed.into()).is_err() {
+                return;
+            }
+        }
+        let events = zbus::blocking::MessageIterator::from(&conn);
+        for _ in events {
+            dirty.store(true, Ordering::Release);
+        }
+    }
+
+    fn read_loop(dirty: Arc<AtomicBool>, cache: Arc<Mutex<WifiReading>>) {
+        let mut last_read = Instant::now() - WIFI_MIN_REFRESH;
+        let mut have_reading = false;
+        loop {
+            let now = Instant::now();
+            let signaled = dirty.load(Ordering::Acquire);
+            let due = now.duration_since(last_read) >= WIFI_FALLBACK_INTERVAL;
+            if (signaled || due || !have_reading)
+                && now.duration_since(last_read) >= WIFI_MIN_REFRESH
+            {
+                // Clear before the read: signals that arrive while we are
+                // blocked schedule one more read after the minimum interval.
+                dirty.store(false, Ordering::Release);
+                let (ok, ssid, icon) = StatusSampler::read_wifi();
+                let refreshed = WifiReading { ok, ssid, icon };
+                let mut current = cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if Self::should_replace(&refreshed, &current) {
+                    *current = refreshed;
+                }
+                have_reading = true;
+                last_read = Instant::now();
+            }
+            thread::sleep(WIFI_TICK);
+        }
+    }
+
+    /// Keep a real SSID when a probe only reports the generic "Connected"
+    /// fallback (same rule as the old sampler).
+    fn should_replace(next: &WifiReading, current: &WifiReading) -> bool {
+        next.ssid != "Connected"
+            || !current.ok
+            || current.ssid.is_empty()
+            || current.ssid == "Connected"
+    }
+
+    fn snapshot(&self) -> (bool, String, &'static str) {
+        let guard = self
+            .reading
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (guard.ok, guard.ssid.clone(), guard.icon)
+    }
 }
 
 pub struct StatusSampler {
     last_total: u64,
     last_active: u64,
     last_sample_time: Instant,
-    last_wifi_time: Instant,
-    /// NetworkManager signal listener state. With signals available, WiFi is
-    /// only re-read when this flag is set; otherwise the 3 s fallback applies.
-    wifi_dirty: Arc<AtomicBool>,
-    wifi_signals: bool,
-    cached_wifi: (bool, String, &'static str),
+    wifi: WifiMonitor,
     cached_status: Status,
     cached_mpris_key: String,
     custom: Option<String>,
@@ -505,15 +588,11 @@ pub struct StatusSampler {
 
 impl StatusSampler {
     pub fn new() -> Self {
-        let (wifi_dirty, wifi_signals) = start_wifi_monitor();
         let mut s = Self {
             last_total: 0,
             last_active: 0,
-            last_sample_time: Instant::now() - std::time::Duration::from_secs(10),
-            last_wifi_time: Instant::now() - std::time::Duration::from_secs(10),
-            wifi_dirty,
-            wifi_signals,
-            cached_wifi: (false, String::new(), "󰤭"),
+            last_sample_time: Instant::now() - Duration::from_secs(10),
+            wifi: WifiMonitor::start(),
             cached_status: Status {
                 custom: None,
                 playing: None,
@@ -583,25 +662,9 @@ impl StatusSampler {
     }
 
     fn get_wifi(&mut self) -> (bool, String, &'static str) {
-        let now = Instant::now();
-        let signaled = self.wifi_dirty.swap(false, Ordering::AcqRel);
-        let due = if self.wifi_signals {
-            signaled
-        } else {
-            now.duration_since(self.last_wifi_time).as_secs() >= 3
-        };
-        if due || self.cached_wifi.1.is_empty() {
-            self.last_wifi_time = now;
-            let refreshed = Self::read_wifi();
-            if refreshed.1 != "Connected"
-                || !self.cached_wifi.0
-                || self.cached_wifi.1.is_empty()
-                || self.cached_wifi.1 == "Connected"
-            {
-                self.cached_wifi = refreshed;
-            }
-        }
-        self.cached_wifi.clone()
+        // The worker owns every blocking nmcli/D-Bus call. This only copies a
+        // mutex-guarded tuple, so sampling never stalls the WM's main loop.
+        self.wifi.snapshot()
     }
 
     fn generate_status(&mut self, mpris: Option<&crate::mpris::Snapshot>) -> Status {
@@ -709,14 +772,45 @@ impl StatusSampler {
         (cap, charging)
     }
 
+    /// Runs a status helper with a hard deadline. `Command::output()` would
+    /// wait indefinitely if NetworkManager stops answering D-Bus; polling
+    /// `try_wait()` lets the worker kill a stuck child and move on.
+    fn command_with_timeout(args: &[&str]) -> Option<Output> {
+        let (program, rest) = args.split_first()?;
+        let mut child = Command::new(program)
+            .args(rest)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let deadline = Instant::now() + WIFI_COMMAND_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                _ => {
+                    let _ = child.kill();
+                    break;
+                }
+            }
+        }
+        // Reaps the child (including one we just killed) and drains stdout.
+        child.wait_with_output().ok()
+    }
+
     fn read_wifi() -> (bool, String, &'static str) {
         let wireless_interfaces = Self::wireless_interfaces();
 
         // 1. Try nmcli dev status / device listing (fastest and most reliable for NetworkManager)
-        if let Ok(output) = Command::new("nmcli")
-            .args(["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device"])
-            .output()
-            && output.status.success()
+        if let Some(output) = Self::command_with_timeout(&[
+            "nmcli",
+            "-t",
+            "-f",
+            "DEVICE,TYPE,STATE,CONNECTION",
+            "device",
+        ]) && output.status.success()
         {
             let text = String::from_utf8_lossy(&output.stdout);
             for line in text.lines() {
@@ -741,7 +835,7 @@ impl StatusSampler {
             &["-t", "-f", "in-use,ssid,signal", "dev", "wifi"][..],
             &["-t", "-f", "active,ssid,signal", "dev", "wifi"][..],
         ] {
-            if let Ok(output) = Command::new("nmcli").args(args).output()
+            if let Some(output) = Self::command_with_timeout(args)
                 && output.status.success()
             {
                 let text = String::from_utf8_lossy(&output.stdout);
@@ -773,17 +867,15 @@ impl StatusSampler {
         }
 
         // 3. Try nmcli active connections
-        if let Ok(output) = Command::new("nmcli")
-            .args([
-                "-t",
-                "-f",
-                "NAME,TYPE,DEVICE",
-                "connection",
-                "show",
-                "--active",
-            ])
-            .output()
-            && output.status.success()
+        if let Some(output) = Self::command_with_timeout(&[
+            "nmcli",
+            "-t",
+            "-f",
+            "NAME,TYPE,DEVICE",
+            "connection",
+            "show",
+            "--active",
+        ]) && output.status.success()
         {
             let text = String::from_utf8_lossy(&output.stdout);
             for line in text.lines() {
@@ -801,31 +893,28 @@ impl StatusSampler {
         }
 
         // 4. Try busctl to query NetworkManager PrimaryConnection over system D-Bus
-        if let Ok(output) = Command::new("busctl")
-            .args([
-                "--system",
-                "get-property",
-                "org.freedesktop.NetworkManager",
-                "/org/freedesktop/NetworkManager",
-                "org.freedesktop.NetworkManager",
-                "PrimaryConnection",
-            ])
-            .output()
-            && output.status.success()
+        if let Some(output) = Self::command_with_timeout(&[
+            "busctl",
+            "--system",
+            "get-property",
+            "org.freedesktop.NetworkManager",
+            "/org/freedesktop/NetworkManager",
+            "org.freedesktop.NetworkManager",
+            "PrimaryConnection",
+        ]) && output.status.success()
         {
             let text = String::from_utf8_lossy(&output.stdout);
             if let Some(path) = text.split('"').nth(1)
                 && path.starts_with("/org/freedesktop/NetworkManager/ActiveConnection/")
-                && let Ok(id_out) = Command::new("busctl")
-                    .args([
-                        "--system",
-                        "get-property",
-                        "org.freedesktop.NetworkManager",
-                        path,
-                        "org.freedesktop.NetworkManager.Connection.Active",
-                        "Id",
-                    ])
-                    .output()
+                && let Some(id_out) = Self::command_with_timeout(&[
+                    "busctl",
+                    "--system",
+                    "get-property",
+                    "org.freedesktop.NetworkManager",
+                    path,
+                    "org.freedesktop.NetworkManager.Connection.Active",
+                    "Id",
+                ])
                 && id_out.status.success()
             {
                 let id_text = String::from_utf8_lossy(&id_out.stdout);
@@ -840,10 +929,13 @@ impl StatusSampler {
 
         // 5. Try iwctl (for iwd daemon)
         for name in &wireless_interfaces {
-            if let Ok(output) = Command::new("iwctl")
-                .args(["--dont-ask", "station", name, "show"])
-                .output()
-                && output.status.success()
+            if let Some(output) = Self::command_with_timeout(&[
+                "iwctl",
+                "--dont-ask",
+                "station",
+                name.as_str(),
+                "show",
+            ]) && output.status.success()
             {
                 let text = String::from_utf8_lossy(&output.stdout);
                 for line in text.lines() {
@@ -859,7 +951,7 @@ impl StatusSampler {
         }
 
         // 6. Try wpa_cli status
-        if let Ok(output) = Command::new("wpa_cli").args(["status"]).output()
+        if let Some(output) = Self::command_with_timeout(&["wpa_cli", "status"])
             && output.status.success()
         {
             let text = String::from_utf8_lossy(&output.stdout);
@@ -875,7 +967,7 @@ impl StatusSampler {
 
         // 7. Try iw dev <iface> link
         for name in &wireless_interfaces {
-            if let Ok(output) = Command::new("iw").args(["dev", name, "link"]).output()
+            if let Some(output) = Self::command_with_timeout(&["iw", "dev", name.as_str(), "link"])
                 && output.status.success()
             {
                 let text = String::from_utf8_lossy(&output.stdout);
@@ -892,7 +984,7 @@ impl StatusSampler {
         }
 
         // 8. Try iwgetid -r
-        if let Ok(output) = Command::new("iwgetid").arg("-r").output()
+        if let Some(output) = Self::command_with_timeout(&["iwgetid", "-r"])
             && output.status.success()
         {
             let ssid = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -1119,5 +1211,44 @@ mod tests {
         let key = status.key();
         status.battery_charging = true;
         assert_ne!(status.key(), key);
+    }
+
+    #[test]
+    fn test_hung_status_helper_is_killed() {
+        let start = Instant::now();
+        let output = StatusSampler::command_with_timeout(&["sleep", "30"]);
+        let elapsed = start.elapsed();
+        assert!(output.is_some());
+        assert!(!output.expect("output").status.success());
+        assert!(elapsed < Duration::from_secs(2), "elapsed: {elapsed:?}");
+    }
+
+    #[test]
+    fn test_generic_connected_keeps_previous_ssid() {
+        let current = WifiReading {
+            ok: true,
+            ssid: "Home".into(),
+            icon: "󰤨",
+        };
+        let generic = WifiReading {
+            ok: true,
+            ssid: "Connected".into(),
+            icon: "󰤨",
+        };
+        assert!(!WifiMonitor::should_replace(&generic, &current));
+
+        let disconnected = WifiReading {
+            ok: false,
+            ssid: "Disconnected".into(),
+            icon: "󰤭",
+        };
+        assert!(WifiMonitor::should_replace(&disconnected, &current));
+
+        let other = WifiReading {
+            ok: true,
+            ssid: "Office".into(),
+            icon: "󰤨",
+        };
+        assert!(WifiMonitor::should_replace(&other, &current));
     }
 }
