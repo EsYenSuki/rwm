@@ -119,3 +119,9 @@ pub const CLOCK_DYNAMIC_EXPAND: f32 = 1.7;
 pub const CLOCK_ANIM_STEP: i32 = 4;
 /// dwm.c `PW_MONITOR_SINK`: capture system output (true) or the microphone (false).
 pub const PW_MONITOR_SINK: bool = true;
+/// Buffer size the clock's capture stream asks PipeWire for (`node.latency`),
+/// as `frames/rate`. The visualizer samples at about 60 Hz, so ~23 ms buffers
+/// are plenty; a tiny quantum wakes the capture thread thousands of times a
+/// second for no visible gain. Forcing the graph quantum with
+/// `clock.force-quantum` overrides this request.
+pub const PW_CAPTURE_LATENCY: &str = "1024/48000";

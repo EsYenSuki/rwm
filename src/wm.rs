@@ -5698,7 +5698,7 @@ impl Wm {
         // dwm freezes the animated clock width while Finder or a notification
         // owns the center window, so its resize deadline never competes with
         // the popup frames. Still sample the level so it resumes in sync.
-        let clock_level_changed = self.update_clock_anim();
+        let clock_level_changed = !self.bar_suspended && self.update_clock_anim();
         let clock_anim =
             !finder_active && !clipboard_active && !notification_active && clock_level_changed;
         if self.update_status() {
@@ -6546,12 +6546,16 @@ impl Wm {
                     if self.keep_selection_entering_fullscreen(win, mon) {
                         return Ok(());
                     }
+                    // Entering a window that is already selected changes nothing.
+                    // Re-running focus() here would rewrite every client's border,
+                    // the input focus and _NET_ACTIVE_WINDOW on each subwindow
+                    // crossing, which keeps the CPU busy while the pointer moves.
                     let selection_changed =
                         self.selmon != mon || self.monitors[mon].sel != Some(win);
-                    self.selmon = mon;
-                    self.monitors[mon].sel = Some(win);
-                    self.focus()?;
                     if selection_changed {
+                        self.selmon = mon;
+                        self.monitors[mon].sel = Some(win);
+                        self.focus()?;
                         self.bar_dirty = true;
                     }
                 }

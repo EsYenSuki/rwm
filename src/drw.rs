@@ -180,6 +180,22 @@ struct CachedBattery {
     picture: Picture,
 }
 
+/// The clock text and its background only change with the text, the focus
+/// state and the box size, not with the animated width around them.
+#[derive(Clone, PartialEq, Eq)]
+struct ClockTextKey {
+    text: String,
+    focused: bool,
+    w: i32,
+    h: i32,
+}
+
+struct CachedClockText {
+    key: ClockTextKey,
+    pixmap: Pixmap,
+    picture: Picture,
+}
+
 /// The drawing context: one display, one offscreen drawable, one GC, one Xft
 /// drawable and one XRender picture, exactly like C's `Drw`.
 pub struct Drw {
@@ -191,6 +207,9 @@ pub struct Drw {
     depth: u32,
     w: u32,
     h: u32,
+    /// Size of the backing pixmap, which can be larger than `w` x `h`.
+    alloc_w: u32,
+    alloc_h: u32,
     drawable: Pixmap,
     picture: Picture,
     gc: GC,
@@ -199,6 +218,7 @@ pub struct Drw {
     artwork: Option<CachedArtwork>,
     client_icon: Option<CachedClientIcon>,
     battery: Option<CachedBattery>,
+    clock_text: Option<CachedClockText>,
     battery_font: *mut XftFont,
 }
 
@@ -265,6 +285,8 @@ impl Drw {
                 depth,
                 w: 1,
                 h: 1,
+                alloc_w: 1,
+                alloc_h: 1,
                 drawable,
                 picture,
                 gc,
@@ -273,33 +295,46 @@ impl Drw {
                 artwork: None,
                 client_icon: None,
                 battery: None,
+                clock_text: None,
                 battery_font: ptr::null_mut(),
             })
         }
     }
 
     /// dwm's `drw_resize`: the new size is used by every following draw call.
+    /// The offscreen pixmap only grows: the animated clock changes width many
+    /// times a second, and reallocating the pixmap and pictures each time was
+    /// the bulk of its per-frame cost. Every draw call passes its own extent,
+    /// so a larger backing store changes nothing visible.
     pub fn resize(&mut self, w: u32, h: u32) {
         let (w, h) = (w.max(1), h.max(1));
         if (w, h) == (self.w, self.h) {
             return;
         }
-        unsafe {
-            if self.picture != 0 {
-                xrender::XRenderFreePicture(self.dpy, self.picture);
+        if w > self.alloc_w || h > self.alloc_h {
+            let (aw, ah) = (w.max(self.alloc_w), h.max(self.alloc_h));
+            unsafe {
+                if self.picture != 0 {
+                    xrender::XRenderFreePicture(self.dpy, self.picture);
+                }
+                xlib::XFreePixmap(self.dpy, self.drawable);
+                self.drawable = xlib::XCreatePixmap(self.dpy, self.root, aw, ah, self.depth);
+                let format = xrender::XRenderFindVisualFormat(self.dpy, self.visual);
+                self.picture = if format.is_null() {
+                    0
+                } else {
+                    xrender::XRenderCreatePicture(self.dpy, self.drawable, format, 0, ptr::null())
+                };
+                XftDrawChange(self.xft_draw, self.drawable);
             }
-            xlib::XFreePixmap(self.dpy, self.drawable);
-            self.drawable = xlib::XCreatePixmap(self.dpy, self.root, w, h, self.depth);
-            let format = xrender::XRenderFindVisualFormat(self.dpy, self.visual);
-            self.picture = if format.is_null() {
-                0
-            } else {
-                xrender::XRenderCreatePicture(self.dpy, self.drawable, format, 0, ptr::null())
-            };
-            XftDrawChange(self.xft_draw, self.drawable);
+            self.alloc_w = aw;
+            self.alloc_h = ah;
         }
         self.w = w;
         self.h = h;
+        // The picture now outlives size changes, so a clip left by an earlier
+        // draw would otherwise keep clipping the next one.
+        self.clear_clip();
     }
 
     /// Allocates a color once, like `drw_clr_create`, and reuses it afterward.
@@ -1375,7 +1410,9 @@ impl Drw {
         self.battery_label(m, label_x, by, bh, &label, bg);
     }
 
-    /// The center clock, anchored in the middle of the window like dwm.
+    /// The center clock, anchored in the middle of the window like dwm. The
+    /// text is rasterized once per text and focus state; a width step only
+    /// composites the cached picture at its new offset.
     pub fn clock(&mut self, m: &Metrics, w: i32, clock: &str, focused: bool) {
         let bh = self.h as i32;
         let bh_n = bh - BORDERPX * 2;
@@ -1386,18 +1423,97 @@ impl Drw {
         } else {
             scheme_norm()
         };
+        let (ty, th) = (BORDERPX + VERTPADBAR / 2, bh - VERTPADBAR);
         self.rect(0, 0, w, bh, col(CLRBORDER));
         self.rect(0, BORDERPX, w, bh_n, scheme.bg);
-        self.text(
-            m,
-            x,
-            BORDERPX + VERTPADBAR / 2,
-            tcw,
-            bh - VERTPADBAR,
-            CLOCKPAD,
-            clock,
-            scheme,
-        );
+        let picture = self.clock_text_picture(m, clock, focused, tcw, th, scheme);
+        if picture != 0 {
+            self.clear_clip();
+            self.pic(x, ty, tcw as u32, th as u32, picture);
+        } else {
+            self.text(m, x, ty, tcw, th, CLOCKPAD, clock, scheme);
+        }
+    }
+
+    /// Returns the cached clock-text picture for this key, rasterizing it first
+    /// if needed. Returns 0 when the picture cannot be created, so the caller
+    /// falls back to drawing the text directly.
+    fn clock_text_picture(
+        &mut self,
+        m: &Metrics,
+        text: &str,
+        focused: bool,
+        w: i32,
+        h: i32,
+        s: Scheme,
+    ) -> Picture {
+        let key = ClockTextKey {
+            text: text.to_owned(),
+            focused,
+            w,
+            h,
+        };
+        if let Some(cached) = self.clock_text.as_ref().filter(|c| c.key == key) {
+            return cached.picture;
+        }
+        if w <= 0 || h <= 0 || self.visual.is_null() {
+            return 0;
+        }
+        let (pixmap, picture, xft_draw) = unsafe {
+            let pixmap = xlib::XCreatePixmap(self.dpy, self.root, w as u32, h as u32, self.depth);
+            let format = xrender::XRenderFindVisualFormat(self.dpy, self.visual);
+            let picture = if format.is_null() {
+                0
+            } else {
+                xrender::XRenderCreatePicture(self.dpy, pixmap, format, 0, ptr::null())
+            };
+            let xft_draw = XftDrawCreate(self.dpy, pixmap, self.visual, self.colormap);
+            (pixmap, picture, xft_draw)
+        };
+        if picture == 0 || xft_draw.is_null() {
+            unsafe {
+                if picture != 0 {
+                    xrender::XRenderFreePicture(self.dpy, picture);
+                }
+                if !xft_draw.is_null() {
+                    x11::xft::XftDrawDestroy(xft_draw);
+                }
+                xlib::XFreePixmap(self.dpy, pixmap);
+            }
+            return 0;
+        }
+
+        let ops = m.text_ops(0, 0, w, h, CLOCKPAD, text);
+        let (drawable, target, xft) = (self.drawable, self.picture, self.xft_draw);
+        self.drawable = pixmap;
+        self.picture = picture;
+        self.xft_draw = xft_draw;
+        self.draw_ops(m, &ops, s.fg, Some(s.bg));
+        self.drawable = drawable;
+        self.picture = target;
+        self.xft_draw = xft;
+        unsafe {
+            x11::xft::XftDrawDestroy(xft_draw);
+        }
+
+        if let Some(old) = self.clock_text.take() {
+            self.free_clock_text(old);
+        }
+        self.clock_text = Some(CachedClockText {
+            key,
+            pixmap,
+            picture,
+        });
+        picture
+    }
+
+    fn free_clock_text(&self, cached: CachedClockText) {
+        unsafe {
+            if cached.picture != 0 {
+                xrender::XRenderFreePicture(self.dpy, cached.picture);
+            }
+            xlib::XFreePixmap(self.dpy, cached.pixmap);
+        }
     }
 
     /// The two-row MPRIS panel. Cover art stays visible behind the controls
@@ -1738,6 +1854,9 @@ impl Drop for Drw {
                     xrender::XRenderFreePicture(self.dpy, icon.picture);
                 }
                 xlib::XFreePixmap(self.dpy, icon.pixmap);
+            }
+            if let Some(clock) = self.clock_text.take() {
+                self.free_clock_text(clock);
             }
             if let Some(battery) = self.battery.take() {
                 if battery.picture != 0 {

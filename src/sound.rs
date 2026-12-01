@@ -19,7 +19,7 @@ use spa::pod::serialize::PodSerializer;
 use spa::pod::{Object, Pod, Value};
 use spa::utils::SpaTypes;
 
-use crate::config::PW_MONITOR_SINK;
+use crate::config::{PW_CAPTURE_LATENCY, PW_MONITOR_SINK};
 
 /// Raw RMS for the adaptive gain and raw peak for the punchy envelope, both
 /// `0.0..=1.0` stored as f32 bits. Normalization and mapping happen in the WM.
@@ -27,9 +27,10 @@ pub struct Levels {
     rms: AtomicU32,
     peak: AtomicU32,
     /// Set while the bar is hidden behind a fullscreen window. The capture
-    /// stream keeps draining buffers, but the per-buffer RMS/peak math is
-    /// skipped so an invisible visualizer costs no CPU.
+    /// stream is deactivated, so PipeWire stops delivering buffers at all.
     paused: AtomicBool,
+    /// Sends the wanted stream state (`true` = active) to the capture thread.
+    control: pw::channel::Sender<bool>,
 }
 
 pub type Level = Arc<Levels>;
@@ -42,16 +43,18 @@ struct State {
 /// Starts the capture thread and returns the shared level. It stays at 0 when
 /// PipeWire is unavailable, which leaves the clock at its fixed width.
 pub fn start() -> Level {
+    let (control, commands) = pw::channel::channel::<bool>();
     let level: Level = Arc::new(Levels {
         rms: AtomicU32::new(0),
         peak: AtomicU32::new(0),
         paused: AtomicBool::new(false),
+        control,
     });
     let writer = level.clone();
     let spawned = thread::Builder::new()
         .name("rwm-sound-bar".into())
         .spawn(move || {
-            if let Err(err) = run(writer) {
+            if let Err(err) = run(writer, commands) {
                 eprintln!("rwm: clock level monitor stopped: {err}");
             }
         });
@@ -69,14 +72,17 @@ pub fn read(level: &Level) -> (f32, f32) {
     )
 }
 
-/// Suspends the RMS/peak calculation while the animated bar is invisible.
-/// Buffers are still dequeued (below), so the stream does not stall and the
-/// first frame after resuming uses a current level instead of a stale one.
+/// Stops the capture stream while the animated bar is invisible, so PipeWire
+/// delivers no buffers and the visualizer costs no CPU. Resuming reactivates
+/// the stream; the first frame after that uses a fresh level.
 pub fn set_paused(level: &Level, paused: bool) {
-    level.paused.store(paused, Ordering::Relaxed);
+    if level.paused.swap(paused, Ordering::Relaxed) == paused {
+        return;
+    }
+    let _ = level.control.send(!paused);
 }
 
-fn run(level: Level) -> Result<(), Box<dyn Error>> {
+fn run(level: Level, commands: pw::channel::Receiver<bool>) -> Result<(), Box<dyn Error>> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
@@ -86,12 +92,17 @@ fn run(level: Level) -> Result<(), Box<dyn Error>> {
         *pw::keys::MEDIA_TYPE => "Audio",
         *pw::keys::MEDIA_CATEGORY => "Capture",
         *pw::keys::MEDIA_ROLE => "Music",
+        *pw::keys::NODE_LATENCY => PW_CAPTURE_LATENCY,
     };
     if PW_MONITOR_SINK {
         props.insert(*pw::keys::STREAM_CAPTURE_SINK, "true");
     }
 
-    let stream = pw::stream::StreamBox::new(&core, "rwm-sound-bar", props)?;
+    let stream = pw::stream::StreamRc::new(core.clone(), "rwm-sound-bar", props)?;
+    let control_stream = stream.clone();
+    let _control = commands.attach(mainloop.loop_(), move |active| {
+        let _ = control_stream.set_active(active);
+    });
     let _listener = stream
         .add_local_listener_with_user_data(State {
             format: AudioInfoRaw::default(),
@@ -116,8 +127,7 @@ fn run(level: Level) -> Result<(), Box<dyn Error>> {
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;
             };
-            // Keep the capture stream flowing while the WM is in fullscreen
-            // idle; only the arithmetic that feeds the hidden bar is skipped.
+            // A buffer can still arrive just before deactivation takes effect.
             if state.level.paused.load(Ordering::Relaxed) {
                 return;
             }
