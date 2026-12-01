@@ -217,8 +217,32 @@ impl Drw {
             if visual.is_null() {
                 return Err("no default visual".into());
             }
-            let colormap = xlib::XDefaultColormap(dpy, screen);
-            let depth = xlib::XDefaultDepth(dpy, screen) as u32;
+            Self::with_visual(
+                dpy,
+                screen,
+                root,
+                visual,
+                xlib::XDefaultColormap(dpy, screen),
+                xlib::XDefaultDepth(dpy, screen) as u32,
+            )
+        }
+    }
+
+    /// Build a drawing context on a specific visual. The clipboard strip needs
+    /// the bar's ARGB visual so its translucent panel can be painted directly
+    /// into the shared center window.
+    pub fn with_visual(
+        dpy: *mut Display,
+        screen: c_int,
+        root: Drawable,
+        visual: *mut Visual,
+        colormap: u64,
+        depth: u32,
+    ) -> Result<Drw> {
+        unsafe {
+            if visual.is_null() {
+                return Err("no visual".into());
+            }
             let drawable = xlib::XCreatePixmap(dpy, root, 1, 1, depth);
             let format = xrender::XRenderFindVisualFormat(dpy, visual);
             let picture = if format.is_null() {
@@ -294,6 +318,14 @@ impl Drw {
         let mut clr: XftColor = unsafe { std::mem::zeroed() };
         unsafe {
             if XftColorAllocValue(self.dpy, self.visual, self.colormap, &render, &mut clr) == 0 {
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if c[3] < 0.999 && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!(
+                        "rwm: XftColorAllocValue failed for a translucent color; \
+                         transparency will not render"
+                    );
+                }
                 clr.color = XRenderColor {
                     red: 0xffff,
                     green: 0xffff,
@@ -319,9 +351,11 @@ impl Drw {
         }
     }
 
-    /// Translucent fill for the MPRIS volume track, via an XRender solid
-    /// picture instead of CPU blending.
-    fn rect_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, c: [f32; 4]) {
+    /// Fill a region with an ARGB solid color via an XRender fill picture.
+    /// Unlike `fill_rect` (which uses the root-depth GC and so cannot draw on an
+    /// ARGB-depth offscreen pixmap), this is visual/depth-safe and works for
+    /// both the MPRIS volume track and the clipboard's opaque panel background.
+    pub fn rect_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, c: [f32; 4]) {
         if w <= 0 || h <= 0 || self.picture == 0 {
             return;
         }
@@ -355,8 +389,17 @@ impl Drw {
     }
 
     fn clear_clip(&self) {
+        let r = XRectangle {
+            x: 0,
+            y: 0,
+            width: self.w.min(u16::MAX as u32) as u16,
+            height: self.h.min(u16::MAX as u32) as u16,
+        };
         unsafe {
             XftDrawSetClip(self.xft_draw, ptr::null_mut());
+            if self.picture != 0 {
+                xrender::XRenderSetPictureClipRectangles(self.dpy, self.picture, 0, 0, &r, 1);
+            }
         }
     }
 
@@ -369,7 +412,20 @@ impl Drw {
         };
         unsafe {
             XftDrawSetClipRectangles(self.xft_draw, 0, 0, &r, 1);
+            if self.picture != 0 {
+                xrender::XRenderSetPictureClipRectangles(self.dpy, self.picture, 0, 0, &r, 1);
+            }
         }
+    }
+
+    /// Restrict Xft text and XRender composites to a rectangle on the canvas.
+    pub fn clip_rect(&self, x: i32, y: i32, w: i32, h: i32) {
+        self.set_clip(x, y, w, h);
+    }
+
+    /// Restore drawing to the full canvas after `clip_rect`.
+    pub fn reset_clip(&self) {
+        self.clear_clip();
     }
 
     /// Draws the `drw_text` steps: `XFillRectangle` for the background and
@@ -673,9 +729,239 @@ impl Drw {
         self.picture
     }
 
+    /// Clear the offscreen drawable to fully transparent. Needed before
+    /// compositing an ARGB popup; `fill_rect` cannot erase to alpha zero.
+    pub fn clear(&mut self) {
+        if self.picture == 0 {
+            return;
+        }
+        unsafe {
+            let transparent = xrender::XRenderColor {
+                red: 0,
+                green: 0,
+                blue: 0,
+                alpha: 0,
+            };
+            let solid = xrender::XRenderCreateSolidFill(self.dpy, &transparent);
+            if solid != 0 {
+                xrender::XRenderComposite(
+                    self.dpy,
+                    xrender::PictOpSrc,
+                    solid,
+                    0,
+                    self.picture,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    self.w,
+                    self.h,
+                );
+                xrender::XRenderFreePicture(self.dpy, solid);
+            }
+        }
+    }
+
+    /// Composite premultiplied `0xAARRGGBB` pixels into this drawable with
+    /// `PictOpOver`, so the caller can build antialiased rounded cards on the
+    /// CPU and still get XRender-quality blending.
+    pub fn composite_argb(&self, pixels: &[u32], w: u32, h: u32, x: i32, y: i32) {
+        if self.picture == 0 {
+            return;
+        }
+        let Some((pixmap, picture)) = self.argb_picture(pixels, w, h) else {
+            return;
+        };
+        unsafe {
+            xrender::XRenderComposite(
+                self.dpy,
+                xrender::PictOpOver,
+                picture,
+                0,
+                self.picture,
+                0,
+                0,
+                0,
+                0,
+                x,
+                y,
+                w,
+                h,
+            );
+            xrender::XRenderFreePicture(self.dpy, picture);
+            xlib::XFreePixmap(self.dpy, pixmap);
+        }
+    }
+
+    /// Composite an ARGB image into the offscreen frame with the same vertical
+    /// opacity ramp used by `map_picture(..., fade = 3)`. Keeping the fade in
+    /// the offscreen frame lets callers add opaque content afterward and
+    /// present the completed frame in one operation.
+    pub fn composite_argb_faded(&self, pixels: &[u32], w: u32, h: u32, fade: u8) {
+        if self.picture == 0 || w == 0 || h == 0 {
+            return;
+        }
+        let Some((pixmap, source)) = self.argb_picture(pixels, w, h) else {
+            return;
+        };
+        unsafe {
+            let mask = Self::fade_mask(self.dpy, fade, h);
+            if mask != 0 {
+                xrender::XRenderComposite(
+                    self.dpy,
+                    xrender::PictOpOver,
+                    source,
+                    mask,
+                    self.picture,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    w,
+                    h,
+                );
+                xrender::XRenderFreePicture(self.dpy, mask);
+            } else {
+                xrender::XRenderComposite(
+                    self.dpy,
+                    xrender::PictOpOver,
+                    source,
+                    0,
+                    self.picture,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    w,
+                    h,
+                );
+            }
+            xrender::XRenderFreePicture(self.dpy, source);
+            xlib::XFreePixmap(self.dpy, pixmap);
+        }
+    }
+
+    /// Composite an existing ARGB picture with the vertical opacity ramp into
+    /// this offscreen frame.
+    pub fn blend_picture_faded(&self, src: xrender::Picture, w: u32, h: u32, fade: u8) {
+        if self.picture == 0 || src == 0 || w == 0 || h == 0 {
+            return;
+        }
+        unsafe {
+            let mask = Self::fade_mask(self.dpy, fade, h);
+            if mask != 0 {
+                xrender::XRenderComposite(
+                    self.dpy,
+                    xrender::PictOpOver,
+                    src,
+                    mask,
+                    self.picture,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    w,
+                    h,
+                );
+                xrender::XRenderFreePicture(self.dpy, mask);
+            } else {
+                xrender::XRenderComposite(
+                    self.dpy,
+                    xrender::PictOpOver,
+                    src,
+                    0,
+                    self.picture,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    w,
+                    h,
+                );
+            }
+        }
+    }
+
+    /// Blend an EGL/XRender picture over this offscreen frame.
+    pub fn blend_picture_into_frame(&self, src: xrender::Picture, w: u32, h: u32) {
+        if self.picture == 0 || src == 0 || w == 0 || h == 0 {
+            return;
+        }
+        unsafe {
+            xrender::XRenderComposite(
+                self.dpy,
+                xrender::PictOpOver,
+                src,
+                0,
+                self.picture,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                w,
+                h,
+            );
+        }
+    }
+
+    /// Replace a window region from one completed ARGB frame in a single
+    /// XRender request. Unlike `map_picture`, this does not clear the target in
+    /// a separate operation first.
+    pub fn present_picture(
+        &self,
+        src: xrender::Picture,
+        win: Drawable,
+        visual: *mut Visual,
+        w: u32,
+        h: u32,
+    ) {
+        if src == 0 || w == 0 || h == 0 {
+            return;
+        }
+        unsafe {
+            let format = xrender::XRenderFindVisualFormat(self.dpy, visual);
+            if format.is_null() {
+                return;
+            }
+            let dest = xrender::XRenderCreatePicture(self.dpy, win, format, 0, ptr::null());
+            if dest == 0 {
+                return;
+            }
+            xrender::XRenderComposite(
+                self.dpy,
+                xrender::PictOpSrc,
+                src,
+                0,
+                dest,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                w,
+                h,
+            );
+            xrender::XRenderFreePicture(self.dpy, dest);
+            xlib::XFlush(self.dpy);
+        }
+    }
+
     /// `XRenderComposite(PictOpOver, src, None, dst)` for an ARGB32 source and
-    /// an ARGB32 destination. Used to layer the transparent GL finder overlay
-    /// over the already-faded background frame without clearing it.
+    /// an ARGB32 destination. Layers a transparent surface over an existing
+    /// frame without clearing it.
     pub fn blend_picture(
         &self,
         src: xrender::Picture,
@@ -711,6 +997,7 @@ impl Drw {
                 h,
             );
             xrender::XRenderFreePicture(self.dpy, dest);
+            xlib::XFlush(self.dpy);
         }
     }
 

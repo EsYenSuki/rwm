@@ -42,10 +42,10 @@ use crate::text::FONTS;
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
 const MAX_APPS: usize = 512;
-const MAX_QUERY: usize = 2048;
-const EDGE: i32 = 15;
+pub(crate) const MAX_QUERY: usize = 2048;
+pub(crate) const EDGE: i32 = 15;
 
-const ICON_GAP: i32 = 8;
+pub(crate) const ICON_GAP: i32 = 8;
 const ICON_SIZE: i32 = 22;
 /// AnDWM `scheme[SchemeTitle][ColFg]` (#f8f8f2).
 const FG: (f32, f32, f32) = (248.0 / 255.0, 248.0 / 255.0, 242.0 / 255.0);
@@ -2188,7 +2188,6 @@ impl Finder {
         size: Option<f64>,
         scale: f64,
     ) -> Result<FontBundle> {
-        let scale = if scale > 0.0 { scale } else { 1.0 };
         let names: Vec<String> = if let Some(size) = size {
             let mut names = vec![RESULT_FONT_NAME.to_string()];
             names.extend(
@@ -2200,6 +2199,29 @@ impl Finder {
         } else {
             FONTS.iter().map(|name| (*name).to_string()).collect()
         };
+        Self::font_bundle_named(dpy, screen, &names, scale)
+    }
+
+    /// Build the same GL font bundle from a caller-provided Xft font stack, so
+    /// the clipboard renders card text through the identical FreeType/HarfBuzz
+    /// path Finder uses instead of a second Xft text implementation.
+    pub(crate) fn gl_font_for_names(
+        dpy: *mut xlib::Display,
+        screen: i32,
+        names: &[&str],
+    ) -> Result<GlFont> {
+        let names: Vec<String> = names.iter().map(|name| (*name).to_string()).collect();
+        let bundle = Self::font_bundle_named(dpy, screen, &names, 1.0)?;
+        GlFont::new(&bundle.specs, bundle.height, bundle.hinting, dpy, screen)
+    }
+
+    fn font_bundle_named(
+        dpy: *mut xlib::Display,
+        screen: i32,
+        names: &[String],
+        scale: f64,
+    ) -> Result<FontBundle> {
+        let scale = if scale > 0.0 { scale } else { 1.0 };
         let mut hinting = FontHinting::from_xft_pattern(dpy, screen, ptr::null());
         let mut specs = Vec::new();
         let mut height = 0;
@@ -2276,7 +2298,8 @@ impl Finder {
             let result = Self::font_bundle(dpy, screen, Some(16.0), 1.0)?;
             let font = GlFont::new(&main.specs, main.height, main.hinting, dpy, screen)?;
             let query_font = GlFont::new(&query.specs, query.height, query.hinting, dpy, screen)?;
-            let result_font = GlFont::new(&result.specs, result.height, result.hinting, dpy, screen)?;
+            let result_font =
+                GlFont::new(&result.specs, result.height, result.hinting, dpy, screen)?;
             let query_char_width = query_font.text_width("M").max(1);
             let result_char_width = result_font.text_width("M").max(1);
             self.gl = Some(GlState {

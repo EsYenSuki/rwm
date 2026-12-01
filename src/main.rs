@@ -1,4 +1,5 @@
 mod bar;
+mod clipboard;
 mod config;
 mod drw;
 mod egl;
@@ -128,6 +129,7 @@ fn main() -> Result {
             return Err(err.into());
         }
         if wm.finder_active()
+            || wm.clipboard_active()
             || wm.needs_refresh()
             || next_refresh.saturating_duration_since(Instant::now()).is_zero()
         {

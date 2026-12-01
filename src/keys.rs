@@ -50,6 +50,7 @@ pub enum Action {
     Restart,
     Finder,
     FinderOcr,
+    ClipboardToggle,
     Spawn(&'static str),
 }
 
@@ -126,7 +127,7 @@ pub fn bindings() -> Vec<Key> {
         Key {
             mods: MOD_4,
             keysym: XK_v,
-            action: Spawn("/home/hi/.config/AnDWM/scripts/bin/clyp"),
+            action: ClipboardToggle,
         },
         Key {
             mods: MOD_4,

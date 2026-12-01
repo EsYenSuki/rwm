@@ -37,6 +37,27 @@ pub const FINDER_APP_DIRS: &[&str] = &[
     "~/.local/share/flatpak/exports/share/applications",
     "/var/lib/flatpak/exports/share/applications",
 ];
+
+/// Clipboard popup dimensions and card geometry, matching the Super+V panel.
+/// The width shows three full text cards.
+pub const CLIPBOARD_WIDTH: i32 = 471;
+pub const CLIPBOARD_HEIGHT: i32 = 132;
+/// Height of the clock/search header above the cards.
+pub const CLIPBOARD_SEARCH_H: i32 = 40;
+/// A text card matches the strip's 16:9 card aspect ratio (149x84).
+pub const CLIPBOARD_TEXT_CARD_W: i32 = 149;
+pub const CLIPBOARD_IMAGE_CARD_MIN_W: i32 = 72;
+pub const CLIPBOARD_IMAGE_CARD_MAX_W: i32 = 200;
+/// Horizontal distance one mouse wheel notch scrolls the card strip.
+pub const CLIPBOARD_WHEEL_STEP: i32 = 48;
+/// Duration of the eased horizontal scroll settle.
+pub const CLIPBOARD_SCROLL_MS: u64 = 180;
+/// Maximum number of persisted clipboard entries.
+pub const CLIPBOARD_MAX_ITEMS: usize = 100;
+/// Maximum total bytes of persisted clipboard images.
+pub const CLIPBOARD_MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+/// Delay before a dirty clipboard index is flushed to disk.
+pub const CLIPBOARD_SAVE_DELAY_MS: u64 = 750;
 /// config.def.h `smartgaps`: no outer gap when a monitor shows one window.
 pub const SMARTGAPS: bool = false;
 

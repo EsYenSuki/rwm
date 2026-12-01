@@ -129,11 +129,11 @@ impl Frecency {
                         }
                     }
                     if bad > 0 {
-                        eprintln!("rwm: skipping {bad} malformed Finder frecency lines");
+                        eprintln!("rwm: skipping {bad} malformed search frecency lines");
                     }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => eprintln!("rwm: cannot read Finder frecency cache: {err}"),
+                Err(err) => eprintln!("rwm: cannot read search frecency cache: {err}"),
             }
         }
         Frecency { path, entries }
@@ -180,13 +180,13 @@ impl Frecency {
         if let Some(parent) = path.parent()
             && let Err(err) = fs::create_dir_all(parent)
         {
-            eprintln!("rwm: cannot create Finder state directory: {err}");
+            eprintln!("rwm: cannot create search state directory: {err}");
             return;
         }
         let mut tmp = path.clone().into_os_string();
         tmp.push(".tmp");
         if let Err(err) = fs::write(&tmp, contents).and_then(|()| fs::rename(&tmp, path)) {
-            eprintln!("rwm: cannot write Finder frecency cache: {err}");
+            eprintln!("rwm: cannot write search frecency cache: {err}");
         }
     }
 }
@@ -209,8 +209,8 @@ fn frecency_path() -> Option<PathBuf> {
     state_dir().map(|dir| dir.join("finder-frecency"))
 }
 
-fn load_recent() -> Vec<String> {
-    let Some(path) = recent_path() else {
+fn load_recent_from(path: Option<PathBuf>) -> Vec<String> {
+    let Some(path) = path else {
         return Vec::new();
     };
     fs::read_to_string(path)
@@ -370,15 +370,25 @@ fn token_matches(candidates: &[Candidate], query: &str) -> Vec<Scored> {
 /// using `apps`, `order` and `visible` unchanged.
 pub struct SearchEngine {
     mru: Vec<String>,
+    recent_path: Option<PathBuf>,
     frecency: Frecency,
     cache: Option<FuzzyCache>,
 }
 
 impl SearchEngine {
     pub fn new() -> Self {
+        Self::with_paths(recent_path(), frecency_path())
+    }
+
+    /// Build an engine with its own MRU/frecency files. Callers that need
+    /// different state namespaces (for example, clipboard selections) use
+    /// this instead of sharing Finder's launch history. `None` disables the
+    /// corresponding file.
+    pub fn with_paths(recent_path: Option<PathBuf>, frecency_path: Option<PathBuf>) -> Self {
         SearchEngine {
-            mru: load_recent(),
-            frecency: Frecency::open(frecency_path()),
+            mru: load_recent_from(recent_path.clone()),
+            recent_path,
+            frecency: Frecency::open(frecency_path),
             cache: None,
         }
     }
@@ -472,7 +482,7 @@ impl SearchEngine {
     }
 
     fn save_recent(&self) {
-        let Some(path) = recent_path() else {
+        let Some(path) = &self.recent_path else {
             return;
         };
         let mut text = String::new();
@@ -501,6 +511,7 @@ impl Default for SearchEngine {
 pub(crate) fn empty_for_tests() -> SearchEngine {
     SearchEngine {
         mru: Vec::new(),
+        recent_path: None,
         frecency: Frecency {
             path: None,
             entries: HashMap::new(),

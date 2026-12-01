@@ -79,12 +79,28 @@ const WIDTH_CACHE_MAX: usize = 512;
 impl Metrics {
     pub fn new(dpy: *mut xlib::Display, screen: c_int) -> Result<Metrics> {
         let fontset = Fontset::new(dpy, screen).ok_or("no usable font in fontset")?;
+        Ok(Self::from_fontset(fontset))
+    }
+
+    /// Create metrics with a local font stack, used by popup text that should
+    /// not change the shared bar's typography.
+    pub fn new_with_fonts(
+        dpy: *mut xlib::Display,
+        screen: c_int,
+        fonts: &[&str],
+    ) -> Result<Metrics> {
+        let fontset =
+            Fontset::new_with_fonts(dpy, screen, fonts).ok_or("no usable font in fontset")?;
+        Ok(Self::from_fontset(fontset))
+    }
+
+    fn from_fontset(fontset: Fontset) -> Metrics {
         let font_h = fontset.height();
-        Ok(Metrics {
+        Metrics {
             fontset: RefCell::new(fontset),
             font_h,
             width_cache: RefCell::new(HashMap::new()),
-        })
+        }
     }
 
     /// The Xft font for a fontset entry, used by `drw`'s text drawing.

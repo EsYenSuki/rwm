@@ -45,9 +45,7 @@ use crate::bar::{
     LAYOUT_SYMBOL, Metrics, SYSTRAY_SPACING, TAG_LABEL, TAGS, TRAY_ICON_MAX, TRAY_ICON_MIN,
     VERTPADBAR,
 };
-use crate::config::{
-    self, BORDERPX, FLOATBAR, TOPBAR, TRAY_MENUS_ABOVE_BAR,
-};
+use crate::config::{self, BORDERPX, FLOATBAR, TOPBAR, TRAY_MENUS_ABOVE_BAR};
 use crate::drw::Drw;
 use crate::finder::Finder;
 use crate::keys::{self, Action, GapScope, Key, MOD_4, TAG_COUNT, TAGMASK};
@@ -624,6 +622,7 @@ enum CenterKind {
     Notification,
     History,
     Finder,
+    Clipboard,
 }
 
 /// The last click on a tray icon, used to associate a window the app maps in
@@ -836,6 +835,15 @@ pub struct Wm {
     tag_cursor: u32,
     /// Modal application launcher, including its GL/presentation resources.
     finder: Finder,
+    /// Clipboard history strip and hidden CLIPBOARD owner window.
+    clipboard: crate::clipboard::Clipboard,
+    /// Whether the clipboard modal owns the keyboard and root pointer grabs.
+    clipboard_grabbed: bool,
+    /// Focus to restore when the clipboard modal closes.
+    clipboard_saved_focus: Window,
+    /// Whether the clipboard panel's center window currently shows the hand
+    /// cursor over a draggable card.
+    clipboard_hand_cursor: bool,
     /// Freedesktop notifications and AnDWM's hover history, drawn through the
     /// same center ARGB window as Finder.
     notification: crate::notification::NotificationManager,
@@ -1188,6 +1196,15 @@ impl Wm {
             };
         let metrics = Metrics::new(dpy, screen)?;
         let drw = Drw::new(dpy, screen, root as x11::xlib::Window)?;
+        let mut clipboard = crate::clipboard::Clipboard::new(&conn, root)?;
+        clipboard.prepare(
+            dpy,
+            screen,
+            root as x11::xlib::Window,
+            finder_argb_visual_ptr,
+            finder_argb_colormap as u64,
+            finder_argb_depth as u32,
+        )?;
         let clock_level = if config::CLOCK_ANIMATE {
             Some(crate::sound::start())
         } else {
@@ -1279,6 +1296,10 @@ impl Wm {
             resize_cursors,
             tag_cursor,
             finder: Finder::new(),
+            clipboard,
+            clipboard_grabbed: false,
+            clipboard_saved_focus: NONE,
+            clipboard_hand_cursor: false,
             notification: crate::notification::NotificationManager::new(notification_handle),
             notification_fullscreen: false,
             notification_center_active_last: false,
@@ -1791,7 +1812,12 @@ impl Wm {
     /// Whether `win` may be mapped while `fs_owner` owns its monitor. Every
     /// fullscreen client stays mapped (they form a stack, newest on top), as
     /// do floating overlays; tiled windows stay hidden behind the stack.
-    fn map_allowed(win: Window, floating: bool, fullscreen: bool, fs_owner: Option<Window>) -> bool {
+    fn map_allowed(
+        win: Window,
+        floating: bool,
+        fullscreen: bool,
+        fs_owner: Option<Window>,
+    ) -> bool {
         fs_owner.is_none_or(|owner| owner == win || fullscreen || floating)
     }
 
@@ -1856,7 +1882,11 @@ impl Wm {
         if TRAY_MENUS_ABOVE_BAR {
             *self.tray_click.borrow_mut() = Some(TrayClick {
                 at: Instant::now(),
-                class: if icon != 0 { self.read_wm_class(icon) } else { None },
+                class: if icon != 0 {
+                    self.read_wm_class(icon)
+                } else {
+                    None
+                },
             });
         }
     }
@@ -1887,9 +1917,10 @@ impl Wm {
             return false;
         }
         let menus = self.tray_menus.borrow();
-        if self.read_transient_for(win).is_some_and(|p| {
-            self.is_tray_icon(p) || p == self.tray.window || menus.contains(&p)
-        }) {
+        if self
+            .read_transient_for(win)
+            .is_some_and(|p| self.is_tray_icon(p) || p == self.tray.window || menus.contains(&p))
+        {
             return true;
         }
         let parent = self
@@ -2094,22 +2125,40 @@ impl Wm {
 
     fn read_wm_hints(&self, win: Window) -> (bool, bool) {
         // returns (wants_input, urgent); defaults (true, false)
-        let Ok(cookie) = self.conn.get_property(false, win, AtomEnum::WM_HINTS, AtomEnum::ANY, 0, 9) else {
+        let Ok(cookie) =
+            self.conn
+                .get_property(false, win, AtomEnum::WM_HINTS, AtomEnum::ANY, 0, 9)
+        else {
             return (true, false);
         };
-        let Ok(reply) = cookie.reply() else { return (true, false); };
+        let Ok(reply) = cookie.reply() else {
+            return (true, false);
+        };
         let vals: Vec<u32> = reply.value32().map(|it| it.collect()).unwrap_or_default();
-        if vals.is_empty() { return (true, false); }
+        if vals.is_empty() {
+            return (true, false);
+        }
         let flags = vals[0];
         let input_hint = (flags & (1 << 0)) != 0;
         let urgency_hint = (flags & (1 << 8)) != 0;
-        let wants_input = if input_hint && vals.len() >= 2 { vals[1] != 0 } else { true };
+        let wants_input = if input_hint && vals.len() >= 2 {
+            vals[1] != 0
+        } else {
+            true
+        };
         (wants_input, urgency_hint)
     }
 
     fn read_transient_for(&self, win: Window) -> Option<Window> {
         self.conn
-            .get_property(false, win, self.atoms.wm_transient_for, AtomEnum::WINDOW, 0, 1)
+            .get_property(
+                false,
+                win,
+                self.atoms.wm_transient_for,
+                AtomEnum::WINDOW,
+                0,
+                1,
+            )
             .ok()
             .and_then(|c| c.reply().ok())
             .and_then(|r| r.value32().and_then(|mut it| it.next()))
@@ -2165,14 +2214,7 @@ impl Wm {
     fn read_rwm_monitor(&self, win: Window) -> Option<Rect> {
         let reply = self
             .conn
-            .get_property(
-                false,
-                win,
-                self.atoms.rwm_monitor,
-                AtomEnum::CARDINAL,
-                0,
-                4,
-            )
+            .get_property(false, win, self.atoms.rwm_monitor, AtomEnum::CARDINAL, 0, 4)
             .ok()?
             .reply()
             .ok()?;
@@ -2185,7 +2227,12 @@ impl Wm {
     }
 
     fn monitor_for_saved_rect(&self, rect: Rect) -> Option<usize> {
-        if let Some((i, _)) = self.monitors.iter().enumerate().find(|(_, m)| m.rect == rect) {
+        if let Some((i, _)) = self
+            .monitors
+            .iter()
+            .enumerate()
+            .find(|(_, m)| m.rect == rect)
+        {
             return Some(i);
         }
         let cx = rect.x + rect.w as i32 / 2;
@@ -2259,8 +2306,7 @@ impl Wm {
             }
         }
         let name = self.read_window_name(win);
-        name.starts_with("Qt Selection Owner for ")
-            || name.starts_with("Qt Clipboard Owner for ")
+        name.starts_with("Qt Selection Owner for ") || name.starts_with("Qt Clipboard Owner for ")
     }
 
     fn read_win_type(&self, win: Window) -> WinType {
@@ -2486,7 +2532,11 @@ impl Wm {
                 .override_redirect(1)
                 .event_mask(bar_events);
             // wins[0] is the tag strip; show a hand cursor over its cells.
-            let aux = if i == 0 { aux.cursor(self.tag_cursor) } else { aux };
+            let aux = if i == 0 {
+                aux.cursor(self.tag_cursor)
+            } else {
+                aux
+            };
             self.conn
                 .create_window(
                     self.depth,
@@ -2744,13 +2794,17 @@ impl Wm {
     }
 
     fn monitor_fullscreen(&self, mi: usize) -> bool {
-        self.clients.iter().any(|c| c.fullscreen && c.mon == mi && self.is_visible(c))
+        self.clients
+            .iter()
+            .any(|c| c.fullscreen && c.mon == mi && self.is_visible(c))
     }
 
     /// Owner of a monitor's center window, with Finder overriding notification.
     fn center_kind(&self, mi: usize) -> CenterKind {
         if mi == self.selmon && self.finder.is_active() {
             CenterKind::Finder
+        } else if mi == self.selmon && self.clipboard.is_active() {
+            CenterKind::Clipboard
         } else if mi == self.selmon && self.notification.is_center_active() {
             match self.notification.center_class() {
                 crate::notification::CenterClass::History => CenterKind::History,
@@ -2780,6 +2834,8 @@ impl Wm {
         // title or status sections.
         let cw = if mi == self.selmon && self.finder.is_active() {
             self.finder.popup_width() as i32
+        } else if mi == self.selmon && self.clipboard.is_active() {
+            config::CLIPBOARD_WIDTH
         } else if mi == self.selmon && self.notification.is_center_active() {
             self.notification.popup_size(self.bar_h()).0 as i32
         } else {
@@ -2812,7 +2868,11 @@ impl Wm {
     /// Width of the center clock window: dwm's `dcw`. Only the selected monitor
     /// grows, and the layout keeps the fixed `cw`.
     fn clock_window_width(&self, mi: usize, cw: i32) -> i32 {
-        if mi == self.selmon && (self.finder.is_active() || self.notification.is_center_active()) {
+        if mi == self.selmon
+            && (self.finder.is_active()
+                || self.clipboard.is_active()
+                || self.notification.is_center_active())
+        {
             // The popup geometry is already the full center width; the audio
             // audio animation is suppressed while an overlay owns this window.
             cw
@@ -2862,6 +2922,7 @@ impl Wm {
                 .monitors
                 .iter()
                 .any(|m| m.barcenterwin == win || m.finder_markerwin == win))
+            || (self.clipboard.is_active() && self.monitors.iter().any(|m| m.barcenterwin == win))
             || (self.notification.is_center_active()
                 && self.monitors.iter().any(|m| m.barcenterwin == win));
         if !center_owned {
@@ -2975,7 +3036,10 @@ impl Wm {
         let m = &self.monitors[mi];
         let bh = self.bar_h();
         // If any fullscreen client is on this monitor, hide the bar entirely.
-        let has_fullscreen = self.clients.iter().any(|c| c.fullscreen && c.mon == mi && self.is_visible(c));
+        let has_fullscreen = self
+            .clients
+            .iter()
+            .any(|c| c.fullscreen && c.mon == mi && self.is_visible(c));
         if !m.showbar || has_fullscreen {
             for win in [
                 m.barwin,
@@ -3012,13 +3076,21 @@ impl Wm {
         self.set_mapped(m.bartitlewin, true)?;
 
         let finder_center = mi == self.selmon && self.finder.is_active();
-        let notification_center =
-            mi == self.selmon && !finder_center && self.notification.is_center_active();
+        let clipboard_center = mi == self.selmon && !finder_center && self.clipboard.is_active();
+        let notification_center = mi == self.selmon
+            && !finder_center
+            && !clipboard_center
+            && self.notification.is_center_active();
         let mut show_clock = if finder_center {
             if let Some((cx, cy, cw, ch)) = self.finder_place(mi) {
                 self.place_cached(m.barcenterwin, cx, cy, cw as i32, ch as i32)?;
             }
             true
+        } else if clipboard_center {
+            if let Some((cx, cy, cw, ch)) = self.clipboard_place(mi) {
+                self.place_cached(m.barcenterwin, cx, cy, cw as i32, ch as i32)?;
+            }
+            self.clipboard_place(mi).is_some()
         } else if notification_center {
             if let Some((cx, _width)) = self.clock_place(mi) {
                 let (nw, nh) = self.notification.popup_size(bh);
@@ -3056,13 +3128,7 @@ impl Wm {
 
         if mi == self.selmon {
             let tw = self.tray_width(mi);
-            self.place_cached(
-                self.tray.window,
-                self.tray_x(mi),
-                m.by,
-                tw.max(1),
-                bh,
-            )?;
+            self.place_cached(self.tray.window, self.tray_x(mi), m.by, tw.max(1), bh)?;
             self.set_mapped(self.tray.window, tw > 0)?;
         }
         Ok(())
@@ -3087,7 +3153,11 @@ impl Wm {
             m.barkbwin,
             m.barrightwin,
             m.barcenterwin,
-            if mi == self.selmon { self.tray.window } else { 0 },
+            if mi == self.selmon {
+                self.tray.window
+            } else {
+                0
+            },
             m.mpris_markerwin,
             m.finder_markerwin,
         ] {
@@ -3133,10 +3203,10 @@ impl Wm {
                 ]
                 .contains(&win)
             })
-            || self.clients.iter().any(|c| {
-                c.win == win
-                    || c.edge_wins.contains(&win)
-            })
+            || self
+                .clients
+                .iter()
+                .any(|c| c.win == win || c.edge_wins.contains(&win))
     }
 
     /// Raise or restore the top-right bar and its volume marker relative to
@@ -3184,7 +3254,10 @@ impl Wm {
     /// Something else was just raised above the Finder popup. On the next bar
     /// refresh `stack_finder()` must put it back on top.
     fn invalidate_finder_stacking(&self) {
-        if self.finder.is_active() || self.notification.is_center_active() {
+        if self.finder.is_active()
+            || self.clipboard.is_active()
+            || self.notification.is_center_active()
+        {
             for m in &self.monitors {
                 m.finder_stacked.set(false);
             }
@@ -3224,6 +3297,7 @@ impl Wm {
         }
         let class: &[u8] = match kind {
             CenterKind::Finder => b"finder\0finder\0",
+            CenterKind::Clipboard => b"clipboard\0clipboard\0",
             CenterKind::Notification => b"notification\0notify\0",
             CenterKind::History => b"notification-history\0notify\0",
             CenterKind::Dwm => b"dwm\0dwm\0",
@@ -3346,6 +3420,9 @@ impl Wm {
 
         if self.finder.is_active() {
             let _ = self.finder_close();
+        }
+        if self.clipboard.is_active() {
+            let _ = self.clipboard_close();
         }
 
         while self.monitors.len() > new_rects.len() {
@@ -3519,7 +3596,11 @@ impl Wm {
     }
 
     fn update_active_window(&self) -> Result {
-        let sel = self.monitors.get(self.selmon).and_then(|m| m.sel).unwrap_or(0);
+        let sel = self
+            .monitors
+            .get(self.selmon)
+            .and_then(|m| m.sel)
+            .unwrap_or(0);
         self.conn.change_property32(
             PropMode::REPLACE,
             self.root,
@@ -3592,9 +3673,19 @@ impl Wm {
         };
         // Heuristic STRUT application: only apply left to leftmost monitor, right to rightmost, etc.
         let min_x = self.monitors.iter().map(|mm| mm.rect.x).min().unwrap_or(0);
-        let max_x = self.monitors.iter().map(|mm| mm.rect.x + mm.rect.w as i32).max().unwrap_or(0);
+        let max_x = self
+            .monitors
+            .iter()
+            .map(|mm| mm.rect.x + mm.rect.w as i32)
+            .max()
+            .unwrap_or(0);
         let min_y = self.monitors.iter().map(|mm| mm.rect.y).min().unwrap_or(0);
-        let max_y = self.monitors.iter().map(|mm| mm.rect.y + mm.rect.h as i32).max().unwrap_or(0);
+        let max_y = self
+            .monitors
+            .iter()
+            .map(|mm| mm.rect.y + mm.rect.h as i32)
+            .max()
+            .unwrap_or(0);
         let is_leftmost = m.rect.x == min_x;
         let is_rightmost = (m.rect.x + m.rect.w as i32) == max_x;
         let is_topmost = m.rect.y == min_y;
@@ -3602,7 +3693,14 @@ impl Wm {
         // Apply STRUTs: use cached atoms
         for c in &self.clients {
             let mut v4: Option<[u32; 4]> = None;
-            if let Ok(prop) = self.conn.get_property(false, c.win, self.atoms.net_wm_strut_partial, AtomEnum::CARDINAL, 0, 12) {
+            if let Ok(prop) = self.conn.get_property(
+                false,
+                c.win,
+                self.atoms.net_wm_strut_partial,
+                AtomEnum::CARDINAL,
+                0,
+                12,
+            ) {
                 if let Ok(r2) = prop.reply() {
                     if let Some(vals) = r2.value32() {
                         let v: Vec<u32> = vals.collect();
@@ -3613,7 +3711,14 @@ impl Wm {
                 }
             }
             if v4.is_none() {
-                if let Ok(prop) = self.conn.get_property(false, c.win, self.atoms.net_wm_strut, AtomEnum::CARDINAL, 0, 4) {
+                if let Ok(prop) = self.conn.get_property(
+                    false,
+                    c.win,
+                    self.atoms.net_wm_strut,
+                    AtomEnum::CARDINAL,
+                    0,
+                    4,
+                ) {
                     if let Ok(r2) = prop.reply() {
                         if let Some(vals) = r2.value32() {
                             let v: Vec<u32> = vals.collect();
@@ -3657,8 +3762,7 @@ impl Wm {
     /// keyboard behind our back, instead of being indistinguishable from a
     /// focus change rwm itself requested.
     fn set_focus_window(&mut self, win: Window, revert_to: InputFocus) -> Result {
-        self.conn
-            .set_input_focus(revert_to, win, CURRENT_TIME)?;
+        self.conn.set_input_focus(revert_to, win, CURRENT_TIME)?;
         self.intended_focus = Some(win);
         Ok(())
     }
@@ -3681,7 +3785,7 @@ impl Wm {
         // Finder owns keyboard focus while it is modal. Layout and mapping work
         // may still update the selection and border colours, but must not hand
         // X input focus to a client behind the popup.
-        if self.finder.is_active() {
+        if self.finder.is_active() || self.clipboard.is_active() {
             self.conn.flush()?;
             let _ = self.update_active_window();
             return Ok(());
@@ -3769,7 +3873,10 @@ impl Wm {
     /// rwm's border still claims another window is focused. Listening for
     /// FocusIn is what makes the visible focus state match the real one.
     fn focus_in(&mut self, _e: &FocusInEvent) -> Result {
-        if self.finder.is_active() || self.notification.has_input_focus() {
+        if self.finder.is_active()
+            || self.clipboard.is_active()
+            || self.notification.has_input_focus()
+        {
             return Ok(());
         }
         let Some(intended) = self.intended_focus else {
@@ -4009,7 +4116,12 @@ impl Wm {
             self.resize_bar_win(mi)?;
             if fs_on(mi) {
                 let mrect = self.monitors[mi].rect;
-                let frect = Rect { x: mrect.x, y: mrect.y, w: mrect.w, h: mrect.h };
+                let frect = Rect {
+                    x: mrect.x,
+                    y: mrect.y,
+                    w: mrect.w,
+                    h: mrect.h,
+                };
                 for &(fidx, fwin) in &fullscreen[mi] {
                     let (rect, changed) = self.place_client(&self.clients[fidx], frect)?;
                     self.clients[fidx].geom = rect;
@@ -4063,8 +4175,8 @@ impl Wm {
             let owner = fullscreen
                 .get(c.mon)
                 .and_then(|stack| stack.first().map(|(_, w)| *w));
-            let shown = self.is_visible(c)
-                && Self::map_allowed(c.win, c.floating, c.fullscreen, owner);
+            let shown =
+                self.is_visible(c) && Self::map_allowed(c.win, c.floating, c.fullscreen, owner);
             if shown {
                 self.wm_map(c.win)?;
             } else {
@@ -4103,14 +4215,16 @@ impl Wm {
             .collect();
         raised.sort_unstable_by_key(|(seq, _)| *seq);
         for (_, win) in raised {
-            self.conn.configure_window(
-                win,
-                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-            )?;
+            self.conn
+                .configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
         }
         // The pass above puts floating clients above their own resize zones,
         // so put the zones back directly over them.
-        for c in self.clients.iter().filter(|c| c.floating && self.is_visible(c)) {
+        for c in self
+            .clients
+            .iter()
+            .filter(|c| c.floating && self.is_visible(c))
+        {
             if let Some((_, r, _)) = boxes.iter().find(|(w, _, _)| *w == c.win) {
                 self.place_edge_zones(c.edge_wins, c.win, *r, true)?;
             }
@@ -4195,12 +4309,18 @@ impl Wm {
         // Minimal restack for above/below (avoid conflict: above wins)
         for c in self.clients.iter().rev() {
             if c.below && !c.above && self.is_visible(c) {
-                let _ = self.conn.configure_window(c.win, &ConfigureWindowAux::new().stack_mode(StackMode::BELOW));
+                let _ = self.conn.configure_window(
+                    c.win,
+                    &ConfigureWindowAux::new().stack_mode(StackMode::BELOW),
+                );
             }
         }
         for c in &self.clients {
             if c.above && self.is_visible(c) {
-                let _ = self.conn.configure_window(c.win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+                let _ = self.conn.configure_window(
+                    c.win,
+                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                );
             }
         }
         // `_NET_WM_STATE_ABOVE` clients were just raised; keep the bar layer
@@ -4300,7 +4420,12 @@ impl Wm {
         }
 
         let tags = initial_tags.unwrap_or_else(|| self.tags_of(mi));
-        let mut geom = Rect { x: 0, y: 0, w: 0, h: 0 };
+        let mut geom = Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        };
         if should_float || is_dock_or_desktop {
             // Dialogs and other requested-floating windows get their size from
             // WM_NORMAL_HINTS when available, then center below the bar or on
@@ -4379,12 +4504,9 @@ impl Wm {
         }
         self.conn.change_window_attributes(
             win,
-            &ChangeWindowAttributesAux::new()
-                .event_mask(
-                    EventMask::ENTER_WINDOW
-                        | EventMask::PROPERTY_CHANGE
-                        | EventMask::FOCUS_CHANGE,
-                ),
+            &ChangeWindowAttributesAux::new().event_mask(
+                EventMask::ENTER_WINDOW | EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE,
+            ),
         )?;
         self.grab_buttons(win)?;
         // Some clients set _NET_WM_STATE_FULLSCREEN on the window before
@@ -4652,10 +4774,12 @@ impl Wm {
         status_next: Instant,
         clock_animate: bool,
         finder_active: bool,
+        clipboard_active: bool,
         notification_center_active: bool,
         scroll_active: bool,
         scroll_next: Instant,
         finder_next: Option<Instant>,
+        clipboard_next: Option<Instant>,
         fullscreen_idle: bool,
     ) -> Instant {
         if fullscreen_idle {
@@ -4668,9 +4792,10 @@ impl Wm {
         // Clamp the poll timeout to BAR_TICK while the clock visualizer is
         // enabled. Sampling only when the last sample already differs from the
         // drawn width misses levels that arrive just after the deadline was
-        // computed, which left idle animation at 1 fps. Finder and notification
-        // history own the center window and freeze the animated clock width.
-        if clock_animate && !finder_active && !notification_center_active {
+        // computed, which left idle animation at 1 fps. Finder, clipboard and
+        // notification history own the center window and freeze the animated
+        // clock width.
+        if clock_animate && !finder_active && !clipboard_active && !notification_center_active {
             next = next.min(now + BAR_TICK);
         }
         if scroll_active {
@@ -4678,6 +4803,9 @@ impl Wm {
         }
         if let Some(finder_next) = finder_next {
             next = next.min(finder_next);
+        }
+        if let Some(clipboard_next) = clipboard_next {
+            next = next.min(clipboard_next);
         }
         next.min(now + IDLE_POLL)
     }
@@ -4695,7 +4823,9 @@ impl Wm {
     /// bar task (PipeWire level math, status sampling, title scroll, repaints)
     /// can be skipped. Finder keeps its frames even on a fullscreen monitor.
     fn bar_suspended_now(&self) -> bool {
-        !self.finder.is_active() && self.monitor_fullscreen(self.selmon)
+        !self.finder.is_active()
+            && !self.clipboard.is_active()
+            && self.monitor_fullscreen(self.selmon)
     }
 
     /// Applies the current fullscreen-idle state. Called after every event batch
@@ -4725,16 +4855,22 @@ impl Wm {
             // 30 ms for the slower fades, 500 ms for the caret.
             self.finder.next_tick(now)
         });
+        let clipboard_active = self.clipboard.is_active();
+        let clipboard_next = clipboard_active
+            .then(|| self.clipboard.next_tick(now))
+            .flatten();
         let notification_center_active = self.notification.is_center_active();
         let next = Self::bar_next_tick(
             now,
             self.status.next_sample(),
             config::CLOCK_ANIMATE,
             finder_active,
+            clipboard_active,
             notification_center_active,
             self.scroll_active(),
             self.mpris_scroll_next,
             finder_next,
+            clipboard_next,
             self.bar_suspended,
         );
         if !self.bar_suspended && self.notification.is_active() {
@@ -4742,6 +4878,10 @@ impl Wm {
         } else {
             next
         }
+    }
+
+    pub fn clipboard_active(&self) -> bool {
+        self.clipboard.is_active()
     }
 
     /// Recomputes and updates the positions and widths of all bar windows.
@@ -4762,6 +4902,202 @@ impl Wm {
         // it unanimated, so the center window's own geometry is the popup.
         debug_assert_eq!(width, w as i32);
         Some((x, m.by, w, h))
+    }
+
+    /// Center the fixed clipboard panel on the clock window, flush with the top
+    /// of the bar.
+    fn clipboard_place(&self, mi: usize) -> Option<(i32, i32, u32, u32)> {
+        let m = &self.monitors[mi];
+        let (x, width) = self.clock_place(mi)?;
+        let w = config::CLIPBOARD_WIDTH;
+        // `barwidths()` reserved exactly `CLIPBOARD_WIDTH` while the strip is
+        // open, and `clock_window_width()` keeps it unanimated.
+        debug_assert_eq!(width, w);
+        Some((x, m.by, w as u32, config::CLIPBOARD_HEIGHT as u32))
+    }
+
+    fn clipboard_pointer_inside(&self, x: i32, y: i32) -> bool {
+        self.clipboard_place(self.selmon)
+            .is_some_and(|(px, py, w, h)| {
+                x >= px && x < px + w as i32 && y >= py && y < py + h as i32
+            })
+    }
+
+    /// Remembers which window had X input focus before the clipboard strip took
+    /// over, so closing it can hand the keyboard back. Mirrors
+    /// `remember_finder_focus`, using a `Window` sentinel instead of an `Option`.
+    fn remember_clipboard_focus(&mut self) -> Result {
+        if self.clipboard_saved_focus != NONE {
+            return Ok(());
+        }
+        let focused = self.conn.get_input_focus()?.reply()?.focus;
+        let clipboard_window = self.monitors.iter().any(|m| m.barcenterwin == focused);
+        let real_window = focused != u32::from(InputFocus::NONE)
+            && focused != u32::from(InputFocus::POINTER_ROOT)
+            && focused != self.root
+            && !clipboard_window;
+        self.clipboard_saved_focus = if real_window { focused } else { NONE };
+        Ok(())
+    }
+
+    /// Gives X input focus back to the window that had it before the clipboard
+    /// strip. If it was destroyed while the strip was open, fall back to root.
+    fn restore_clipboard_focus(&mut self) -> Result {
+        let saved = self.clipboard_saved_focus;
+        self.clipboard_saved_focus = NONE;
+        let alive = saved != NONE
+            && self
+                .conn
+                .get_window_attributes(saved)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some();
+        let win = if alive { saved } else { self.root };
+        self.set_focus_window(win, InputFocus::PARENT)?;
+        self.conn.flush()?;
+        Ok(())
+    }
+
+    fn clipboard_open(&mut self) -> Result {
+        // An already-open strip with no grabs can only happen on restart paths;
+        // install the grabs without resetting the visible state.
+        if (self.clipboard.is_active() && self.clipboard_grabbed)
+            || self.finder_argb_visual == 0
+            || self.finder_argb_visual_ptr.is_null()
+        {
+            return Ok(());
+        }
+        // Finder keeps priority over the clipboard: never open the strip under
+        // the modal launcher.
+        if self.finder.is_active() {
+            return Ok(());
+        }
+        // Key dispatch has already synchronized selmon to the pointer. Avoid a
+        // second query_pointer round trip on the Super+V open path.
+        let mon = &self.monitors[self.selmon];
+        let fullscreen = mon.sel.is_some_and(|w| {
+            self.clients
+                .iter()
+                .find(|c| c.win == w)
+                .is_some_and(|c| c.geom.w >= mon.rect.w && c.geom.h >= mon.rect.h)
+        });
+        if fullscreen {
+            return Ok(());
+        }
+        self.remember_clipboard_focus()?;
+        self.clipboard.open();
+        self.set_bar_class(self.selmon)?;
+        self.stack_finder(self.selmon, true)?;
+        let win = self.monitors[self.selmon].barcenterwin;
+        let _ = self
+            .conn
+            .grab_keyboard(true, win, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)?
+            .reply();
+        let status = self
+            .conn
+            .grab_pointer(
+                true,
+                self.root,
+                EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+                NONE,
+                NONE,
+                CURRENT_TIME,
+            )?
+            .reply()?
+            .status;
+        if status != GrabStatus::SUCCESS {
+            let _ = self.conn.ungrab_keyboard(CURRENT_TIME);
+            return self.clipboard_close();
+        }
+        self.clipboard_grabbed = true;
+        self.set_focus_window(win, InputFocus::PARENT)?;
+        self.conn.flush()?;
+        self.bar_dirty = true;
+        Ok(())
+    }
+
+    /// Show the hand cursor while the pointer is over a draggable clipboard
+    /// card. The center window keeps its normal inherited cursor otherwise.
+    fn set_clipboard_cursor(&mut self, hand: bool) -> Result {
+        if self.clipboard_hand_cursor == hand {
+            return Ok(());
+        }
+        let win = self.monitors[self.selmon].barcenterwin;
+        let cursor = if hand { self.tag_cursor } else { 0 };
+        self.conn
+            .change_window_attributes(win, &ChangeWindowAttributesAux::new().cursor(cursor))?;
+        self.clipboard_hand_cursor = hand;
+        Ok(())
+    }
+
+    /// Tears down the clipboard modal. Safe to call after the strip closed
+    /// itself on Escape, Return, a click or an outside click.
+    fn clipboard_close(&mut self) -> Result {
+        self.clipboard.close();
+        self.set_clipboard_cursor(false)?;
+        // Resizing the center window back to a clock or notification generates
+        // an EnterNotify at the old pointer position; suppress that synthetic
+        // crossing for one grace period like Finder does.
+        let (rx, ry) = self.pointer_root().unwrap_or((0, 0));
+        self.notification.arm_hover_grace(rx, ry);
+        if self.clipboard_grabbed {
+            self.clipboard_grabbed = false;
+            let _ = self.conn.ungrab_keyboard(CURRENT_TIME);
+            let _ = self.conn.ungrab_pointer(CURRENT_TIME);
+        }
+        self.restore_clipboard_focus()?;
+        for mi in 0..self.monitors.len() {
+            self.set_bar_class(mi)?;
+            self.stack_finder(mi, false)?;
+            let win = self.monitors[mi].barcenterwin;
+            self.geom_cache.borrow_mut().remove(&win);
+            self.clock_drawn.borrow_mut().remove(&win);
+            self.force_windows.borrow_mut().insert(win);
+        }
+        self.bar_dirty = true;
+        Ok(())
+    }
+
+    fn clipboard_toggle(&mut self) -> Result {
+        if self.clipboard.is_active() {
+            self.clipboard_close()
+        } else {
+            self.clipboard_open()
+        }
+    }
+
+    fn clipboard_draw(&mut self) -> Result {
+        if !self.clipboard.is_active() {
+            return Ok(());
+        }
+        if self.finder_argb_visual == 0 || self.finder_argb_visual_ptr.is_null() {
+            return self.clipboard_close();
+        }
+        let mi = self.selmon;
+        if self.monitor_fullscreen(mi) {
+            return Ok(());
+        }
+        let Some((_x, _y, _w, _h)) = self.clipboard_place(mi) else {
+            return Ok(());
+        };
+        let win = self.monitors[mi].barcenterwin;
+        let screen = self.drw.screen();
+        let visual = self.finder_argb_visual_ptr;
+        let clock_text = self.clock.clone();
+        if self
+            .clipboard
+            .draw(&self.metrics, screen, visual, win as u64, &clock_text)
+            .is_err()
+        {
+            // A failed XRender init must not kill the WM loop; drop the modal
+            // state and let the next refresh draw the normal clock.
+            return self.clipboard_close();
+        }
+        self.geom_cache.borrow_mut().remove(&win);
+        self.conn.flush()?;
+        Ok(())
     }
 
     fn pointer_root(&self) -> Result<(i32, i32)> {
@@ -4905,6 +5241,10 @@ impl Wm {
         {
             return Ok(());
         }
+        // Finder keeps priority over the clipboard: opening it drops the strip.
+        if self.clipboard.is_active() {
+            self.clipboard_close()?;
+        }
         self.selmon = self.finder_pointer_monitor()?;
         let mon = &self.monitors[self.selmon];
         let fullscreen = mon.sel.is_some_and(|w| {
@@ -5033,7 +5373,10 @@ impl Wm {
     /// repaint of the clock or status bar does not swap pixels needlessly.
     fn notification_draw(&mut self) -> Result {
         let force = self.notification_force.take();
-        if !self.notification.is_center_active() || self.finder.is_active() {
+        if !self.notification.is_center_active()
+            || self.finder.is_active()
+            || self.clipboard.is_active()
+        {
             return Ok(());
         }
         if force {
@@ -5243,7 +5586,9 @@ impl Wm {
                 }
             }
             if !(mi == self.selmon
-                && (self.finder.is_active() || self.notification.is_center_active()))
+                && (self.finder.is_active()
+                    || self.clipboard.is_active()
+                    || self.notification.is_center_active()))
             {
                 self.draw_clock(mi)?;
             }
@@ -5257,12 +5602,13 @@ impl Wm {
     /// redraws the bars only when their contents or layout changed. Window
     /// motion and client configure events do not get here.
     pub fn refresh(&mut self) -> Result {
+        let clipboard_notice = self.clipboard.take_notice();
         // A transition forces bar_dirty above, so the frame that enters or
         // leaves fullscreen still runs the full path. Steady-state timed ticks
         // while fullscreen take the cheap path below.
         self.sync_bar_suspended();
         let mut bars = std::mem::take(&mut self.bar_dirty);
-        if self.bar_suspended && !bars && !self.finder.is_active() {
+        if self.bar_suspended && !bars && !self.finder.is_active() && !self.clipboard.is_active() {
             // Keep draining notification events with fullscreen=true so they
             // are filed in history instead of popping up when fullscreen ends.
             // Everything else (PipeWire sampling, status, scrolling titles and
@@ -5278,8 +5624,13 @@ impl Wm {
             self.finder_open()?;
         }
         let finder_active = self.finder.is_active();
-        self.notification.set_finder_active(finder_active);
+        // The strip's caret blink and delayed disk flush run on the bar tick.
+        let clipboard_dirty = self.clipboard.tick(Instant::now());
+        let clipboard_active = self.clipboard.is_active();
+        self.notification
+            .set_finder_active(finder_active || clipboard_active);
         bars |= finder_dirty;
+        bars |= clipboard_dirty;
         let notification_was_active = self.notification_center_active_last;
         let notification_had_focus = self.notification.has_input_focus();
         let fullscreen = self.monitor_fullscreen(self.selmon);
@@ -5290,6 +5641,19 @@ impl Wm {
             }
             self.notification_fullscreen = fullscreen;
         }
+        if let Some(notice) = clipboard_notice {
+            if !fullscreen && !finder_active && !clipboard_active {
+                let clock_min = self.metrics.text_width(&self.clock) + 2 * CLOCKPAD;
+                self.notification.show_clipboard(
+                    notice.text,
+                    notice.png.as_deref(),
+                    clock_min,
+                    self.bar_h(),
+                );
+                self.notification_force.set(true);
+                bars = true;
+            }
+        }
         if self
             .notification
             .poll(fullscreen, self.bar_h(), Instant::now())?
@@ -5299,7 +5663,7 @@ impl Wm {
         self.sync_center_class()?;
         let notification_active = self.notification.is_center_active();
         let notification_has_focus = self.notification.has_input_focus();
-        if !finder_active && notification_had_focus != notification_has_focus {
+        if !finder_active && !clipboard_active && notification_had_focus != notification_has_focus {
             if notification_has_focus {
                 let win = self.monitors[self.selmon].barcenterwin;
                 self.set_focus_window(win, InputFocus::PARENT)?;
@@ -5309,7 +5673,7 @@ impl Wm {
                 self.focus()?;
             }
         }
-        if notification_was_active && !notification_active && !finder_active {
+        if notification_was_active && !notification_active && !finder_active && !clipboard_active {
             // A pointer event may have closed history before refresh ran, so
             // the cached clock frame is stale even though the manager now says
             // it is inactive. Force a real repaint, not just a geometry update.
@@ -5335,7 +5699,8 @@ impl Wm {
         // owns the center window, so its resize deadline never competes with
         // the popup frames. Still sample the level so it resumes in sync.
         let clock_level_changed = self.update_clock_anim();
-        let clock_anim = !finder_active && !notification_active && clock_level_changed;
+        let clock_anim =
+            !finder_active && !clipboard_active && !notification_active && clock_level_changed;
         if self.update_status() {
             bars = true;
         }
@@ -5366,6 +5731,12 @@ impl Wm {
                     self.stack_finder(self.selmon, true)?;
                     self.conn.flush()?;
                 }
+            } else if clipboard_active {
+                self.clipboard_draw()?;
+                if self.clipboard.is_active() {
+                    self.stack_finder(self.selmon, true)?;
+                    self.conn.flush()?;
+                }
             } else if notification_active {
                 self.notification_draw()?;
                 if self.notification.is_center_active() {
@@ -5378,7 +5749,9 @@ impl Wm {
             for mi in 0..self.monitors.len() {
                 if self.monitors[mi].showbar
                     && !(mi == self.selmon
-                        && (self.finder.is_active() || self.notification.is_center_active()))
+                        && (self.finder.is_active()
+                            || self.clipboard.is_active()
+                            || self.notification.is_center_active()))
                 {
                     self.draw_clock(mi)?;
                 }
@@ -5527,7 +5900,7 @@ impl Wm {
         if mi != self.selmon {
             return Ok(false);
         }
-        if self.finder.is_active() || self.monitor_fullscreen(mi) {
+        if self.finder.is_active() || self.clipboard.is_active() || self.monitor_fullscreen(mi) {
             return Ok(true);
         }
         if !self.notification_clock_hit(mi, e.event_x as i32) {
@@ -5551,7 +5924,7 @@ impl Wm {
         if mi != self.selmon {
             return Ok(false);
         }
-        if self.finder.is_active() {
+        if self.finder.is_active() || self.clipboard.is_active() {
             return Ok(true);
         }
         let dirty = self.notification.leave(self.bar_h());
@@ -5566,7 +5939,7 @@ impl Wm {
         if mi != self.selmon {
             return Ok(false);
         }
-        if self.finder.is_active() || self.monitor_fullscreen(mi) {
+        if self.finder.is_active() || self.clipboard.is_active() || self.monitor_fullscreen(mi) {
             return Ok(true);
         }
         if !self.notification_clock_hit(mi, e.event_x as i32) {
@@ -5590,7 +5963,7 @@ impl Wm {
         if mi != self.selmon {
             return Ok(false);
         }
-        if self.finder.is_active() || self.monitor_fullscreen(mi) {
+        if self.finder.is_active() || self.clipboard.is_active() || self.monitor_fullscreen(mi) {
             return Ok(true);
         }
         // Without an active popup, clicks on the clock remain ordinary root
@@ -5647,6 +6020,25 @@ impl Wm {
     }
 
     pub fn handle(&mut self, event: Event) -> Result {
+        // Selection traffic for the clipboard's hidden owner window must reach
+        // the clipboard even while Finder or the strip is modal: a new copy can
+        // arrive, and other clients can request the CLIPBOARD we own.
+        match &event {
+            Event::SelectionNotify(e) if e.requestor == self.clipboard.selection_window() => {
+                return self.clipboard.selection_reply(&self.conn, e);
+            }
+            Event::SelectionRequest(e) if self.clipboard.is_selection(e.selection) => {
+                return self.clipboard.selection_request(&self.conn, e);
+            }
+            Event::SelectionClear(e) if self.clipboard.is_selection(e.selection) => {
+                self.clipboard.clear_ownership(e);
+                return Ok(());
+            }
+            Event::XfixesSelectionNotify(e) if self.clipboard.is_selection(e.selection) => {
+                return self.clipboard.selection_owner_changed(&self.conn, e);
+            }
+            _ => {}
+        }
         // While the finder is modal it owns keyboard and button input before
         // any of the ordinary WM bindings, as in dwm's buttonpress/keypress.
         if self.finder.is_active() {
@@ -5688,6 +6080,66 @@ impl Wm {
                         && let Some((_, popup_y, _, _)) = self.finder_place(self.selmon)
                     {
                         self.finder.motion(ry, popup_y, self.bar_h());
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        // The clipboard strip is modal while open: it owns keyboard and pointer
+        // input before any ordinary WM bindings, exactly like Finder.
+        if self.clipboard.is_active() {
+            match &event {
+                Event::KeyPress(e) => {
+                    let sym = self.event_keysym(&e);
+                    self.clipboard
+                        .keypress(&self.conn, sym, u16::from(e.state) & CLEAN_MASK)?;
+                    if !self.clipboard.is_active() {
+                        // Escape, Return or Enter closed the strip inside itself.
+                        self.clipboard_close()?;
+                    } else {
+                        self.bar_dirty = true;
+                    }
+                    return Ok(());
+                }
+                Event::ButtonPress(e) => {
+                    let (rx, ry) = (e.root_x as i32, e.root_y as i32);
+                    if !self.clipboard_pointer_inside(rx, ry) {
+                        self.clipboard_close()?;
+                        self.finder_focus_pointer(rx, ry)?;
+                        return Ok(());
+                    }
+                    if let Some((px, py, _, _)) = self.clipboard_place(self.selmon) {
+                        self.clipboard
+                            .button_press(e.detail, u16::from(e.state), rx - px, ry - py);
+                    }
+                    if !self.clipboard.is_active() {
+                        self.clipboard_close()?;
+                    } else {
+                        self.bar_dirty = true;
+                    }
+                    return Ok(());
+                }
+                Event::ButtonRelease(e) => {
+                    let (rx, ry) = (e.root_x as i32, e.root_y as i32);
+                    if let Some((px, py, _, _)) = self.clipboard_place(self.selmon) {
+                        self.clipboard
+                            .button_release(&self.conn, e.detail, rx - px, ry - py)?;
+                    }
+                    if !self.clipboard.is_active() {
+                        // A click on a card took ownership and closed the strip.
+                        self.clipboard_close()?;
+                    } else {
+                        self.bar_dirty = true;
+                    }
+                    return Ok(());
+                }
+                Event::MotionNotify(e) => {
+                    let (rx, ry) = (e.root_x as i32, e.root_y as i32);
+                    if let Some((px, py, _, _)) = self.clipboard_place(self.selmon) {
+                        let (x, y) = (rx - px, ry - py);
+                        self.clipboard.motion(x, y, u16::from(e.state));
+                        self.set_clipboard_cursor(self.clipboard.draggable_at(x, y))?;
                     }
                     return Ok(());
                 }
@@ -5736,9 +6188,7 @@ impl Wm {
                         .get_window_attributes(e.window)
                         .ok()
                         .and_then(|c| c.reply().ok())
-                        .is_some_and(|a| {
-                            a.override_redirect || a.class == WindowClass::INPUT_ONLY
-                        });
+                        .is_some_and(|a| a.override_redirect || a.class == WindowClass::INPUT_ONLY);
                     if unmanaged || is_popup_win_type(self.read_win_type(e.window)) {
                         let _ = self.conn.map_window(e.window);
                         self.track_tray_menu(e.window)?;
@@ -6020,11 +6470,20 @@ impl Wm {
                 // windows. Crossing between them must not dirty the bars: that
                 // made the final `stack_finder()` restack them on every crossing,
                 // so the hover produced an endless enter/leave/flicker loop.
-                let finder_crossing = self.finder.is_active()
+                let clipboard_crossing = self.clipboard.is_active()
+                    && self.monitors.iter().any(|m| m.barcenterwin == e.event);
+                let finder_crossing = (self.finder.is_active()
                     && self
                         .monitors
                         .iter()
-                        .any(|m| m.barcenterwin == e.event || m.finder_markerwin == e.event);
+                        .any(|m| m.barcenterwin == e.event || m.finder_markerwin == e.event))
+                    || clipboard_crossing;
+                if clipboard_crossing
+                    && let Some((px, py, _, _)) = self.clipboard_place(self.selmon)
+                {
+                    let (x, y) = (e.root_x as i32 - px, e.root_y as i32 - py);
+                    self.set_clipboard_cursor(self.clipboard.draggable_at(x, y))?;
+                }
                 if finder_crossing {
                     return Ok(());
                 }
@@ -6040,7 +6499,7 @@ impl Wm {
                 }
                 // Moving the pointer to another monitor selects it and unfocuses
                 // the previously focused monitor's window.
-                if !self.finder.is_active() {
+                if !self.finder.is_active() && !self.clipboard.is_active() {
                     self.activate_monitor_at(e.root_x as i32, e.root_y as i32)?;
                 }
                 if let Some(mi) = self
@@ -6071,10 +6530,11 @@ impl Wm {
                     }
                     return Ok(());
                 }
-                // While Finder is modal, a pointer crossing must not change the
-                // selected client or focus it. The popup keeps keyboard focus
-                // until Finder closes and restores the saved window.
-                if self.finder.is_active() {
+                // While Finder or the clipboard strip is modal, a pointer
+                // crossing must not change the selected client or focus it. The
+                // popup keeps keyboard focus until it closes and restores the
+                // saved window.
+                if self.finder.is_active() || self.clipboard.is_active() {
                     return Ok(());
                 }
                 let found = self
@@ -6097,11 +6557,13 @@ impl Wm {
                 }
             }
             Event::LeaveNotify(e) => {
-                let finder_crossing = self.finder.is_active()
+                let finder_crossing = (self.finder.is_active()
                     && self
                         .monitors
                         .iter()
-                        .any(|m| m.barcenterwin == e.event || m.finder_markerwin == e.event);
+                        .any(|m| m.barcenterwin == e.event || m.finder_markerwin == e.event))
+                    || (self.clipboard.is_active()
+                        && self.monitors.iter().any(|m| m.barcenterwin == e.event));
                 if finder_crossing {
                     return Ok(());
                 }
@@ -6429,8 +6891,13 @@ impl Wm {
             // icon window both in `window` and in data.l[1]. Accept either
             // convention so different toolkits can dock.
             let data = e.data.as_data32();
-            let icon = data.get(2).copied().or_else(|| data.get(1).copied()).unwrap_or(0);
-            if e.window == self.tray.window || icon == e.window
+            let icon = data
+                .get(2)
+                .copied()
+                .or_else(|| data.get(1).copied())
+                .unwrap_or(0);
+            if e.window == self.tray.window
+                || icon == e.window
                 || data.get(1).copied().unwrap_or(0) == e.window
             {
                 if self.tray.opcode(&self.conn, self.tray.window, &data)? {
@@ -6514,42 +6981,76 @@ impl Wm {
             if self.is_managed(win) {
                 let mut changed = false;
                 for atom in [atom1, atom2] {
-                    if atom == 0 { continue; }
+                    if atom == 0 {
+                        continue;
+                    }
                     if let Some(idx) = self.clients.iter().position(|c| c.win == win) {
                         if atom == self.atoms.net_wm_state_fullscreen {
                             let is_fs = self.clients[idx].fullscreen;
-                            let want = match action { 0 => false, 1 => true, 2 => !is_fs, _ => is_fs };
+                            let want = match action {
+                                0 => false,
+                                1 => true,
+                                2 => !is_fs,
+                                _ => is_fs,
+                            };
                             if want != is_fs {
                                 self.toggle_fullscreen_for(win)?;
                                 changed = true;
                             }
-                        } else if atom == self.atoms.net_wm_state_maximized_horz || atom == self.atoms.net_wm_state_maximized_vert {
+                        } else if atom == self.atoms.net_wm_state_maximized_horz
+                            || atom == self.atoms.net_wm_state_maximized_vert
+                        {
                             self.apply_maximize_request(win, atom, action)?;
                             changed = true;
                         } else {
-                            let cur = if atom == self.atoms.net_wm_state_above { self.clients[idx].above }
-                                else if atom == self.atoms.net_wm_state_below { self.clients[idx].below }
-                                else if atom == self.atoms.net_wm_state_modal { self.clients[idx].is_modal }
-                                else if atom == self.atoms.net_wm_state_demands_attention { self.clients[idx].demands_attention }
-                                else if atom == self.atoms.net_wm_state_hidden { self.clients[idx].hidden }
-                                else if atom == self.atoms.net_wm_state_sticky { self.clients[idx].sticky }
-                                else if atom == self.atoms.net_wm_state_skip_taskbar { self.clients[idx].skip_taskbar }
-                                else if atom == self.atoms.net_wm_state_skip_pager { self.clients[idx].skip_pager }
-                                else { false };
-                            let want = match action { 0 => false, 1 => true, 2 => !cur, _ => cur };
-                            if atom == self.atoms.net_wm_state_above { self.clients[idx].above = want; }
-                            else if atom == self.atoms.net_wm_state_below { self.clients[idx].below = want; }
-                            else if atom == self.atoms.net_wm_state_modal { self.clients[idx].is_modal = want; }
-                            else if atom == self.atoms.net_wm_state_demands_attention { self.clients[idx].demands_attention = want; }
-                            else if atom == self.atoms.net_wm_state_hidden {
+                            let cur = if atom == self.atoms.net_wm_state_above {
+                                self.clients[idx].above
+                            } else if atom == self.atoms.net_wm_state_below {
+                                self.clients[idx].below
+                            } else if atom == self.atoms.net_wm_state_modal {
+                                self.clients[idx].is_modal
+                            } else if atom == self.atoms.net_wm_state_demands_attention {
+                                self.clients[idx].demands_attention
+                            } else if atom == self.atoms.net_wm_state_hidden {
+                                self.clients[idx].hidden
+                            } else if atom == self.atoms.net_wm_state_sticky {
+                                self.clients[idx].sticky
+                            } else if atom == self.atoms.net_wm_state_skip_taskbar {
+                                self.clients[idx].skip_taskbar
+                            } else if atom == self.atoms.net_wm_state_skip_pager {
+                                self.clients[idx].skip_pager
+                            } else {
+                                false
+                            };
+                            let want = match action {
+                                0 => false,
+                                1 => true,
+                                2 => !cur,
+                                _ => cur,
+                            };
+                            if atom == self.atoms.net_wm_state_above {
+                                self.clients[idx].above = want;
+                            } else if atom == self.atoms.net_wm_state_below {
+                                self.clients[idx].below = want;
+                            } else if atom == self.atoms.net_wm_state_modal {
+                                self.clients[idx].is_modal = want;
+                            } else if atom == self.atoms.net_wm_state_demands_attention {
+                                self.clients[idx].demands_attention = want;
+                            } else if atom == self.atoms.net_wm_state_hidden {
                                 // Use the same path as Super+H/Shift+H so the
                                 // restore stack and ICCCM state stay in sync.
-                                if want { self.set_hidden(win, true)?; }
-                                else { self.restore_client(win)?; }
+                                if want {
+                                    self.set_hidden(win, true)?;
+                                } else {
+                                    self.restore_client(win)?;
+                                }
+                            } else if atom == self.atoms.net_wm_state_sticky {
+                                self.clients[idx].sticky = want;
+                            } else if atom == self.atoms.net_wm_state_skip_taskbar {
+                                self.clients[idx].skip_taskbar = want;
+                            } else if atom == self.atoms.net_wm_state_skip_pager {
+                                self.clients[idx].skip_pager = want;
                             }
-                            else if atom == self.atoms.net_wm_state_sticky { self.clients[idx].sticky = want; }
-                            else if atom == self.atoms.net_wm_state_skip_taskbar { self.clients[idx].skip_taskbar = want; }
-                            else if atom == self.atoms.net_wm_state_skip_pager { self.clients[idx].skip_pager = want; }
                             if let Some(c) = self.clients.get(idx) {
                                 let _ = self.sync_client_wm_state(c);
                             }
@@ -6557,7 +7058,9 @@ impl Wm {
                         }
                     }
                 }
-                if changed { self.arrange()?; }
+                if changed {
+                    self.arrange()?;
+                }
             }
         } else if e.type_ == self.atoms.wm_change_state {
             // ICCCM WM_CHANGE_STATE
@@ -6578,39 +7081,65 @@ impl Wm {
             // Reply to ping
             let mut ev = e;
             ev.response_type = x11rb::protocol::xproto::CLIENT_MESSAGE_EVENT;
-            let _ = self.conn.send_event(false, self.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, ev);
+            let _ = self.conn.send_event(
+                false,
+                self.root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                ev,
+            );
             self.conn.flush()?;
         }
         Ok(())
     }
 
     fn apply_maximize_request(&mut self, win: Window, atom: u32, action: u32) -> Result {
-        let Some(idx) = self.clients.iter().position(|c| c.win == win) else { return Ok(()); };
+        let Some(idx) = self.clients.iter().position(|c| c.win == win) else {
+            return Ok(());
+        };
         let mi = self.clients[idx].mon;
         let is_horz = atom == self.atoms.net_wm_state_maximized_horz;
-        let cur = if is_horz { self.clients[idx].maximized_horz } else { self.clients[idx].maximized_vert };
-        let want = match action { 0 => false, 1 => true, 2 => !cur, _ => cur };
-        if want == cur { return Ok(()); }
+        let cur = if is_horz {
+            self.clients[idx].maximized_horz
+        } else {
+            self.clients[idx].maximized_vert
+        };
+        let want = match action {
+            0 => false,
+            1 => true,
+            2 => !cur,
+            _ => cur,
+        };
+        if want == cur {
+            return Ok(());
+        }
         if self.clients[idx].saved_geom.is_none() && !self.clients[idx].fullscreen {
             self.clients[idx].saved_geom = Some(self.clients[idx].geom);
             self.clients[idx].saved_floating = self.clients[idx].floating;
         }
-        if is_horz { self.clients[idx].maximized_horz = want; } else { self.clients[idx].maximized_vert = want; }
+        if is_horz {
+            self.clients[idx].maximized_horz = want;
+        } else {
+            self.clients[idx].maximized_vert = want;
+        }
         let mrect = self.monitors[mi].rect;
         let any_max = self.clients[idx].maximized_horz || self.clients[idx].maximized_vert;
         if any_max {
-            let mut g = self.clients[idx].saved_geom.unwrap_or(self.clients[idx].geom);
+            let mut g = self.clients[idx]
+                .saved_geom
+                .unwrap_or(self.clients[idx].geom);
             if self.clients[idx].maximized_horz {
                 g.x = mrect.x;
                 g.w = mrect.w;
             } else if let Some(saved) = self.clients[idx].saved_geom {
-                g.x = saved.x; g.w = saved.w;
+                g.x = saved.x;
+                g.w = saved.w;
             }
             if self.clients[idx].maximized_vert {
                 g.y = mrect.y;
                 g.h = mrect.h;
             } else if let Some(saved) = self.clients[idx].saved_geom {
-                g.y = saved.y; g.h = saved.h;
+                g.y = saved.y;
+                g.h = saved.h;
             }
             self.clients[idx].floating = true;
             self.clients[idx].geom = g;
@@ -6624,7 +7153,11 @@ impl Wm {
             self.clients[idx].floating = self.clients[idx].saved_floating;
             self.clients[idx].saved_floating = false;
             if !self.clients[idx].floating {
-                if !self.monitors[mi].tree.as_ref().is_some_and(|t| t.has_leaf(win)) {
+                if !self.monitors[mi]
+                    .tree
+                    .as_ref()
+                    .is_some_and(|t| t.has_leaf(win))
+                {
                     let area = self.tile_area(mi);
                     let tree = &mut self.monitors[mi].tree;
                     *tree = Some(tree::append(tree.take(), win, area));
@@ -6681,6 +7214,7 @@ impl Wm {
             Action::DefaultGaps => self.defaultgaps(),
             Action::IncrGaps(scope, d) => self.incrgaps(scope, d),
             Action::Finder => return self.finder_toggle(),
+            Action::ClipboardToggle => return self.clipboard_toggle(),
             Action::FinderOcr => {
                 // Like dwm, OCR selects a region before Finder opens; the
                 // worker's result becomes the initial query. Pressing it while
@@ -7065,6 +7599,7 @@ impl Wm {
     /// EWMH desktop properties keep describing the committed tag.
     fn begin_swipe(&mut self, mi: usize, base: usize, target: usize, direction: i32) -> bool {
         if self.finder.is_active()
+            || self.clipboard.is_active()
             || mi != self.selmon
             || base >= TAG_COUNT as usize
             || target >= TAG_COUNT as usize
@@ -7903,19 +8438,41 @@ impl Wm {
 
     fn sync_client_wm_state(&self, c: &Client) -> Result {
         let mut atoms: Vec<u32> = Vec::new();
-        if c.fullscreen { atoms.push(self.atoms.net_wm_state_fullscreen); }
-        if c.maximized_horz { atoms.push(self.atoms.net_wm_state_maximized_horz); }
-        if c.maximized_vert { atoms.push(self.atoms.net_wm_state_maximized_vert); }
-        if c.above { atoms.push(self.atoms.net_wm_state_above); }
-        if c.below { atoms.push(self.atoms.net_wm_state_below); }
-        if c.is_modal { atoms.push(self.atoms.net_wm_state_modal); }
-        if c.demands_attention { atoms.push(self.atoms.net_wm_state_demands_attention); }
+        if c.fullscreen {
+            atoms.push(self.atoms.net_wm_state_fullscreen);
+        }
+        if c.maximized_horz {
+            atoms.push(self.atoms.net_wm_state_maximized_horz);
+        }
+        if c.maximized_vert {
+            atoms.push(self.atoms.net_wm_state_maximized_vert);
+        }
+        if c.above {
+            atoms.push(self.atoms.net_wm_state_above);
+        }
+        if c.below {
+            atoms.push(self.atoms.net_wm_state_below);
+        }
+        if c.is_modal {
+            atoms.push(self.atoms.net_wm_state_modal);
+        }
+        if c.demands_attention {
+            atoms.push(self.atoms.net_wm_state_demands_attention);
+        }
         // Hidden follows the same rule as WM_STATE: every window the WM keeps
         // unmapped is hidden, not only one iconified with Super+H.
-        if self.is_iconic(c.win) { atoms.push(self.atoms.net_wm_state_hidden); }
-        if c.sticky { atoms.push(self.atoms.net_wm_state_sticky); }
-        if c.skip_taskbar { atoms.push(self.atoms.net_wm_state_skip_taskbar); }
-        if c.skip_pager { atoms.push(self.atoms.net_wm_state_skip_pager); }
+        if self.is_iconic(c.win) {
+            atoms.push(self.atoms.net_wm_state_hidden);
+        }
+        if c.sticky {
+            atoms.push(self.atoms.net_wm_state_sticky);
+        }
+        if c.skip_taskbar {
+            atoms.push(self.atoms.net_wm_state_skip_taskbar);
+        }
+        if c.skip_pager {
+            atoms.push(self.atoms.net_wm_state_skip_pager);
+        }
         if atoms.is_empty() {
             let _ = self.conn.delete_property(c.win, self.atoms.net_wm_state);
         } else {
@@ -7950,7 +8507,11 @@ impl Wm {
             }
             // If it was tiled before, ensure it's in tree
             if !saved_floating {
-                if !self.monitors[mi].tree.as_ref().is_some_and(|t| t.has_leaf(win)) {
+                if !self.monitors[mi]
+                    .tree
+                    .as_ref()
+                    .is_some_and(|t| t.has_leaf(win))
+                {
                     let area = self.tile_area(mi);
                     let tree = &mut self.monitors[mi].tree;
                     *tree = Some(tree::append(tree.take(), win, area));
@@ -8378,6 +8939,15 @@ impl Wm {
             let _ = self.conn.ungrab_keyboard(CURRENT_TIME);
             let _ = self.conn.ungrab_pointer(CURRENT_TIME);
         }
+        if self.clipboard.is_active() {
+            self.clipboard.close();
+        }
+        if self.clipboard_grabbed {
+            self.clipboard_grabbed = false;
+            let _ = self.conn.ungrab_keyboard(CURRENT_TIME);
+            let _ = self.conn.ungrab_pointer(CURRENT_TIME);
+        }
+        self.clipboard.flush();
         let _ = self
             .conn
             .set_input_focus(InputFocus::PARENT, self.root, CURRENT_TIME);
@@ -8448,18 +9018,66 @@ mod tests {
         let now = Instant::now();
         let status_next = now + Duration::from_secs(1);
 
-        let animated = Wm::bar_next_tick(now, status_next, true, false, false, false, now, None, false);
+        let animated = Wm::bar_next_tick(
+            now,
+            status_next,
+            true,
+            false,
+            false,
+            false,
+            false,
+            now,
+            None,
+            None,
+            false,
+        );
         assert_eq!(animated, now + BAR_TICK);
         assert_eq!(BAR_TICK, Duration::from_micros(16_667));
 
-        let idle = Wm::bar_next_tick(now, status_next, false, false, false, false, now, None, false);
+        let idle = Wm::bar_next_tick(
+            now,
+            status_next,
+            false,
+            false,
+            false,
+            false,
+            false,
+            now,
+            None,
+            None,
+            false,
+        );
         assert_eq!(idle, now + IDLE_POLL);
 
         let finder_next = now + Duration::from_millis(10);
-        let finder = Wm::bar_next_tick(now, status_next, true, true, false, false, now, Some(finder_next), false);
+        let finder = Wm::bar_next_tick(
+            now,
+            status_next,
+            true,
+            true,
+            false,
+            false,
+            false,
+            now,
+            Some(finder_next),
+            None,
+            false,
+        );
         assert_eq!(finder, finder_next);
 
-        let notification = Wm::bar_next_tick(now, status_next, true, false, true, false, now, None, false);
+        let notification = Wm::bar_next_tick(
+            now,
+            status_next,
+            true,
+            false,
+            false,
+            true,
+            false,
+            now,
+            None,
+            None,
+            false,
+        );
         assert_eq!(notification, now + IDLE_POLL);
     }
 
@@ -8477,9 +9095,11 @@ mod tests {
             true,
             false,
             false,
+            false,
             true,
             now,
             Some(finder_next),
+            None,
             true,
         );
         assert_eq!(idle, now + FULLSCREEN_IDLE_POLL);

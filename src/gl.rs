@@ -42,6 +42,11 @@ use crate::egl;
 const GL_MODELVIEW: GLenum = 0x1700;
 const GL_PROJECTION: GLenum = 0x1701;
 
+/// Text shaping is deterministic for a given string and font set, so callers
+/// that repaint the same lines every frame (animation, caret blink, resize)
+/// can reuse the HarfBuzz result instead of walking every codepoint again.
+const SHAPE_CACHE_MAX: usize = 1024;
+
 /// dwm.c 8592-8595: `gl_MultiTexCoord0.st` plus `ftransform()` is pure v120
 /// fixed-function vertex shading.
 const BLOOM_VERTEX_SOURCE: &str = concat!(
@@ -812,6 +817,156 @@ impl Bloom {
         Ok(true)
     }
 
+    /// Blur a card-sized source into local bloom buffers and composite it at a
+    /// destination rectangle on the target framebuffer. This avoids full-frame
+    /// blur passes when only a small card is animating.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_local<F>(
+        &mut self,
+        target: GLuint,
+        target_w: u32,
+        target_h: u32,
+        buf_w: u32,
+        buf_h: u32,
+        dst_x: f32,
+        dst_y: f32,
+        dst_w: f32,
+        dst_h: f32,
+        blur: GLfloat,
+        alpha: GLfloat,
+        draw_source: F,
+    ) -> Result<bool>
+    where
+        F: FnOnce(),
+    {
+        if !self.ready()
+            || target_w == 0
+            || target_h == 0
+            || buf_w == 0
+            || buf_h == 0
+            || alpha <= 0.001
+            || blur <= 0.001
+        {
+            return Ok(false);
+        }
+        self.ensure_buffers(buf_w, buf_h)?;
+        let c = compat()?;
+
+        unsafe {
+            let scissor = gl::IsEnabled(gl::SCISSOR_TEST) != 0;
+            let mut scissor_box = [0i32; 4];
+            if scissor {
+                gl::GetIntegerv(gl::SCISSOR_BOX, scissor_box.as_mut_ptr());
+                gl::Disable(gl::SCISSOR_TEST);
+            }
+
+            c.matrix_mode(GL_PROJECTION);
+            c.push_matrix();
+            c.load_identity();
+            c.ortho(0.0, buf_w as f64, buf_h as f64, 0.0, -1.0, 1.0);
+            c.matrix_mode(GL_MODELVIEW);
+            c.push_matrix();
+            c.load_identity();
+
+            gl::BindFramebuffer(gl::FRAMEBUFFER, self.fbo);
+            gl::FramebufferTexture2D(
+                gl::FRAMEBUFFER,
+                gl::COLOR_ATTACHMENT0,
+                gl::TEXTURE_2D,
+                self.textures[SOURCE_TEX],
+                0,
+            );
+            gl::Viewport(0, 0, buf_w as GLsizei, buf_h as GLsizei);
+            gl::ClearColor(0.0, 0.0, 0.0, 0.0);
+            gl::Clear(gl::COLOR_BUFFER_BIT);
+            gl::Enable(gl::BLEND);
+            blend_separate();
+            draw_source();
+            gl::Disable(gl::BLEND);
+
+            gl::UseProgram(self.program);
+            gl::Enable(gl::TEXTURE_2D);
+            gl::Uniform1i(self.texture_uniform, 0);
+            gl::Uniform1i(self.mode_uniform, 0);
+
+            let mut input = self.textures[SOURCE_TEX];
+            let mut output = self.textures[PING_TEX];
+            let bw = buf_w as GLfloat;
+            let bh = buf_h as GLfloat;
+            for (pass, &scale) in BLOOM_PASS_SCALES.iter().enumerate() {
+                if pass == 2 {
+                    gl::Uniform1i(self.mode_uniform, 1);
+                }
+                gl::FramebufferTexture2D(
+                    gl::FRAMEBUFFER,
+                    gl::COLOR_ATTACHMENT0,
+                    gl::TEXTURE_2D,
+                    output,
+                    0,
+                );
+                gl::Clear(gl::COLOR_BUFFER_BIT);
+                gl::ActiveTexture(gl::TEXTURE0);
+                gl::BindTexture(gl::TEXTURE_2D, input);
+                gl::Uniform2f(self.texel_uniform, blur * scale / bw, blur * scale / bh);
+                self.draw_quad(c);
+
+                let drawn = output;
+                input = drawn;
+                output = if drawn == self.textures[PING_TEX] {
+                    self.textures[PONG_TEX]
+                } else {
+                    self.textures[PING_TEX]
+                };
+            }
+
+            gl::UseProgram(0);
+
+            // Composite onto the target at the destination rectangle.
+            gl::BindFramebuffer(gl::FRAMEBUFFER, target);
+            gl::Viewport(0, 0, target_w as GLsizei, target_h as GLsizei);
+            c.matrix_mode(GL_PROJECTION);
+            c.load_identity();
+            c.ortho(0.0, target_w as f64, target_h as f64, 0.0, -1.0, 1.0);
+            c.matrix_mode(GL_MODELVIEW);
+            c.load_identity();
+            if scissor {
+                gl::Enable(gl::SCISSOR_TEST);
+                gl::Scissor(
+                    scissor_box[0],
+                    scissor_box[1],
+                    scissor_box[2],
+                    scissor_box[3],
+                );
+            }
+            gl::Enable(gl::BLEND);
+            blend_separate();
+            gl::ActiveTexture(gl::TEXTURE0);
+            gl::BindTexture(gl::TEXTURE_2D, input);
+            c.color4f(1.0, 1.0, 1.0, alpha);
+            c.begin(gl::QUADS);
+            c.tex_coord2f(0.0, 1.0);
+            c.vertex2f(dst_x, dst_y);
+            c.tex_coord2f(1.0, 1.0);
+            c.vertex2f(dst_x + dst_w, dst_y);
+            c.tex_coord2f(1.0, 0.0);
+            c.vertex2f(dst_x + dst_w, dst_y + dst_h);
+            c.tex_coord2f(0.0, 0.0);
+            c.vertex2f(dst_x, dst_y + dst_h);
+            c.end();
+            gl::Disable(gl::BLEND);
+            gl::Disable(gl::TEXTURE_2D);
+            gl::BindTexture(gl::TEXTURE_2D, 0);
+
+            // Restore caller matrices (BloomState-style).
+            c.matrix_mode(GL_MODELVIEW);
+            c.pop_matrix();
+            c.matrix_mode(GL_PROJECTION);
+            c.pop_matrix();
+            c.matrix_mode(GL_MODELVIEW);
+        }
+        Ok(true)
+    }
+
     /// dwm.c 8691-8701: FBO textures have a bottom-left origin while the
     /// finder projection is top-left, so the quad's V coordinates are flipped.
     fn draw_quad(&self, c: &CompatGl) {
@@ -1454,12 +1609,12 @@ unsafe extern "C" {
     fn FcCharSetAddChar(cs: *mut FcCharSet, cp: u32) -> FcBool;
     fn FcPatternCreate() -> *mut FcPattern;
     fn FcPatternDestroy(p: *mut FcPattern);
-    fn FcPatternAddInteger(
+    fn FcPatternAddInteger(p: *mut FcPattern, object: *const c_char, value: c_int) -> FcBool;
+    fn FcPatternAddCharSet(
         p: *mut FcPattern,
         object: *const c_char,
-        value: c_int,
+        cs: *const FcCharSet,
     ) -> FcBool;
-    fn FcPatternAddCharSet(p: *mut FcPattern, object: *const c_char, cs: *const FcCharSet) -> FcBool;
     fn FcPatternAddBool(p: *mut FcPattern, object: *const c_char, value: FcBool) -> FcBool;
     fn FcPatternGetString(
         p: *const FcPattern,
@@ -1481,7 +1636,8 @@ unsafe extern "C" {
     ) -> FcBool;
     fn FcConfigSubstitute(config: *mut c_void, p: *mut FcPattern, kind: c_int) -> FcBool;
     fn FcDefaultSubstitute(p: *mut FcPattern);
-    fn FcFontMatch(config: *mut c_void, p: *mut FcPattern, result: *mut FcResult) -> *mut FcPattern;
+    fn FcFontMatch(config: *mut c_void, p: *mut FcPattern, result: *mut FcResult)
+    -> *mut FcPattern;
 }
 
 const FC_TRUE: FcBool = 1;
@@ -1510,8 +1666,7 @@ const FT_LCD_LEGACY: freetype_sys::FT_LcdFilter = 16;
 unsafe fn fc_bool(pattern: *const FcPattern, object: &str) -> Option<bool> {
     let object = CString::new(object).ok()?;
     let mut value: FcBool = 0;
-    (unsafe { FcPatternGetBool(pattern, object.as_ptr(), 0, &mut value) } != 0)
-        .then(|| value != 0)
+    (unsafe { FcPatternGetBool(pattern, object.as_ptr(), 0, &mut value) } != 0).then(|| value != 0)
 }
 
 unsafe fn fc_int(pattern: *const FcPattern, object: &str) -> Option<c_int> {
@@ -1693,6 +1848,9 @@ pub struct GlFont {
     /// interior mutability instead of forcing `&mut self` on every method.
     glyphs: RefCell<Vec<GlGlyph>>,
     glyph_index: RefCell<HashMap<(u32, u32), usize>>,
+    /// Shaped runs keyed by the original string. Cached because a 180 ms
+    /// transition repaints the same card lines on every frame.
+    shape_cache: RefCell<HashMap<String, std::sync::Arc<Vec<(usize, u32, HbGlyphPosition)>>>>,
     pub height: i32,
     pub pixel_size: f64,
     pub lcd_order: u8,
@@ -1743,9 +1901,13 @@ impl GlFont {
             }) {
                 continue;
             }
-            if let Ok(face) =
-                Self::add_face(library, &spec.file, spec.index, pixel_size, hinting.load_flags)
-            {
+            if let Ok(face) = Self::add_face(
+                library,
+                &spec.file,
+                spec.index,
+                pixel_size,
+                hinting.load_flags,
+            ) {
                 faces.push(face);
             }
         }
@@ -1776,6 +1938,7 @@ impl GlFont {
             faces: RefCell::new(faces),
             glyphs: RefCell::new(Vec::new()),
             glyph_index: RefCell::new(HashMap::new()),
+            shape_cache: RefCell::new(HashMap::new()),
             height,
             pixel_size: base_size,
             lcd_order: hinting.lcd_order,
@@ -1882,9 +2045,14 @@ impl GlFont {
 
         let library = ft_library().ok()?;
         if let Some((file, index)) = self.fc_match_file(cp) {
-            let file = if file.is_empty() { base_file.clone() } else { file };
+            let file = if file.is_empty() {
+                base_file.clone()
+            } else {
+                file
+            };
             let index = if index < 0 { base_index } else { index };
-            if let Some(face_index) = self.try_load_fallback_face(library, &file, index, base_size, cp)
+            if let Some(face_index) =
+                self.try_load_fallback_face(library, &file, index, base_size, cp)
             {
                 return Some(face_index);
             }
@@ -1930,9 +2098,9 @@ impl GlFont {
             }
             let mut file_ptr: *mut u8 = ptr::null_mut();
             let mut idx = 0;
-            let has_file =
-                FcPatternGetString(matched, file_key.as_ptr(), 0, &mut file_ptr) == FcResultMatch
-                    && !file_ptr.is_null();
+            let has_file = FcPatternGetString(matched, file_key.as_ptr(), 0, &mut file_ptr)
+                == FcResultMatch
+                && !file_ptr.is_null();
             let _ = FcPatternGetInteger(matched, idx_key.as_ptr(), 0, &mut idx);
             let out = has_file.then(|| {
                 (
@@ -1964,7 +2132,8 @@ impl GlFont {
             .enumerate()
             .find(|(_, f)| f.file == file && f.index == index && f.pixel_size == pixel_size)
         {
-            let has = unsafe { freetype_sys::FT_Get_Char_Index(faces[i].face, cp as FT_ULong) } != 0;
+            let has =
+                unsafe { freetype_sys::FT_Get_Char_Index(faces[i].face, cp as FT_ULong) } != 0;
             return has.then_some(i);
         }
         let face = Self::add_face(library, file, index, pixel_size, self.load_flags).ok()?;
@@ -1985,8 +2154,12 @@ impl GlFont {
     }
 
     /// Groups consecutive characters by the face that can render them and
-    /// shapes each run with HarfBuzz, as dwm's two helper loops do.
-    fn shaped_glyphs(&self, text: &str) -> Vec<(usize, u32, HbGlyphPosition)> {
+    /// shapes each run with HarfBuzz, as dwm's two helper loops do. Results are
+    /// cached because animation frames reuse the exact same strings.
+    fn shaped_glyphs(&self, text: &str) -> std::sync::Arc<Vec<(usize, u32, HbGlyphPosition)>> {
+        if let Some(cached) = self.shape_cache.borrow().get(text) {
+            return std::sync::Arc::clone(cached);
+        }
         let chars: Vec<(char, usize)> = text.chars().map(|ch| (ch, self.face_for(ch))).collect();
         let mut out = Vec::new();
         let mut start = 0;
@@ -2002,6 +2175,12 @@ impl GlFont {
             }
             start = end;
         }
+        let out = std::sync::Arc::new(out);
+        let mut cache = self.shape_cache.borrow_mut();
+        if cache.len() >= SHAPE_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(text.to_string(), std::sync::Arc::clone(&out));
         out
     }
 
@@ -2035,40 +2214,41 @@ impl GlFont {
             let infos = hb_buffer_get_glyph_infos(buffer, &mut count);
             let positions = hb_buffer_get_glyph_positions(buffer, &mut count);
             let mut out = Vec::with_capacity(count as usize);
-        if !infos.is_null() && !positions.is_null() {
-            for i in 0..count as usize {
-                let gid = (*infos.add(i)).codepoint;
-                let pos = *positions.add(i);
-                if gid == 0 {
-                    // .notdef: try to render the corresponding character from a
-                    // fallback face. HarfBuzz cluster is a byte offset into run.
-                    let cluster = (*infos.add(i)).cluster as usize;
-                    if let Some(ch) = run[cluster..].chars().next() {
-                        let alt_face = self.face_for(ch);
-                        if alt_face != face_index {
-                            let alt_gid = freetype_sys::FT_Get_Char_Index(
-                                self.faces.borrow()[alt_face].face,
-                                ch as FT_ULong,
-                            );
-                            if alt_gid != 0 {
-                                out.push((alt_face, alt_gid, pos));
-                                continue;
+            if !infos.is_null() && !positions.is_null() {
+                for i in 0..count as usize {
+                    let gid = (*infos.add(i)).codepoint;
+                    let pos = *positions.add(i);
+                    if gid == 0 {
+                        // .notdef: try to render the corresponding character from a
+                        // fallback face. HarfBuzz cluster is a byte offset into run.
+                        let cluster = (*infos.add(i)).cluster as usize;
+                        if let Some(ch) = run[cluster..].chars().next() {
+                            let alt_face = self.face_for(ch);
+                            if alt_face != face_index {
+                                let alt_gid = freetype_sys::FT_Get_Char_Index(
+                                    self.faces.borrow()[alt_face].face,
+                                    ch as FT_ULong,
+                                );
+                                if alt_gid != 0 {
+                                    out.push((alt_face, alt_gid, pos));
+                                    continue;
+                                }
                             }
                         }
                     }
+                    out.push((face_index, gid, pos));
                 }
-                out.push((face_index, gid, pos));
             }
-        }
-        hb_buffer_destroy(buffer);
-        Some(out)
+            hb_buffer_destroy(buffer);
+            Some(out)
         }
     }
 
     /// dwm.c 9040-9077: sum positive 26.6 advances and round up to pixels.
     pub fn text_width(&self, text: &str) -> u32 {
+        let shaped = self.shaped_glyphs(text);
         let mut width: i64 = 0;
-        for (_, _, pos) in self.shaped_glyphs(text) {
+        for &(_, _, pos) in shaped.iter() {
             width += pos.x_advance.max(0) as i64;
         }
         ((width.max(0) + 63) / 64) as u32
@@ -2086,8 +2266,7 @@ impl GlFont {
             let faces = self.faces.borrow();
             faces.get(face_index as usize)?.face
         };
-        let err: FT_Error =
-            unsafe { FT_Load_Glyph(face, glyph_index as FT_UInt, self.load_flags) };
+        let err: FT_Error = unsafe { FT_Load_Glyph(face, glyph_index as FT_UInt, self.load_flags) };
         if err != 0 {
             return None;
         }
@@ -2174,7 +2353,11 @@ impl GlFont {
                         (pm(r), pm(g), pm(b), a)
                     } else if pixel_mode == freetype_sys::FT_PIXEL_MODE_MONO {
                         let byte = unsafe { *row_ptr(y as usize).add(x as usize / 8) };
-                        let bit = if byte & (0x80 >> (x as usize % 8)) != 0 { 255 } else { 0 };
+                        let bit = if byte & (0x80 >> (x as usize % 8)) != 0 {
+                            255
+                        } else {
+                            0
+                        };
                         (bit, bit, bit, bit)
                     } else {
                         let coverage = unsafe { *row_ptr(y as usize).add(x as usize) };
@@ -2193,8 +2376,16 @@ impl GlFont {
                     gl::BindTexture(gl::TEXTURE_2D, glyph.tex_id);
                     gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::NEAREST as GLint);
                     gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::NEAREST as GLint);
-                    gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as GLint);
-                    gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as GLint);
+                    gl::TexParameteri(
+                        gl::TEXTURE_2D,
+                        gl::TEXTURE_WRAP_S,
+                        gl::CLAMP_TO_EDGE as GLint,
+                    );
+                    gl::TexParameteri(
+                        gl::TEXTURE_2D,
+                        gl::TEXTURE_WRAP_T,
+                        gl::CLAMP_TO_EDGE as GLint,
+                    );
                     gl::PixelStorei(gl::UNPACK_ALIGNMENT, 1);
                     gl::TexImage2D(
                         gl::TEXTURE_2D,
@@ -2260,7 +2451,7 @@ impl GlFont {
         }
         let mut pen_x: i64 = x as i64 * 64;
         let limit = max_width as i64 * 64;
-        for (face_index, gid, pos) in shaped {
+        for &(face_index, gid, pos) in shaped.iter() {
             if (pen_x + pos.x_advance as i64 - x as i64 * 64).max(0) > limit {
                 break;
             }
@@ -2362,10 +2553,7 @@ mod tests {
                 hinting.load_flags & (0xf << 16),
                 freetype_sys::FT_LOAD_TARGET_LCD
             );
-            assert_eq!(
-                hinting.load_flags & freetype_sys::FT_LOAD_NO_HINTING,
-                0
-            );
+            assert_eq!(hinting.load_flags & freetype_sys::FT_LOAD_NO_HINTING, 0);
             assert_eq!(hinting.lcd_filter, FT_LCD_LIGHT);
             FcPatternDestroy(pattern);
 
@@ -2377,10 +2565,7 @@ mod tests {
             FcPatternAddInteger(pattern, c"lcdfilter".as_ptr(), FC_LCD_NONE);
             let hinting = FontHinting::from_xft_pattern(ptr::null_mut(), 0, pattern);
             assert_eq!(hinting.lcd_order, 0);
-            assert_ne!(
-                hinting.load_flags & freetype_sys::FT_LOAD_NO_HINTING,
-                0
-            );
+            assert_ne!(hinting.load_flags & freetype_sys::FT_LOAD_NO_HINTING, 0);
             assert_eq!(hinting.lcd_filter, freetype_sys::FT_LCD_FILTER_NONE);
             FcPatternDestroy(pattern);
         }
@@ -2555,7 +2740,8 @@ mod tests {
                 index: 0,
                 pixel_size: 12.0,
             }];
-            let hinting = FontHinting::from_xft_pattern(dpy, xlib::XDefaultScreen(dpy), ptr::null());
+            let hinting =
+                FontHinting::from_xft_pattern(dpy, xlib::XDefaultScreen(dpy), ptr::null());
             let font = GlFont::new(&specs, 20, hinting, dpy, xlib::XDefaultScreen(dpy))
                 .unwrap_or_else(|e| panic!("GLFont init failed: {e}"));
             assert!(font.height > 0);

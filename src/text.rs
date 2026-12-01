@@ -102,9 +102,14 @@ pub struct Fontset {
 impl Fontset {
     /// dwm's `drw_fontset_create`: each font that loads is chained in order.
     pub fn new(dpy: *mut Display, screen: c_int) -> Option<Fontset> {
+        Self::new_with_fonts(dpy, screen, &FONTS)
+    }
+
+    /// Build a fontset from a caller-provided fallback list.
+    pub fn new_with_fonts(dpy: *mut Display, screen: c_int, names: &[&str]) -> Option<Fontset> {
         let mut fonts = Vec::new();
-        for name in FONTS {
-            let c = CString::new(name).ok()?;
+        for name in names {
+            let c = CString::new(*name).ok()?;
             unsafe {
                 let xft = XftFontOpenName(dpy, screen, c.as_ptr());
                 if xft.is_null() {
@@ -229,12 +234,21 @@ impl Fontset {
         render: bool,
         ops: &mut Vec<Op>,
     ) -> i32 {
+        // dwm's `drw_text` bails out when a render has no width, which also
+        // stops the ellipsis fallback below from recursing forever on a card
+        // too narrow to fit "..." (ellipsis_w stays zero).
+        if render && w0 == 0 {
+            return 0;
+        }
         let mut x = x0;
         let mut w = w0;
         if render {
             ops.push(Op::Fill { x, y, w, h });
+            if w < lpad {
+                return x + w as i32;
+            }
             x += lpad as i32;
-            w = w.saturating_sub(lpad);
+            w -= lpad;
         } else {
             w = u32::MAX;
         }
@@ -310,7 +324,7 @@ impl Fontset {
                 x += ew as i32;
                 w = w.saturating_sub(ew);
             }
-            if render && overflow {
+            if render && overflow && ellipsis_width > 0 && ellipsis_w > 0 {
                 self.walk(ellipsis_x, y, ellipsis_w, h, 0, "...", true, ops);
             }
 
@@ -341,4 +355,52 @@ impl Fontset {
 #[link(name = "fontconfig")]
 unsafe extern "C" {
     fn FcPatternDestroy(p: *mut FcPattern);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fontset that never touches X. The guards under test run before the
+    /// first font lookup, so no display or opened font is required.
+    fn fontless() -> Fontset {
+        Fontset {
+            dpy: ptr::null_mut(),
+            screen: 0,
+            fonts: Vec::new(),
+            nomatches: [0; NOMATCHES_LEN],
+            nomatch_idx: 0,
+            ellipsis_width: 12,
+        }
+    }
+
+    #[test]
+    fn zero_width_render_returns_without_recursing() {
+        let mut fontset = fontless();
+        let mut ops = Vec::new();
+
+        let used = fontset.walk(7, 3, 0, 10, 0, "a card too narrow for ...", true, &mut ops);
+
+        assert_eq!(used, 0);
+        assert!(ops.is_empty());
+    }
+
+    #[test]
+    fn render_narrower_than_padding_returns_after_fill() {
+        let mut fontset = fontless();
+        let mut ops = Vec::new();
+
+        let used = fontset.walk(5, 2, 4, 10, 8, "text", true, &mut ops);
+
+        assert_eq!(used, 9);
+        assert!(matches!(
+            ops.as_slice(),
+            [Op::Fill {
+                x: 5,
+                y: 2,
+                w: 4,
+                h: 10
+            }]
+        ));
+    }
 }

@@ -28,6 +28,7 @@ use zbus::zvariant::{
 };
 
 use crate::bar::CLOCKPAD;
+use crate::clipboard::rounded_coverage;
 use crate::config::EGL_FALLBACK;
 use crate::drw::Drw;
 use crate::gl::{EglSurface, FontHinting, GlFont, GlFontSpec, compat};
@@ -48,6 +49,11 @@ const NOTIFY_PADDING: i32 = 15;
 const NOTIFY_IMAGE_MAX_H: i32 = 60;
 const NOTIFY_IMAGE_MAX_W: i32 = 100;
 const NOTIFY_IMAGE_RADIUS: i32 = 16;
+/// Clipboard popups use the strip's card radius and a smaller image cap.
+const NOTIFY_CLIP_RADIUS: i32 = 20;
+const NOTIFY_CLIP_IMAGE_MAX_H: i32 = 100;
+const NOTIFY_CLIP_IMAGE_PAD: i32 = 8;
+const NOTIFY_CLIP_TIMEOUT: Duration = Duration::from_secs(1);
 const NOTIFY_INPUT_ROW_H: i32 = 24;
 const NOTIFY_BUTTON_H: i32 = 24;
 const NOTIFY_BODY_LINE_GAP: i32 = 0;
@@ -953,12 +959,63 @@ fn vertical_alpha(y: u32, h: u32) -> u8 {
     ALPHA[ALPHA.len() - 1]
 }
 
+/// A clipboard copy shown in the center window. It is not stored in history.
+/// Its timer is the notification timer; while it runs, any interrupted
+/// notification's timer is paused.
+struct ClipPopup {
+    text: Option<String>,
+    image: Option<Arc<ImageData>>,
+    min_w: i32,
+    shown_at: Instant,
+    paused_at: Option<Instant>,
+}
+
+/// Single line of clipboard text with runs of whitespace collapsed.
+fn clip_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Decodes a clipboard PNG into a card-cornered image fitted for the popup.
+fn clip_image(png: &[u8]) -> Option<ImageData> {
+    let decoded = image::load_from_memory(png).ok()?.to_rgba8();
+    let (w, h) = fit_size(
+        decoded.width(),
+        decoded.height(),
+        (NOTIFY_MAX_W - 2 * CLOCKPAD) as u32,
+        NOTIFY_CLIP_IMAGE_MAX_H as u32,
+    );
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let resized = image::imageops::resize(&decoded, w, h, image::imageops::FilterType::Lanczos3);
+    let pixels = resized
+        .enumerate_pixels()
+        .map(|(x, y, p)| {
+            let coverage = rounded_coverage(
+                x as f64,
+                y as f64,
+                w as f64,
+                h as f64,
+                NOTIFY_CLIP_RADIUS as f64,
+            );
+            let a = (p[3] as f64 * coverage + 0.5) as u8;
+            pack_argb(p[0], p[1], p[2], a)
+        })
+        .collect();
+    Some(ImageData {
+        pixels,
+        width: w,
+        height: h,
+    })
+}
+
 pub struct NotificationManager {
     rx: Option<Receiver<Event>>,
     dbus: Option<Arc<Connection>>,
     finder_active: bool,
     queue: VecDeque<Entry>,
     current: Option<Entry>,
+    clip: Option<ClipPopup>,
     history: VecDeque<Entry>,
     notify_width: i32,
     notify_height: i32,
@@ -999,6 +1056,7 @@ impl NotificationManager {
             finder_active: false,
             queue: VecDeque::new(),
             current: None,
+            clip: None,
             history: VecDeque::new(),
             notify_width: 0,
             notify_height: 0,
@@ -1029,7 +1087,7 @@ impl NotificationManager {
     }
 
     pub fn is_popup_active(&self) -> bool {
-        self.current.is_some()
+        self.current.is_some() || self.clip.is_some()
     }
 
     pub fn is_history_active(&self) -> bool {
@@ -1037,7 +1095,57 @@ impl NotificationManager {
     }
 
     fn history_popup_active(&self) -> bool {
-        self.current.is_none() && !self.transition_pending && self.history_open
+        self.current.is_none()
+            && self.clip.is_none()
+            && !self.transition_pending
+            && self.history_open
+    }
+
+    /// Shows a clipboard copy above any notification, which is paused until
+    /// the copy's timer expires. `clock_min` is the clock's own width.
+    pub fn show_clipboard(
+        &mut self,
+        text: Option<String>,
+        png: Option<&[u8]>,
+        clock_min: i32,
+        bar_h: i32,
+    ) {
+        let image = png.and_then(clip_image).map(Arc::new);
+        let text = match &image {
+            Some(_) => None,
+            None => text.map(|t| clip_line(&t)).filter(|t| !t.is_empty()),
+        };
+        if image.is_none() && text.is_none() {
+            return;
+        }
+        let paused_at = match &self.clip {
+            Some(clip) => clip.paused_at,
+            None => self.current.is_some().then(Instant::now),
+        };
+        self.clip = Some(ClipPopup {
+            text,
+            image,
+            min_w: clock_min,
+            shown_at: Instant::now(),
+            paused_at,
+        });
+        self.input_focus = false;
+        self.hovered = false;
+        self.hover = -1;
+        self.invalidate_frame();
+        self.update_layout(bar_h);
+    }
+
+    fn end_clip(&mut self, bar_h: i32, now: Instant) {
+        let Some(clip) = self.clip.take() else {
+            return;
+        };
+        if let (Some(paused), Some(current)) = (clip.paused_at, self.current.as_mut()) {
+            current.shown_at += now.duration_since(paused);
+        }
+        self.promote(bar_h);
+        self.invalidate_frame();
+        self.update_layout(bar_h);
     }
 
     pub fn is_active(&self) -> bool {
@@ -1089,6 +1197,12 @@ impl NotificationManager {
                 if deadline > now {
                     next = next.min(deadline);
                 }
+            }
+        }
+        if let Some(clip) = &self.clip {
+            let deadline = clip.shown_at + NOTIFY_CLIP_TIMEOUT;
+            if deadline > now {
+                next = next.min(deadline);
             }
         }
         if self.history_scroll != self.history_scroll_target {
@@ -1169,7 +1283,7 @@ impl NotificationManager {
             }
             return false;
         }
-        if self.history_open && self.current.is_none() {
+        if self.history_open && self.current.is_none() && self.clip.is_none() {
             self.history.push_front(Entry::new(data));
             while self.history.len() > NOTIFY_HISTORY_MAX {
                 self.history.pop_back();
@@ -1214,7 +1328,11 @@ impl NotificationManager {
     }
 
     fn promote(&mut self, bar_h: i32) {
-        if self.current.is_some() || self.transition_pending || self.queue.is_empty() {
+        if self.current.is_some()
+            || self.clip.is_some()
+            || self.transition_pending
+            || self.queue.is_empty()
+        {
             return;
         }
         let mut entry = self.queue.pop_front().expect("queue was checked");
@@ -1254,8 +1372,19 @@ impl NotificationManager {
                 dirty = true;
             }
         }
+        if self
+            .clip
+            .as_ref()
+            .is_some_and(|clip| now.duration_since(clip.shown_at) >= NOTIFY_CLIP_TIMEOUT)
+        {
+            self.end_clip(bar_h, now);
+            dirty = true;
+        }
         if let Some(current) = &self.current {
-            if !self.hovered && now.duration_since(current.shown_at) >= NOTIFY_TIMEOUT {
+            if self.clip.is_none()
+                && !self.hovered
+                && now.duration_since(current.shown_at) >= NOTIFY_TIMEOUT
+            {
                 self.advance(bar_h);
                 dirty = true;
             }
@@ -2157,8 +2286,35 @@ impl NotificationManager {
             .sum()
     }
 
+    fn update_clip_layout(&mut self, bar_h: i32) {
+        let Some(clip) = self.clip.as_ref() else {
+            return;
+        };
+        let (w, h) = if let Some(image) = &clip.image {
+            (
+                image.width as i32 + 2 * NOTIFY_CLIP_IMAGE_PAD,
+                (image.height as i32 + 2 * NOTIFY_CLIP_IMAGE_PAD).max(bar_h),
+            )
+        } else {
+            let text_w = clip
+                .text
+                .as_deref()
+                .map(|text| self.text_width(text))
+                .unwrap_or(0);
+            let w = (text_w + 2 * CLOCKPAD).max(clip.min_w).min(NOTIFY_MAX_W);
+            (w, bar_h)
+        };
+        self.notify_width = w.max(1);
+        self.notify_height = h.max(1);
+        self.frame_valid = false;
+    }
+
     fn update_layout(&mut self, bar_h: i32) {
         if self.gl.is_none() {
+            return;
+        }
+        if self.clip.is_some() {
+            self.update_clip_layout(bar_h);
             return;
         }
         if let Some(data) = self.current.as_ref().map(|n| n.data.clone()) {
@@ -2477,7 +2633,47 @@ impl NotificationManager {
         self.presentation = Some((w, h, x, y));
     }
 
+    fn draw_clip(&mut self) {
+        let Some(clip) = self.clip.as_ref() else {
+            return;
+        };
+        let (w, h) = (self.notify_width, self.notify_height);
+        if let Some(image) = clip.image.clone() {
+            let x = (w - image.width as i32) / 2;
+            let y = (h - image.height as i32) / 2;
+            self.draw_image(&image, x, y, image.width as i32, image.height as i32, FG, false);
+            return;
+        }
+        let Some(text) = clip.text.clone() else {
+            return;
+        };
+        let (line_h, _, ascender) = self.layout_metrics();
+        let area = (w - 2 * CLOCKPAD).max(1);
+        let full = self.text_width(&text);
+        let (visible, x) = if full <= area {
+            (text, (w - full) / 2)
+        } else {
+            let mut cropped: String = text.chars().take(200).collect();
+            while !cropped.is_empty() && self.text_width(&cropped) > area {
+                cropped.pop();
+            }
+            (cropped, CLOCKPAD)
+        };
+        if visible.is_empty() {
+            return;
+        }
+        let baseline = (h - line_h).max(0) / 2 + ascender;
+        let gl = self.gl.as_mut().unwrap();
+        let _ = gl
+            .font
+            .draw_text(&visible, x, baseline, area as u32, FG, 1.0);
+    }
+
     fn draw_popup(&mut self) {
+        if self.clip.is_some() {
+            self.draw_clip();
+            return;
+        }
         let Some(n) = self.current.as_ref() else {
             return;
         };
@@ -2938,6 +3134,50 @@ fn unsafe_font_width(font: &GlFont, text: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_popup_resumes_interrupted_notification_timer() {
+        let mut manager = NotificationManager::new(None);
+        let data = NotificationData {
+            id: 1,
+            app_name: String::new(),
+            summary: "summary".into(),
+            body: String::new(),
+            actions: Vec::new(),
+            input_enabled: false,
+            input_action: String::new(),
+            input_placeholder: String::new(),
+            input_text: String::new(),
+            image: None,
+            received_time: String::new(),
+        };
+        manager.enqueue(data, false, 30);
+        let base = Instant::now();
+        manager.current.as_mut().unwrap().shown_at = base - Duration::from_secs(3);
+        manager.show_clipboard(Some("copied  text\n".into()), None, 50, 30);
+        {
+            let clip = manager.clip.as_mut().unwrap();
+            clip.shown_at = base;
+            clip.paused_at = Some(base);
+        }
+        assert!(manager.is_popup_active());
+        manager.tick(30, base + NOTIFY_CLIP_TIMEOUT);
+        assert!(manager.clip.is_none());
+        let current = manager.current.as_ref().expect("notification resumes");
+        assert_eq!(
+            current.shown_at,
+            base - Duration::from_secs(3) + NOTIFY_CLIP_TIMEOUT
+        );
+        manager.tick(30, base + Duration::from_secs(2));
+        assert!(manager.current.is_some());
+        manager.tick(30, base + Duration::from_secs(3));
+        assert!(manager.current.is_none());
+    }
+
+    #[test]
+    fn clip_text_collapses_whitespace() {
+        assert_eq!(clip_line("  a \t b\n c  "), "a b c");
+    }
 
     #[test]
     fn vertical_alpha_matches_dwm_stops() {

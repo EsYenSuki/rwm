@@ -15,6 +15,8 @@ stable daily-driver WM. Things may break, change or disappear without notice.
   an MPRIS media section, a system tray and a PipeWire audio visualizer.
 - Desktop notifications.
 - An application finder/launcher popup, with an OCR variant.
+- A clipboard history manager that expands `Super+V` into a searchable strip
+  over the clock bar (text and image cards, scrollable, persisted to disk).
 - Drawing through OpenGL/EGL with XRender/Xlib fallbacks for the bar and icons.
 - dwm-style keybindings: `Super` is the main modifier, `Super+1..5` views tags,
   `Super+Shift+1..5` tags windows, `Super+Return` opens a terminal,
