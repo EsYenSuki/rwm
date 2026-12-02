@@ -5,6 +5,7 @@
 //! GL glyphs and vertical opacity ramp. The existing `gl` and `Drw` plumbing is
 //! shared with Finder so the popup never exposes a stale clock-sized patch.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::ffi::{CStr, CString, c_char, c_double, c_int};
@@ -33,6 +34,8 @@ use crate::config::EGL_FALLBACK;
 use crate::drw::Drw;
 use crate::gl::{EglSurface, FontHinting, GlFont, GlFontSpec, compat};
 use crate::text::FONTS;
+use ::gl;
+use ::gl::types::{GLsizei, GLuint};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
@@ -134,6 +137,13 @@ struct Entry {
     action_y: i32,
     action_x: Vec<i32>,
     action_w: Vec<i32>,
+    /// Cached history body wrap so layout and draw share one measurement.
+    history_body_w: i32,
+    history_body_lines: Vec<String>,
+    /// Cached popup body wrap keyed by width and hover state.
+    popup_body_w: i32,
+    popup_hovered: bool,
+    popup_body_lines: Vec<String>,
 }
 
 impl Entry {
@@ -148,6 +158,11 @@ impl Entry {
             action_y: 0,
             action_x: Vec::new(),
             action_w: Vec::new(),
+            history_body_w: 0,
+            history_body_lines: Vec::new(),
+            popup_body_w: 0,
+            popup_hovered: false,
+            popup_body_lines: Vec::new(),
         }
     }
 }
@@ -654,11 +669,29 @@ fn font_bundle(dpy: *mut xlib::Display, screen: i32, scale: f64) -> Result<FontB
 }
 
 // Field order is drop order: glyph textures need a current context, so the
-// fonts are dropped before the EGL surface that owns it.
+// fonts and cached textures are dropped before the EGL surface that owns it.
 struct GlState {
     font: GlFont,
     time_font: GlFont,
+    image_cache: RefCell<HashMap<(u64, u32, u32), (GLuint, Arc<ImageData>)>>,
     surface: EglSurface,
+}
+
+impl Drop for GlState {
+    fn drop(&mut self) {
+        if self.surface.make_current().is_ok() {
+            let textures: Vec<GLuint> = self
+                .image_cache
+                .borrow()
+                .values()
+                .map(|(texture, _)| *texture)
+                .collect();
+            if !textures.is_empty() {
+                unsafe { ::gl::DeleteTextures(textures.len() as GLsizei, textures.as_ptr()) };
+            }
+        }
+        self.image_cache.borrow_mut().clear();
+    }
 }
 
 struct FrameSurface {
@@ -668,6 +701,9 @@ struct FrameSurface {
     bg_picture: xrender::Picture,
     mask_pixmap: xlib::Pixmap,
     mask_picture: xrender::Picture,
+    /// Background already composited through the opacity mask.
+    base_pixmap: xlib::Pixmap,
+    base_picture: xrender::Picture,
     frame_pixmap: xlib::Pixmap,
     frame_picture: xrender::Picture,
     width: u32,
@@ -683,6 +719,8 @@ impl FrameSurface {
             bg_picture: 0,
             mask_pixmap: 0,
             mask_picture: 0,
+            base_pixmap: 0,
+            base_picture: 0,
             frame_pixmap: 0,
             frame_picture: 0,
             width: 0,
@@ -712,24 +750,36 @@ impl FrameSurface {
                 return Err("XRender has no ARGB32/A8 picture format".into());
             }
             self.bg_pixmap = xlib::XCreatePixmap(dpy, root, w, h, 32);
+            self.base_pixmap = xlib::XCreatePixmap(dpy, root, w, h, 32);
             self.frame_pixmap = xlib::XCreatePixmap(dpy, root, w, h, 32);
             self.mask_pixmap = xlib::XCreatePixmap(dpy, root, w, h, 8);
-            if self.bg_pixmap == 0 || self.frame_pixmap == 0 || self.mask_pixmap == 0 {
+            if self.bg_pixmap == 0
+                || self.base_pixmap == 0
+                || self.frame_pixmap == 0
+                || self.mask_pixmap == 0
+            {
                 return Err("cannot create notification frame pixmaps".into());
             }
             self.bg_picture =
                 xrender::XRenderCreatePicture(dpy, self.bg_pixmap, argb, 0, ptr::null());
+            self.base_picture =
+                xrender::XRenderCreatePicture(dpy, self.base_pixmap, argb, 0, ptr::null());
             self.frame_picture =
                 xrender::XRenderCreatePicture(dpy, self.frame_pixmap, argb, 0, ptr::null());
             self.mask_picture =
                 xrender::XRenderCreatePicture(dpy, self.mask_pixmap, a8, 0, ptr::null());
-            if self.bg_picture == 0 || self.frame_picture == 0 || self.mask_picture == 0 {
+            if self.bg_picture == 0
+                || self.base_picture == 0
+                || self.frame_picture == 0
+                || self.mask_picture == 0
+            {
                 return Err("cannot create notification frame pictures".into());
             }
         }
         self.width = w;
         self.height = h;
         self.paint_history_background();
+        self.compose_base();
         Ok(())
     }
 
@@ -777,11 +827,10 @@ impl FrameSurface {
         }
     }
 
-    /// dwm's generic popup path (dwm.c 9412-9420): the transparent GL
-    /// foreground is composited over the 1x1 tiled background through the
-    /// vertical opacity mask. The result is cached in the frame picture so the
-    /// presentation step only has to copy it to the center window.
-    fn composite_popup(&self, foreground: xrender::Picture) {
+    /// Composite the tiled background through the vertical opacity mask once
+    /// per resize, mirroring the clipboard's cached rounded panel. Every frame
+    /// then only has to copy this base and blend the GL foreground over it.
+    fn compose_base(&self) {
         unsafe {
             let clear = xrender::XRenderColor {
                 red: 0,
@@ -792,7 +841,7 @@ impl FrameSurface {
             xrender::XRenderFillRectangle(
                 self.dpy,
                 xrender::PictOpSrc,
-                self.frame_picture,
+                self.base_picture,
                 &clear,
                 0,
                 0,
@@ -804,6 +853,26 @@ impl FrameSurface {
                 xrender::PictOpSrc,
                 self.bg_picture,
                 self.mask_picture,
+                self.base_picture,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                self.width,
+                self.height,
+            );
+        }
+    }
+
+    fn copy_base(&self) {
+        unsafe {
+            xrender::XRenderComposite(
+                self.dpy,
+                xrender::PictOpSrc,
+                self.base_picture,
+                0,
                 self.frame_picture,
                 0,
                 0,
@@ -814,6 +883,16 @@ impl FrameSurface {
                 self.width,
                 self.height,
             );
+        }
+    }
+
+    /// dwm's generic popup path (dwm.c 9412-9420): the transparent GL
+    /// foreground is composited over the 1x1 tiled background through the
+    /// vertical opacity mask. The result is cached in the frame picture so the
+    /// presentation step only has to copy it to the center window.
+    fn composite_popup(&self, foreground: xrender::Picture) {
+        self.copy_base();
+        unsafe {
             xrender::XRenderComposite(
                 self.dpy,
                 xrender::PictOpOver,
@@ -839,46 +918,16 @@ impl FrameSurface {
         viewport_h: u32,
         foreground_h: u32,
     ) {
+        self.copy_base();
+        let pad = NOTIFY_PADDING as u32;
+        let visible = viewport_h
+            .saturating_sub(2 * pad)
+            .min(foreground_h.saturating_sub(pad.saturating_add_signed(scroll)));
+        if visible == 0 {
+            return;
+        }
+        let source_y = pad.saturating_add_signed(scroll);
         unsafe {
-            let clear = xrender::XRenderColor {
-                red: 0,
-                green: 0,
-                blue: 0,
-                alpha: 0,
-            };
-            xrender::XRenderFillRectangle(
-                self.dpy,
-                xrender::PictOpSrc,
-                self.frame_picture,
-                &clear,
-                0,
-                0,
-                self.width,
-                self.height,
-            );
-            xrender::XRenderComposite(
-                self.dpy,
-                xrender::PictOpSrc,
-                self.bg_picture,
-                self.mask_picture,
-                self.frame_picture,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                self.width,
-                self.height,
-            );
-            let pad = NOTIFY_PADDING as u32;
-            let visible = viewport_h
-                .saturating_sub(2 * pad)
-                .min(foreground_h.saturating_sub(pad.saturating_add_signed(scroll)));
-            if visible == 0 {
-                return;
-            }
-            let source_y = pad.saturating_add_signed(scroll);
             xrender::XRenderComposite(
                 self.dpy,
                 xrender::PictOpOver,
@@ -902,6 +951,9 @@ impl FrameSurface {
             if self.bg_picture != 0 {
                 xrender::XRenderFreePicture(self.dpy, self.bg_picture);
             }
+            if self.base_picture != 0 {
+                xrender::XRenderFreePicture(self.dpy, self.base_picture);
+            }
             if self.frame_picture != 0 {
                 xrender::XRenderFreePicture(self.dpy, self.frame_picture);
             }
@@ -910,6 +962,9 @@ impl FrameSurface {
             }
             if self.bg_pixmap != 0 {
                 xlib::XFreePixmap(self.dpy, self.bg_pixmap);
+            }
+            if self.base_pixmap != 0 {
+                xlib::XFreePixmap(self.dpy, self.base_pixmap);
             }
             if self.frame_pixmap != 0 {
                 xlib::XFreePixmap(self.dpy, self.frame_pixmap);
@@ -920,6 +975,8 @@ impl FrameSurface {
         }
         self.bg_pixmap = 0;
         self.bg_picture = 0;
+        self.base_pixmap = 0;
+        self.base_picture = 0;
         self.mask_pixmap = 0;
         self.mask_picture = 0;
         self.frame_pixmap = 0;
@@ -1041,6 +1098,8 @@ pub struct NotificationManager {
     frame: FrameSurface,
     frame_key: u64,
     frame_valid: bool,
+    /// Scroll offset baked into the last cached history composite.
+    frame_scroll: i32,
     presentation: Option<(u32, u32, i32, i32)>,
 }
 
@@ -1082,6 +1141,7 @@ impl NotificationManager {
             frame: FrameSurface::new(),
             frame_key: 0,
             frame_valid: false,
+            frame_scroll: 0,
             presentation: None,
         }
     }
@@ -1231,6 +1291,7 @@ impl NotificationManager {
             font,
             time_font,
             surface,
+            image_cache: RefCell::new(HashMap::new()),
         });
         self.frame_valid = false;
         Ok(())
@@ -2208,15 +2269,21 @@ impl NotificationManager {
         3 * line_h + 2 * self.clockpad_gap()
     }
 
-    /// Text/image/time area, without the input and action rows.
-    fn history_content_height(&self, n: &Entry, bar_h: i32) -> i32 {
+    fn history_body_layout(&self, n: &Entry) -> (i32, Vec<String>) {
         let col = self.time_column_width();
         let mut body_w = NOTIFY_MAX_W - 2 * NOTIFY_PADDING - col - NOTIFY_HISTORY_TIME_GAP;
         if let Some(image) = &n.data.image {
             let (w, _) = self.image_display_size(image);
             body_w -= w + 12;
         }
-        let lines = self.wrap_lines(&n.data.body, body_w.max(1), NOTIFY_HISTORY_BODY_MAX_LINES);
+        let body_w = body_w.max(1);
+        let lines = self.wrap_lines(&n.data.body, body_w, NOTIFY_HISTORY_BODY_MAX_LINES);
+        (body_w, lines)
+    }
+
+    /// Text/image/time area, without the input and action rows.
+    fn history_content_height(&self, n: &Entry, bar_h: i32) -> i32 {
+        let (_, lines) = self.history_body_layout(n);
         let text_h = self.text_block_height(!n.data.summary.is_empty(), lines.len());
         let img_h = n
             .data
@@ -2253,11 +2320,27 @@ impl NotificationManager {
 
     fn rebuild_history_layout_cache(&mut self, bar_h: i32) {
         self.history_layout_bh = bar_h;
-        self.history_content_heights = self
-            .history
-            .iter()
-            .map(|n| self.history_content_height(n, bar_h))
-            .collect();
+        self.history_content_heights.clear();
+        for i in 0..self.history.len() {
+            let (body_w, lines) = self.history_body_layout(&self.history[i]);
+            let content_h = {
+                let n = &self.history[i];
+                let text_h = self.text_block_height(!n.data.summary.is_empty(), lines.len());
+                let img_h = n
+                    .data
+                    .image
+                    .as_ref()
+                    .map(|img| self.image_display_size(img).1)
+                    .unwrap_or(0);
+                self.time_height(bar_h).max(bar_h).max(text_h).max(img_h)
+            };
+            {
+                let n = &mut self.history[i];
+                n.history_body_w = body_w;
+                n.history_body_lines = lines;
+            }
+            self.history_content_heights.push(content_h);
+        }
     }
 
     fn history_content_height_cached(&self, i: usize, n: &Entry, bar_h: i32) -> i32 {
@@ -2411,6 +2494,7 @@ impl NotificationManager {
 
             self.notify_width = notify_w;
             self.notify_height = h;
+            let hovered = self.hovered;
             let current = self.current.as_mut().unwrap();
             current.text_y = text_y;
             current.image_y = image_y;
@@ -2418,6 +2502,9 @@ impl NotificationManager {
             current.action_y = action_y;
             current.action_x = action_cells.iter().map(|(x, _)| *x).collect();
             current.action_w = action_cells.into_iter().map(|(_, w)| w).collect();
+            current.popup_body_w = body_w;
+            current.popup_hovered = hovered;
+            current.popup_body_lines = lines;
         } else if self.is_history_active() {
             self.notify_width = NOTIFY_MAX_W;
             self.rebuild_history_layout_cache(bar_h);
@@ -2451,6 +2538,7 @@ impl NotificationManager {
         !self.frame_valid
             || self.presentation != Some((w, h, x, y))
             || self.frame_key != self.compute_key(bh)
+            || (self.is_history_active() && self.frame_scroll != self.history_scroll)
     }
 
     fn compute_key(&self, bh: i32) -> u64 {
@@ -2461,7 +2549,8 @@ impl NotificationManager {
         self.hovered.hash(&mut hasher);
         self.hover.hash(&mut hasher);
         self.input_focus.hash(&mut hasher);
-        self.history_scroll.hash(&mut hasher);
+        // History scroll only changes which part of the cached foreground is
+        // composited; it must not force the GL text pass to run again.
         self.history_hover_entry.hash(&mut hasher);
         self.history_hover_action.hash(&mut hasher);
         self.is_history_active().hash(&mut hasher);
@@ -2503,10 +2592,23 @@ impl NotificationManager {
         // The frame/mask are viewport-sized; only the GL foreground scrolls.
         self.frame.resize(dpy, visual, w, viewport_h)?;
         let key = self.compute_key(bh);
-        if self.frame_valid
-            && key == self.frame_key
-            && self.presentation == Some((w, viewport_h, x, y))
-        {
+        if self.frame_valid && key == self.frame_key {
+            // History scrolling changes only the composite source offset. The
+            // GL foreground still holds the last rendered entries, so reuse it
+            // instead of re-running every glyph draw at 100 Hz.
+            if history && self.frame_scroll != self.history_scroll {
+                let gl = self
+                    .gl
+                    .as_ref()
+                    .ok_or("notification GL state is unavailable")?;
+                self.frame.composite_history(
+                    gl.surface.picture(),
+                    self.history_scroll,
+                    viewport_h,
+                    surface_h,
+                );
+                self.frame_scroll = self.history_scroll;
+            }
             self.present(drw, win, x, y, w, viewport_h, false);
             return Ok(());
         }
@@ -2564,6 +2666,7 @@ impl NotificationManager {
             self.frame.composite_popup(gl.surface.picture());
         }
         self.frame_key = key;
+        self.frame_scroll = if history { self.history_scroll } else { 0 };
         self.frame_valid = true;
         self.present(drw, win, x, y, w, viewport_h, true);
         Ok(())
@@ -2641,7 +2744,15 @@ impl NotificationManager {
         if let Some(image) = clip.image.clone() {
             let x = (w - image.width as i32) / 2;
             let y = (h - image.height as i32) / 2;
-            self.draw_image(&image, x, y, image.width as i32, image.height as i32, FG, false);
+            self.draw_image(
+                &image,
+                x,
+                y,
+                image.width as i32,
+                image.height as i32,
+                FG,
+                false,
+            );
             return;
         }
         let Some(text) = clip.text.clone() else {
@@ -2687,8 +2798,14 @@ impl NotificationManager {
         let (line_h, body_line_h, ascender) = self.layout_metrics();
         let text_x = pad + if img_w > 0 { img_w + 12 } else { 0 };
         let text_width = (self.notify_width - text_x - pad).max(1);
-        let body_lines =
-            self.wrap_lines(&n.data.body, text_width, if self.hovered { 4 } else { 2 });
+        let hovered = self.hovered;
+        let fallback;
+        let body_lines = if n.popup_body_w == text_width && n.popup_hovered == hovered {
+            &n.popup_body_lines
+        } else {
+            fallback = self.wrap_lines(&n.data.body, text_width, if hovered { 4 } else { 2 });
+            &fallback
+        };
         let single = img_w == 0
             && !n.data.input_enabled
             && !(self.hovered && n.data.actions.len() >= 2)
@@ -2727,7 +2844,7 @@ impl NotificationManager {
             text_x,
             baseline,
             text_width as u32,
-            &body_lines,
+            body_lines,
             body_line_h,
             BODY,
         );
@@ -2797,7 +2914,7 @@ impl NotificationManager {
         }
     }
 
-    fn draw_history(&mut self, bar_h: i32) {
+    fn draw_history(&self, bar_h: i32) {
         let pad = NOTIFY_PADDING;
         let time_col = self.time_column_width();
         let media_x = pad + time_col + NOTIFY_HISTORY_TIME_GAP;
@@ -2807,8 +2924,7 @@ impl NotificationManager {
         let entries_len = self.history.len();
         let last = entries_len.saturating_sub(1);
         let mut y = pad;
-        let entries: Vec<Entry> = self.history.iter().cloned().collect();
-        for (i, n) in entries.iter().enumerate() {
+        for (i, n) in self.history.iter().enumerate() {
             let (content_h, _entry_content_h, entry_h) =
                 self.history_entry_heights_cached(i, n, bar_h, i < last);
             if y + entry_h <= pad {
@@ -2827,7 +2943,7 @@ impl NotificationManager {
                 .unwrap_or((0, 0));
             let image_x = media_x;
             let image_y = y + (content_h - img_h) / 2;
-            let mut text_x = image_x
+            let text_x = image_x
                 + if img_w > 0 {
                     img_w + 12
                 } else {
@@ -2851,12 +2967,18 @@ impl NotificationManager {
                 - NOTIFY_HISTORY_TIME_GAP
                 - if img_w > 0 { img_w + 12 } else { 0 })
             .max(1);
-            let lines = self.wrap_lines(&n.data.body, body_w, NOTIFY_HISTORY_BODY_MAX_LINES);
+            let fallback;
+            let lines = if n.history_body_w == body_w {
+                &n.history_body_lines
+            } else {
+                fallback = self.wrap_lines(&n.data.body, body_w, NOTIFY_HISTORY_BODY_MAX_LINES);
+                &fallback
+            };
             let text_h = self.text_block_height(!n.data.summary.is_empty(), lines.len());
             let text_y = y + (content_h - text_h).max(0) / 2;
             let mut baseline = text_y + ascender;
             self.draw_time(&n.data.received_time, pad, y, content_h, dimmed, bar_h);
-            let gl = self.gl.as_mut().unwrap();
+            let gl = self.gl.as_ref().unwrap();
             let _ = gl.font.draw_text(
                 &n.data.summary,
                 text_x,
@@ -2872,12 +2994,10 @@ impl NotificationManager {
                 text_x,
                 baseline,
                 body_w as u32,
-                &lines,
+                lines,
                 body_line_h,
                 if dimmed { DIM_BODY } else { BODY },
             );
-            text_x = pad;
-            let _ = text_x;
             let mut controls_y = y + content_h;
             if n.data.input_enabled {
                 let value = if n.data.input_text.is_empty() {
@@ -2890,7 +3010,7 @@ impl NotificationManager {
                 } else {
                     PLACEHOLDER
                 };
-                let gl = self.gl.as_mut().unwrap();
+                let gl = self.gl.as_ref().unwrap();
                 let _ = gl.font.draw_text(
                     value,
                     pad,
@@ -2913,7 +3033,7 @@ impl NotificationManager {
                     } else {
                         ACTION
                     };
-                    let gl = self.gl.as_mut().unwrap();
+                    let gl = self.gl.as_ref().unwrap();
                     let _ = gl.font.draw_text(
                         label,
                         x,
@@ -3001,33 +3121,27 @@ impl NotificationManager {
         }
     }
 
-    fn draw_image(
-        &self,
-        image: &ImageData,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        color: (f32, f32, f32),
-        separate: bool,
-    ) {
-        if image.pixels.is_empty() || w <= 0 || h <= 0 {
-            return;
+    fn image_texture(&self, image: &Arc<ImageData>, w: u32, h: u32) -> GLuint {
+        let key = (Arc::as_ptr(image) as usize as u64, w, h);
+        let cached = self.gl.as_ref().and_then(|gl| {
+            let cache = gl.image_cache.borrow();
+            cache.get(&key).map(|(texture, _)| *texture)
+        });
+        if let Some(texture) = cached {
+            return texture;
         }
-        // dwm's `notification_image_texture_create()` bilinearly samples the
-        // source into a display-sized buffer before the GL texture is uploaded.
-        let (dw, dh) = (w as u32, h as u32);
-        let src_w = image.width as usize;
-        let src_h = image.height as usize;
-        let mut bytes = Vec::with_capacity((dw * dh * 4) as usize);
-        for dy in 0..dh {
-            let sy = ((dy as f64 + 0.5) * image.height as f64 / dh as f64) - 0.5;
+
+        let src_w = image.width.max(1) as usize;
+        let src_h = image.height.max(1) as usize;
+        let mut bytes = Vec::with_capacity((w * h * 4) as usize);
+        for dy in 0..h {
+            let sy = ((dy as f64 + 0.5) * image.height as f64 / h as f64) - 0.5;
             let sy = sy.max(0.0);
             let y0 = (sy as usize).min(src_h - 1);
             let y1 = (y0 + 1).min(src_h - 1);
             let fy = sy - y0 as f64;
-            for dx in 0..dw {
-                let sx = ((dx as f64 + 0.5) * image.width as f64 / dw as f64) - 0.5;
+            for dx in 0..w {
+                let sx = ((dx as f64 + 0.5) * image.width as f64 / w as f64) - 0.5;
                 let sx = sx.max(0.0);
                 let x0 = (sx as usize).min(src_w - 1);
                 let x1 = (x0 + 1).min(src_w - 1);
@@ -3048,24 +3162,83 @@ impl NotificationManager {
                 bytes.extend_from_slice(&pixel.to_ne_bytes());
             }
         }
+
         let mut texture = 0;
         unsafe {
-            gl::GenTextures(1, &mut texture);
-            gl::BindTexture(gl::TEXTURE_2D, texture);
-            gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR as i32);
-            gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
-            gl::PixelStorei(gl::UNPACK_ALIGNMENT, 4);
-            gl::TexImage2D(
-                gl::TEXTURE_2D,
+            ::gl::GenTextures(1, &mut texture);
+            if texture == 0 {
+                return 0;
+            }
+            ::gl::BindTexture(::gl::TEXTURE_2D, texture);
+            ::gl::TexParameteri(
+                ::gl::TEXTURE_2D,
+                ::gl::TEXTURE_MIN_FILTER,
+                ::gl::LINEAR as i32,
+            );
+            ::gl::TexParameteri(
+                ::gl::TEXTURE_2D,
+                ::gl::TEXTURE_MAG_FILTER,
+                ::gl::LINEAR as i32,
+            );
+            ::gl::TexParameteri(
+                ::gl::TEXTURE_2D,
+                ::gl::TEXTURE_WRAP_S,
+                ::gl::CLAMP_TO_EDGE as i32,
+            );
+            ::gl::TexParameteri(
+                ::gl::TEXTURE_2D,
+                ::gl::TEXTURE_WRAP_T,
+                ::gl::CLAMP_TO_EDGE as i32,
+            );
+            ::gl::PixelStorei(::gl::UNPACK_ALIGNMENT, 4);
+            ::gl::TexImage2D(
+                ::gl::TEXTURE_2D,
                 0,
-                gl::RGBA as i32,
-                dw as i32,
-                dh as i32,
+                ::gl::RGBA as i32,
+                w as i32,
+                h as i32,
                 0,
-                gl::BGRA,
-                gl::UNSIGNED_BYTE,
+                ::gl::BGRA,
+                ::gl::UNSIGNED_BYTE,
                 bytes.as_ptr() as *const _,
             );
+        }
+
+        if let Some(gl) = self.gl.as_ref() {
+            let mut cache = gl.image_cache.borrow_mut();
+            if cache.len() >= 128 {
+                let textures: Vec<GLuint> = cache.values().map(|(texture, _)| *texture).collect();
+                if !textures.is_empty() {
+                    unsafe { ::gl::DeleteTextures(textures.len() as GLsizei, textures.as_ptr()) };
+                }
+                cache.clear();
+            }
+            cache.insert(key, (texture, Arc::clone(image)));
+        } else {
+            unsafe { ::gl::DeleteTextures(1, &texture) };
+            return 0;
+        }
+        texture
+    }
+
+    fn draw_image(
+        &self,
+        image: &Arc<ImageData>,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        color: (f32, f32, f32),
+        separate: bool,
+    ) {
+        if image.pixels.is_empty() || w <= 0 || h <= 0 {
+            return;
+        }
+        let texture = self.image_texture(image, w as u32, h as u32);
+        if texture == 0 {
+            return;
+        }
+        unsafe {
             gl::Enable(gl::TEXTURE_2D);
             gl::Enable(gl::BLEND);
             if separate && gl::BlendFuncSeparate::is_loaded() {
@@ -3078,6 +3251,7 @@ impl NotificationManager {
             } else {
                 gl::BlendFunc(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
             }
+            gl::BindTexture(gl::TEXTURE_2D, texture);
             let c = compat().expect("GL compatibility entry points");
             c.color4f(color.0, color.1, color.2, 1.0);
             c.begin(gl::QUADS);
@@ -3093,7 +3267,6 @@ impl NotificationManager {
             gl::BindTexture(gl::TEXTURE_2D, 0);
             gl::Disable(gl::BLEND);
             gl::Disable(gl::TEXTURE_2D);
-            gl::DeleteTextures(1, &texture);
         }
     }
 }

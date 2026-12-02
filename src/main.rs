@@ -113,8 +113,20 @@ fn main() -> Result {
         if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
             break;
         }
-        while let Some(event) = wm.conn.poll_for_event()? {
-            wm.handle(event)?;
+        let mut event = wm.conn.poll_for_event()?;
+        while let Some(ev) = event {
+            let next = wm.conn.poll_for_event()?;
+            let skip = matches!(
+                (&ev, &next),
+                (
+                    x11rb::protocol::Event::MotionNotify(a),
+                    Some(x11rb::protocol::Event::MotionNotify(b))
+                ) if a.event == b.event
+            );
+            if !skip {
+                wm.handle(ev)?;
+            }
+            event = next;
         }
         // Pointer crossings, fullscreen toggles and tag changes can all change
         // whether the pointer's monitor is fullscreen. Apply that before the

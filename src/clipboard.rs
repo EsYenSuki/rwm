@@ -2059,6 +2059,12 @@ impl Clipboard {
         self.scroll_target = self.scroll_target.clamp(0, self.max_offset());
     }
 
+    /// Each wheel step adds to the pending target, so total travel follows the
+    /// finger's distance no matter how fast the events arrive.
+    fn scroll_by(&mut self, delta: i32) {
+        self.scroll_to(self.scroll_target + delta);
+    }
+
     /// Animate the strip toward `target`; the eased settle runs in `tick()`.
     fn scroll_to(&mut self, target: i32) {
         let target = target.clamp(0, self.max_offset());
@@ -2620,7 +2626,7 @@ impl Clipboard {
             4 | 5 => {
                 let direction = if button == 4 { -1 } else { 1 };
                 if state & SHIFT_MASK != 0 {
-                    self.scroll_to(self.offset + direction * config::CLIPBOARD_WHEEL_STEP);
+                    self.scroll_by(direction * config::CLIPBOARD_WHEEL_STEP);
                     return;
                 }
                 if let Some(item) = self.card_at(x, y) {
@@ -2633,12 +2639,12 @@ impl Clipboard {
                     self.adjust_card_scroll(direction * config::CLIPBOARD_WHEEL_STEP / 2);
                     return;
                 }
-                self.scroll_to(self.offset + direction * config::CLIPBOARD_WHEEL_STEP);
+                self.scroll_by(direction * config::CLIPBOARD_WHEEL_STEP);
             }
             // The horizontal wheel and touchpad scroll the strip directly.
             6 | 7 => {
                 let direction = if button == 6 { -1 } else { 1 };
-                self.scroll_to(self.offset + direction * config::CLIPBOARD_WHEEL_STEP);
+                self.scroll_by(direction * config::CLIPBOARD_WHEEL_STEP);
             }
             1 => {
                 if self.horizontal_scrollbar_hit(x, y) {
