@@ -57,6 +57,7 @@ const NOTIFY_CLIP_RADIUS: i32 = 20;
 const NOTIFY_CLIP_IMAGE_MAX_H: i32 = 100;
 const NOTIFY_CLIP_IMAGE_PAD: i32 = 8;
 const NOTIFY_CLIP_TIMEOUT: Duration = Duration::from_secs(1);
+const NOTIFY_CLIP_DECODE_TIMEOUT: Duration = Duration::from_secs(3);
 const NOTIFY_INPUT_ROW_H: i32 = 24;
 const NOTIFY_BUTTON_H: i32 = 24;
 const NOTIFY_BODY_LINE_GAP: i32 = 0;
@@ -1073,6 +1074,9 @@ pub struct NotificationManager {
     queue: VecDeque<Entry>,
     current: Option<Entry>,
     clip: Option<ClipPopup>,
+    /// Pending background decode for the clipboard popup's image, with its
+    /// start time so a stuck worker cannot hold the clock forever.
+    clip_decode: Option<(Receiver<Option<ImageData>>, Instant)>,
     history: VecDeque<Entry>,
     notify_width: i32,
     notify_height: i32,
@@ -1116,6 +1120,7 @@ impl NotificationManager {
             queue: VecDeque::new(),
             current: None,
             clip: None,
+            clip_decode: None,
             history: VecDeque::new(),
             notify_width: 0,
             notify_height: 0,
@@ -1166,16 +1171,34 @@ impl NotificationManager {
     pub fn show_clipboard(
         &mut self,
         text: Option<String>,
-        png: Option<&[u8]>,
+        png: Option<&Arc<Vec<u8>>>,
         clock_min: i32,
         bar_h: i32,
     ) {
-        let image = png.and_then(clip_image).map(Arc::new);
-        let text = match &image {
-            Some(_) => None,
-            None => text.map(|t| clip_line(&t)).filter(|t| !t.is_empty()),
+        // Decoding and downscaling a large screenshot can take hundreds of
+        // milliseconds; doing it here would stall the event loop and every
+        // paste waiting on it. The popup appears when the worker delivers.
+        let (image, decoding) = match png {
+            Some(bytes) => {
+                let (tx, rx) = mpsc::channel();
+                let bytes = Arc::clone(bytes);
+                std::thread::spawn(move || {
+                    let _ = tx.send(clip_image(bytes.as_slice()));
+                });
+                self.clip_decode = Some((rx, Instant::now()));
+                (None, true)
+            }
+            None => {
+                self.clip_decode = None;
+                (None, false)
+            }
         };
-        if image.is_none() && text.is_none() {
+        let text = if decoding {
+            None
+        } else {
+            text.map(|t| clip_line(&t)).filter(|t| !t.is_empty())
+        };
+        if image.is_none() && text.is_none() && !decoding {
             return;
         }
         let paused_at = match &self.clip {
@@ -1194,6 +1217,55 @@ impl NotificationManager {
         self.hover = -1;
         self.invalidate_frame();
         self.update_layout(bar_h);
+    }
+
+    /// Attaches a decoded clipboard image once its worker thread finishes.
+    fn tick_clip_decode(&mut self, bar_h: i32, now: Instant) -> bool {
+        let Some((rx, started)) = self.clip_decode.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Some(image)) => {
+                let Some(clip) = self.clip.as_mut() else {
+                    return false;
+                };
+                clip.image = Some(Arc::new(image));
+                // The popup gets its full display time once the image exists.
+                clip.shown_at = now;
+                self.invalidate_frame();
+                self.update_layout(bar_h);
+                true
+            }
+            Ok(None) => {
+                // The decode failed: drop a popup that has nothing to show.
+                if self
+                    .clip
+                    .as_ref()
+                    .is_some_and(|clip| clip.text.is_none() && clip.image.is_none())
+                {
+                    self.end_clip(bar_h, now);
+                    return true;
+                }
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                if now.saturating_duration_since(started) >= NOTIFY_CLIP_DECODE_TIMEOUT {
+                    // Give up on the worker rather than leave the clock hidden.
+                    if self
+                        .clip
+                        .as_ref()
+                        .is_some_and(|clip| clip.text.is_none() && clip.image.is_none())
+                    {
+                        self.end_clip(bar_h, now);
+                        return true;
+                    }
+                    return false;
+                }
+                self.clip_decode = Some((rx, started));
+                false
+            }
+            Err(mpsc::TryRecvError::Disconnected) => false,
+        }
     }
 
     fn end_clip(&mut self, bar_h: i32, now: Instant) {
@@ -1267,6 +1339,10 @@ impl NotificationManager {
         }
         if self.history_scroll != self.history_scroll_target {
             next = next.min(self.history_scroll_started + NOTIFY_HISTORY_FPS);
+        }
+        if self.clip_decode.is_some() {
+            // Wake soon to pick up the decoded image without an X event.
+            next = next.min(now + Duration::from_millis(16));
         }
         next
     }
@@ -1433,7 +1509,19 @@ impl NotificationManager {
                 dirty = true;
             }
         }
-        if self
+        dirty |= self.tick_clip_decode(bar_h, now);
+        let waiting = self.clip_decode.is_some()
+            && self
+                .clip
+                .as_ref()
+                .is_some_and(|clip| clip.text.is_none() && clip.image.is_none());
+        if let Some(clip) = self.clip.as_mut()
+            && waiting
+        {
+            // Nothing to show yet; hold the timer so the popup is not spent
+            // on an empty bar while the image decodes.
+            clip.shown_at = now;
+        } else if self
             .clip
             .as_ref()
             .is_some_and(|clip| now.duration_since(clip.shown_at) >= NOTIFY_CLIP_TIMEOUT)
@@ -2351,11 +2439,25 @@ impl NotificationManager {
         }
     }
 
-    fn history_entry_heights_cached(&self, i: usize, n: &Entry, bar_h: i32, has_next: bool) -> (i32, i32, i32) {
+    fn history_entry_heights_cached(
+        &self,
+        i: usize,
+        n: &Entry,
+        bar_h: i32,
+        has_next: bool,
+    ) -> (i32, i32, i32) {
         let content_h = self.history_content_height_cached(i, n, bar_h);
         let entry_content_h = content_h
-            + if n.data.input_enabled { NOTIFY_INPUT_ROW_H } else { 0 }
-            + if n.data.actions.len() >= 4 { NOTIFY_BUTTON_H } else { 0 };
+            + if n.data.input_enabled {
+                NOTIFY_INPUT_ROW_H
+            } else {
+                0
+            }
+            + if n.data.actions.len() >= 4 {
+                NOTIFY_BUTTON_H
+            } else {
+                0
+            };
         let entry_h = entry_content_h + if has_next { NOTIFY_PADDING } else { 0 };
         (content_h, entry_content_h, entry_h)
     }
@@ -2365,7 +2467,10 @@ impl NotificationManager {
         self.history
             .iter()
             .enumerate()
-            .map(|(i, n)| self.history_entry_heights_cached(i, n, self.history_layout_bh, i < last).2)
+            .map(|(i, n)| {
+                self.history_entry_heights_cached(i, n, self.history_layout_bh, i < last)
+                    .2
+            })
             .sum()
     }
 

@@ -10,8 +10,11 @@ use std::error::Error;
 use std::fs::{self, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bar::{scheme_norm, scheme_title};
@@ -22,9 +25,9 @@ use x11rb::protocol::xfixes::{
     ConnectionExt as XfixesConnectionExt, SelectionNotifyEvent as XfixesSelectionNotifyEvent,
 };
 use x11rb::protocol::xproto::{
-    self, Atom, AtomEnum, ConnectionExt as XprotoConnectionExt, CreateWindowAux, EventMask,
-    PropMode, SelectionClearEvent, SelectionNotifyEvent, SelectionRequestEvent, Window,
-    WindowClass,
+    self, Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as XprotoConnectionExt,
+    CreateWindowAux, EventMask, PropMode, Property, PropertyNotifyEvent, SelectionClearEvent,
+    SelectionNotifyEvent, SelectionRequestEvent, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -41,10 +44,49 @@ use gl::types::{GLint, GLsizei, GLuint};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
+/// An `eventfd` in non-blocking mode. Capture workers write one token after
+/// sending their result; the WM adds it to its `poll(2)` set, so a finished
+/// copy is integrated immediately instead of after a fixed 16 ms tick.
+fn capture_wake_fd() -> Option<Arc<OwnedFd>> {
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    (fd >= 0).then(|| Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// Signals the WM from a capture worker. The eventfd counter never needs to be
+/// more than one, so an `EAGAIN` from a full counter is harmless.
+fn signal_capture_wake(wake: Option<&OwnedFd>) {
+    let Some(wake) = wake else {
+        return;
+    };
+    let one: u64 = 1;
+    unsafe {
+        libc::write(
+            wake.as_raw_fd(),
+            (&one as *const u64).cast(),
+            std::mem::size_of::<u64>(),
+        );
+    }
+}
+
 const CARET_BLINK: Duration = Duration::from_millis(500);
 const MAX_CAPTURE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CAPTURE_TEXT_BYTES: usize = 1024 * 1024;
-const MAX_PROPERTY_ELEMENTS: u32 = 4 * 1024 * 1024;
+/// Long length is in 4-byte units, so this covers the 32 MiB image cap.
+const MAX_PROPERTY_ELEMENTS: u32 = 8 * 1024 * 1024;
+/// A capture that never receives every requested target is abandoned instead
+/// of leaving a stale worker in flight.
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Retry interval when a background history write is still running.
+const SAVE_RETRY: Duration = Duration::from_millis(250);
+/// Serve payloads above this size with the X INCR protocol. A single property
+/// write that large makes the pasting app wait for the whole transfer before it
+/// can read anything, and can force a BIG-REQUESTS round-trip inside the WM
+/// event loop. Kept below the X11 256 KiB request limit.
+const INCR_THRESHOLD: usize = 128 * 1024;
+/// One INCR chunk; small enough to fit in a non-big X request.
+const INCR_CHUNK: usize = 64 * 1024;
+/// Drop a stalled INCR transfer so a vanished requestor cannot leak its data.
+const OUTGOING_TIMEOUT: Duration = Duration::from_secs(30);
 const IMAGE_CACHE_MAX: usize = 64;
 const GPU_TEXTURE_CACHE_MAX: usize = 64;
 const SURFACE_CACHE_MAX: usize = 128;
@@ -339,6 +381,7 @@ struct Atoms {
     image_bmp: Atom,
     image_gif: Atom,
     image_webp: Atom,
+    incr: Atom,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -363,7 +406,7 @@ struct Item {
     created: u64,
     text: Option<String>,
     uri: Option<String>,
-    image: Option<Vec<u8>>,
+    image: Option<Arc<Vec<u8>>>,
     image_file: Option<String>,
     image_w: Option<u32>,
     image_h: Option<u32>,
@@ -374,20 +417,28 @@ struct StoredIndex {
     items: Vec<StoredItem>,
 }
 
-enum PendingKind {
-    Text,
-    Uri,
-    Image(Atom),
-}
-
-struct Pending {
-    time: u32,
-    requested: Vec<Atom>,
+/// Data read from the current CLIPBOARD owner by the capture worker.
+struct CaptureResult {
     text: Option<Vec<u8>>,
     uri: Option<Vec<u8>>,
     image: Option<Vec<u8>>,
     image_w: Option<u32>,
     image_h: Option<u32>,
+}
+
+/// Large selection payload being streamed to a pasting client one chunk per
+/// PropertyNotify, so the WM stays responsive during the hand-off.
+struct OutgoingTransfer {
+    requestor: Window,
+    property: Atom,
+    target: Atom,
+    data: Vec<u8>,
+    offset: usize,
+    started: Instant,
+    /// The WM's own event mask on the requestor before PROPERTY_CHANGE was
+    /// added for this hand-off. Restored when the last stream finishes so a
+    /// managed client keeps its enter/focus notifications.
+    restore_mask: EventMask,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -608,7 +659,7 @@ impl SearchAnimation {
 /// A freshly stored copy, handed to the notification bar as a popup.
 pub struct ClipboardNotice {
     pub text: Option<String>,
-    pub png: Option<Vec<u8>>,
+    pub png: Option<Arc<Vec<u8>>>,
 }
 
 pub struct Clipboard {
@@ -647,12 +698,23 @@ pub struct Clipboard {
     drag: Option<Drag>,
     scrollbar_drag: Option<ScrollbarDrag>,
     notice: Option<ClipboardNotice>,
-    pending: Option<Pending>,
+    /// Captures run on their own X connection so a slow copying app cannot
+    /// block the WM (and every app waiting on the clipboard).
+    capture_rx: Option<Receiver<(u64, Option<CaptureResult>)>>,
+    /// Wakes the WM's `poll(2)` as soon as the capture worker sends its result,
+    /// so no periodic 16 ms polling is needed to notice a finished copy.
+    capture_wake: Option<Arc<OwnedFd>>,
+    capture_gen: u64,
+    capture_started: Option<Instant>,
+    outgoing: Vec<OutgoingTransfer>,
     owned: Option<Item>,
     next_id: u64,
     caret_base: Instant,
     caret_visible: bool,
     next_save: Option<Instant>,
+    /// Background history write, so a large image history never stalls the
+    /// event loop (and every paste waiting on it).
+    save_thread: Option<std::thread::JoinHandle<()>>,
     drw: Option<Drw>,
     /// GL glyph renderer and Kawase bloom shared with Finder's text path, so
     /// card entries scale and blur with the same machinery as filter rows.
@@ -733,6 +795,22 @@ fn write_private(path: &Path, contents: &[u8]) -> Result {
     file.sync_all()?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     Ok(())
+}
+
+/// A history write prepared on the event loop and handed to a worker thread.
+struct SaveJob {
+    dir: PathBuf,
+    images: Vec<(PathBuf, Arc<Vec<u8>>)>,
+    index: Vec<u8>,
+}
+
+fn run_save(job: SaveJob) -> Result {
+    restricted_dir(&job.dir)?;
+    for (path, bytes) in &job.images {
+        atomic_write(path, bytes)?;
+    }
+    // The index is written last, so it never names an image that is missing.
+    atomic_write(&job.dir.join("index.json"), &job.index)
 }
 
 fn atomic_write(path: &Path, contents: &[u8]) -> Result {
@@ -1277,10 +1355,10 @@ fn card_text_texture(
     }
 }
 
-impl Clipboard {
-    pub fn new(conn: &RustConnection, root: Window) -> Result<Clipboard> {
+impl Atoms {
+    fn new(conn: &RustConnection) -> Result<Atoms> {
         let intern = |name: &[u8]| intern(conn, name);
-        let atoms = Atoms {
+        Ok(Atoms {
             clipboard: intern(b"CLIPBOARD")?,
             targets: intern(b"TARGETS")?,
             timestamp: intern(b"TIMESTAMP")?,
@@ -1295,7 +1373,14 @@ impl Clipboard {
             image_bmp: intern(b"image/bmp")?,
             image_gif: intern(b"image/gif")?,
             image_webp: intern(b"image/webp")?,
-        };
+            incr: intern(b"INCR")?,
+        })
+    }
+}
+
+impl Clipboard {
+    pub fn new(conn: &RustConnection, root: Window) -> Result<Clipboard> {
+        let atoms = Atoms::new(conn)?;
 
         let attrs = conn.get_window_attributes(root)?.reply()?;
         let depth = conn
@@ -1380,12 +1465,17 @@ impl Clipboard {
             drag: None,
             scrollbar_drag: None,
             notice: None,
-            pending: None,
+            capture_rx: None,
+            capture_wake: capture_wake_fd(),
+            capture_gen: 0,
+            capture_started: None,
+            outgoing: Vec::new(),
             owned: None,
             next_id: now_secs(),
             caret_base: Instant::now(),
             caret_visible: true,
             next_save: None,
+            save_thread: None,
             drw: None,
             gpu_surface: None,
             gl_font: None,
@@ -1458,10 +1548,6 @@ impl Clipboard {
         self.drag.is_some() || self.card_at(x, y).is_some()
     }
 
-    pub fn selection_window(&self) -> Window {
-        self.window
-    }
-
     pub fn is_selection(&self, selection: Atom) -> bool {
         selection == self.atoms.clipboard
     }
@@ -1514,161 +1600,89 @@ impl Clipboard {
 
     pub fn selection_owner_changed(
         &mut self,
-        conn: &RustConnection,
+        _conn: &RustConnection,
         event: &XfixesSelectionNotifyEvent,
     ) -> Result {
-        if event.selection != self.atoms.clipboard
-            || event.owner == NONE
-            || event.owner == self.window
-        {
+        if event.selection != self.atoms.clipboard {
             return Ok(());
         }
-        self.pending = Some(Pending {
-            time: event.selection_timestamp,
-            requested: Vec::new(),
-            text: None,
-            uri: None,
-            image: None,
-            image_w: None,
-            image_h: None,
-        });
-        conn.convert_selection(
-            self.window,
-            self.atoms.clipboard,
-            self.atoms.targets,
-            self.atoms.targets,
-            event.selection_timestamp,
-        )?;
-        conn.flush()?;
+        if event.owner == NONE || event.owner == self.window {
+            // Ownership moved to us or was cleared; any worker still reading
+            // the previous owner now holds stale data.
+            self.capture_gen = self.capture_gen.wrapping_add(1);
+            self.capture_rx = None;
+            self.capture_started = None;
+            return Ok(());
+        }
+        // Read the new selection on a worker connection. The copying app may
+        // not answer for a while (or may not run its event loop at all), and
+        // doing this on the WM connection would freeze every client waiting
+        // for a paste or for the bar to repaint.
+        self.capture_gen = self.capture_gen.wrapping_add(1);
+        let generation = self.capture_gen;
+        let atoms = self.atoms;
+        let time = event.selection_timestamp;
+        let (tx, rx) = mpsc::channel();
+        let wake = self.capture_wake.clone();
+        let spawned = std::thread::Builder::new()
+            .name("rwm-clipboard-capture".into())
+            .spawn(move || {
+                let result = capture_clipboard(atoms, time);
+                // A cancelled capture has no receiver; skip the wake-up.
+                if tx.send((generation, result)).is_ok() {
+                    signal_capture_wake(wake.as_deref());
+                }
+            });
+        if let Err(err) = spawned {
+            eprintln!("rwm: clipboard: cannot start capture worker: {err}");
+            self.capture_rx = None;
+            self.capture_started = None;
+            return Ok(());
+        }
+        self.capture_rx = Some(rx);
+        self.capture_started = Some(Instant::now());
         Ok(())
     }
 
-    pub fn selection_reply(
-        &mut self,
-        conn: &RustConnection,
-        event: &SelectionNotifyEvent,
-    ) -> Result {
-        if event.requestor != self.window || event.selection != self.atoms.clipboard {
-            return Ok(());
+    /// Integrate a capture result sent by the worker. Returns true when the
+    /// history changed and the bar needs a repaint.
+    pub fn poll_capture(&mut self, now: Instant) -> bool {
+        // A worker signals through the eventfd after sending. When a timed
+        // refresh already ran before poll(2) noticed the wake, consume the
+        // token here so the next wait does not do one redundant frame.
+        if self.capture_rx.is_some() {
+            let _ = self.drain_capture_wake();
         }
-        let Some(pending) = self.pending.as_mut() else {
-            return Ok(());
-        };
-        if event.target == self.atoms.targets {
-            if event.property == NONE {
-                self.pending = None;
-                return Ok(());
-            }
-            let targets = match read_atoms(conn, self.window, event.property) {
-                Ok(targets) => targets,
-                Err(err) => {
-                    eprintln!("rwm: clipboard: cannot read TARGETS: {err}");
-                    self.pending = None;
-                    return Ok(());
-                }
-            };
-            let text_target = [
-                self.atoms.utf8_string,
-                self.atoms.text_plain_utf8,
-                self.atoms.text_plain_utf8_upper,
-                self.atoms.string,
-            ]
-            .into_iter()
-            .find(|target| targets.contains(target));
-            let image_target = [
-                self.atoms.image_png,
-                self.atoms.image_jpeg,
-                self.atoms.image_bmp,
-                self.atoms.image_gif,
-                self.atoms.image_webp,
-            ]
-            .into_iter()
-            .find(|target| targets.contains(target));
-            let uri_target = targets
-                .contains(&self.atoms.text_uri_list)
-                .then_some(self.atoms.text_uri_list);
-
-            let mut requested = Vec::new();
-            if let Some(target) = text_target {
-                requested.push(target);
-            }
-            if let Some(target) = uri_target {
-                requested.push(target);
-            }
-            if let Some(target) = image_target {
-                requested.push(target);
-            }
-            for &target in &requested {
-                conn.convert_selection(
-                    self.window,
-                    self.atoms.clipboard,
-                    target,
-                    target,
-                    pending.time,
-                )?;
-            }
-            pending.requested = requested;
-            conn.flush()?;
-            if pending.requested.is_empty() {
-                self.finish_pending();
-            }
-            return Ok(());
-        }
-
-        if event.property != NONE {
-            let target = event.target;
-            let pending = self.pending.as_mut().unwrap();
-            let kind = if target == self.atoms.text_uri_list {
-                Some(PendingKind::Uri)
-            } else if [
-                self.atoms.utf8_string,
-                self.atoms.text_plain_utf8,
-                self.atoms.text_plain_utf8_upper,
-                self.atoms.string,
-            ]
-            .contains(&target)
-            {
-                Some(PendingKind::Text)
-            } else {
-                [
-                    self.atoms.image_png,
-                    self.atoms.image_jpeg,
-                    self.atoms.image_bmp,
-                    self.atoms.image_gif,
-                    self.atoms.image_webp,
-                ]
-                .contains(&target)
-                .then_some(PendingKind::Image(target))
-            };
-            if let Some(kind) = kind {
-                match read_bytes(conn, self.window, event.property) {
-                    Ok(bytes) => match kind {
-                        PendingKind::Text => pending.text = Some(bytes),
-                        PendingKind::Uri => pending.uri = Some(bytes),
-                        PendingKind::Image(target) => {
-                            if let Some((png, w, h)) = normalize_image(bytes, target, self.atoms) {
-                                pending.image = Some(png);
-                                pending.image_w = Some(w);
-                                pending.image_h = Some(h);
-                            }
-                        }
-                    },
-                    Err(err) => eprintln!("rwm: clipboard: cannot read selection data: {err}"),
+        let mut changed = false;
+        match self.capture_rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok((generation, result))) => {
+                self.capture_rx = None;
+                self.capture_started = None;
+                if generation == self.capture_gen {
+                    changed = self.finish_capture(result);
                 }
             }
+            Some(Err(TryRecvError::Empty)) => {}
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.capture_rx = None;
+                self.capture_started = None;
+            }
+            None => {}
         }
-
-        let pending = self.pending.as_mut().unwrap();
-        pending.requested.retain(|target| *target != event.target);
-        if pending.requested.is_empty() {
-            self.finish_pending();
+        if self
+            .capture_started
+            .is_some_and(|started| now.saturating_duration_since(started) >= CAPTURE_TIMEOUT)
+        {
+            // The worker is detached; drop its channel so a hung source app
+            // cannot keep a stale capture alive.
+            self.capture_rx = None;
+            self.capture_started = None;
         }
-        conn.flush()?;
-        Ok(())
+        changed
     }
 
     pub fn selection_request(
-        &self,
+        &mut self,
         conn: &RustConnection,
         event: &SelectionRequestEvent,
     ) -> Result {
@@ -1719,7 +1733,7 @@ impl Clipboard {
             false
         } else if let Some(item) = item {
             let bytes: Option<&[u8]> = if event.target == self.atoms.image_png {
-                item.image.as_deref()
+                item.image.as_ref().map(|image| image.as_slice())
             } else if event.target == self.atoms.text_uri_list {
                 item.uri.as_deref().map(|text| text.as_bytes())
             } else if [
@@ -1734,17 +1748,52 @@ impl Clipboard {
             } else {
                 None
             };
-            if let Some(bytes) = bytes {
-                conn.change_property8(
-                    PropMode::REPLACE,
-                    event.requestor,
-                    property,
-                    event.target,
-                    bytes,
-                )?;
-                true
-            } else {
-                false
+            match bytes {
+                Some(bytes) if bytes.len() > INCR_THRESHOLD => {
+                    // Advertise INCR with an empty property. The first chunk
+                    // is sent when the requestor deletes it. Add (rather than
+                    // replace) our PROPERTY_CHANGE selection so a managed
+                    // requestor keeps its normal title/focus notifications.
+                    let restore_mask = conn
+                        .get_window_attributes(event.requestor)
+                        .ok()
+                        .and_then(|cookie| cookie.reply().ok())
+                        .map(|attrs| attrs.your_event_mask)
+                        .unwrap_or(EventMask::NO_EVENT);
+                    conn.change_window_attributes(
+                        event.requestor,
+                        &ChangeWindowAttributesAux::new()
+                            .event_mask(restore_mask | EventMask::PROPERTY_CHANGE),
+                    )?;
+                    conn.change_property8(
+                        PropMode::REPLACE,
+                        event.requestor,
+                        property,
+                        self.atoms.incr,
+                        &[],
+                    )?;
+                    self.outgoing.push(OutgoingTransfer {
+                        requestor: event.requestor,
+                        property,
+                        target: event.target,
+                        data: bytes.to_vec(),
+                        offset: 0,
+                        started: Instant::now(),
+                        restore_mask,
+                    });
+                    true
+                }
+                Some(bytes) => {
+                    conn.change_property8(
+                        PropMode::REPLACE,
+                        event.requestor,
+                        property,
+                        event.target,
+                        bytes,
+                    )?;
+                    true
+                }
+                None => false,
             }
         } else {
             false
@@ -1760,6 +1809,75 @@ impl Clipboard {
             property: if supplied { property } else { NONE },
         };
         conn.send_event(false, event.requestor, EventMask::NO_EVENT, notify)?;
+        // The requestor is blocked until this reply reaches the server. The
+        // main loop waits with poll(2), which does not flush x11rb's write
+        // buffer, so without this the paste waits for the next unrelated X
+        // request that happens to flush.
+        conn.flush()?;
+        Ok(())
+    }
+
+    /// Whether a PropertyNotify belongs to a large selection hand-off. The
+    /// requestor deletes the property after reading each chunk, which is the
+    /// owner's signal to send the next one.
+    pub fn wants_property_notify(&self, event: &PropertyNotifyEvent) -> bool {
+        event.state == Property::DELETE
+            && self.outgoing.iter().any(|transfer| {
+                transfer.requestor == event.window && transfer.property == event.atom
+            })
+    }
+
+    pub fn property_notify(
+        &mut self,
+        conn: &RustConnection,
+        event: &PropertyNotifyEvent,
+    ) -> Result {
+        let Some(index) = self.outgoing.iter().position(|transfer| {
+            transfer.requestor == event.window && transfer.property == event.atom
+        }) else {
+            return Ok(());
+        };
+        let mut finished = false;
+        let requestor = self.outgoing[index].requestor;
+        let restore_mask = self.outgoing[index].restore_mask;
+        {
+            let transfer = &mut self.outgoing[index];
+            let end = transfer
+                .offset
+                .saturating_add(INCR_CHUNK)
+                .min(transfer.data.len());
+            let chunk = if transfer.offset >= transfer.data.len() {
+                finished = true;
+                &[][..]
+            } else {
+                &transfer.data[transfer.offset..end]
+            };
+            conn.change_property8(
+                PropMode::REPLACE,
+                transfer.requestor,
+                transfer.property,
+                transfer.target,
+                chunk,
+            )?;
+            transfer.offset = end;
+        }
+        conn.flush()?;
+        if finished {
+            self.outgoing.remove(index);
+            // Our per-client PROPERTY_CHANGE selection on the requestor window
+            // has served its purpose. Other transfers to the same window keep
+            // it alive so they can still see their own deletes.
+            if !self
+                .outgoing
+                .iter()
+                .any(|transfer| transfer.requestor == requestor)
+            {
+                let _ = conn.change_window_attributes(
+                    requestor,
+                    &ChangeWindowAttributesAux::new().event_mask(restore_mask),
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1773,11 +1891,13 @@ impl Clipboard {
         }
     }
 
-    fn finish_pending(&mut self) {
-        let Some(pending) = self.pending.take() else {
-            return;
+    /// Adds a completed capture to the history. Returns true when an entry was
+    /// actually added.
+    fn finish_capture(&mut self, result: Option<CaptureResult>) -> bool {
+        let Some(capture) = result else {
+            return false;
         };
-        let text = pending.text.and_then(|bytes| {
+        let text = capture.text.and_then(|bytes| {
             if bytes.is_empty() || bytes.len() > MAX_CAPTURE_TEXT_BYTES {
                 return None;
             }
@@ -1787,7 +1907,7 @@ impl Clipboard {
                 .to_string();
             (!text.trim().is_empty()).then_some(text)
         });
-        let uri = pending.uri.and_then(|bytes| {
+        let uri = capture.uri.and_then(|bytes| {
             if bytes.is_empty() || bytes.len() > MAX_CAPTURE_TEXT_BYTES {
                 return None;
             }
@@ -1797,16 +1917,19 @@ impl Clipboard {
                 .to_string();
             (!uri.is_empty()).then_some(uri)
         });
-        if text.is_none() && uri.is_none() && pending.image.is_none() {
-            return;
+        if text.is_none() && uri.is_none() && capture.image.is_none() {
+            return false;
         }
-        if self.items.first().is_some_and(|first| {
-            first.text == text && first.uri == uri && first.image == pending.image
-        }) {
-            return;
+        let image = capture.image.map(Arc::new);
+        if self
+            .items
+            .first()
+            .is_some_and(|first| first.text == text && first.uri == uri && first.image == image)
+        {
+            return false;
         }
         let id = self.new_id();
-        let image_file = if pending.image.is_some() {
+        let image_file = if image.is_some() {
             Some(format!("{id}.png"))
         } else {
             None
@@ -1816,10 +1939,10 @@ impl Clipboard {
             created: now_secs(),
             text,
             uri,
-            image: pending.image,
+            image,
             image_file,
-            image_w: pending.image_w,
-            image_h: pending.image_h,
+            image_w: capture.image_w,
+            image_h: capture.image_h,
         };
         self.notice = Some(ClipboardNotice {
             text: item.text.clone().or_else(|| item.uri.clone()),
@@ -1830,6 +1953,7 @@ impl Clipboard {
         self.rebuild_candidates();
         self.schedule_save();
         self.dirty = true;
+        true
     }
 
     fn new_id(&mut self) -> String {
@@ -2500,7 +2624,7 @@ impl Clipboard {
         let Some(&item_index) = self.visible.get(self.selected) else {
             return Ok(());
         };
-        let Some(item) = self.items.get(item_index).cloned() else {
+        let Some(item) = self.items.get(item_index) else {
             return Ok(());
         };
         self.search.record(&item.id);
@@ -2855,7 +2979,10 @@ impl Clipboard {
         for stored in index.items {
             let image = stored.image_file.as_ref().and_then(|name| {
                 let path = dir.join(name);
-                fs::read(path).ok().filter(|bytes| !bytes.is_empty())
+                fs::read(path)
+                    .ok()
+                    .filter(|bytes| !bytes.is_empty())
+                    .map(Arc::new)
             });
             let image_file = if image.is_some() {
                 stored.image_file.clone()
@@ -2906,7 +3033,11 @@ impl Clipboard {
     }
 
     pub fn tick(&mut self, now: Instant) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_capture(now);
+        // A requestor that never deletes the property stops its INCR stream;
+        // release the buffered payload instead of holding it forever.
+        self.outgoing
+            .retain(|transfer| now.saturating_duration_since(transfer.started) < OUTGOING_TIMEOUT);
         if self.active {
             changed |= self.advance_hover(now);
             changed |= self.advance_selection_lifts(now);
@@ -2990,11 +3121,22 @@ impl Clipboard {
             // repaints when an unrelated hover/caret tick happens to fire.
             changed |= std::mem::take(&mut self.dirty);
         }
-        if self.next_save.is_some_and(|deadline| now >= deadline) {
-            if let Err(err) = self.save() {
-                eprintln!("rwm: clipboard: cannot persist history: {err}");
+        if let Some(handle) = self.save_thread.take() {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                self.save_thread = Some(handle);
             }
+        }
+        if self.next_save.is_some_and(|deadline| now >= deadline) {
             self.next_save = None;
+            if self.save_thread.is_some() {
+                // A previous write is still running; keep the event loop free
+                // and try again shortly instead of queueing overlapping jobs.
+                self.next_save = Some(now + SAVE_RETRY);
+            } else {
+                self.spawn_save();
+            }
         }
         changed
     }
@@ -3003,8 +3145,57 @@ impl Clipboard {
         self.offset != self.scroll_target
     }
 
+    /// The capture worker's wake fd, added to the WM's poll set.
+    pub fn capture_wake_fd(&self) -> Option<RawFd> {
+        self.capture_wake.as_ref().map(|fd| fd.as_raw_fd())
+    }
+
+    /// Drains pending capture wake tokens. Returns true when at least one
+    /// worker signalled, so the caller can force a refresh.
+    pub fn drain_capture_wake(&self) -> bool {
+        let Some(wake) = &self.capture_wake else {
+            return false;
+        };
+        let mut woke = false;
+        loop {
+            let mut value: u64 = 0;
+            let read = unsafe {
+                libc::read(
+                    wake.as_raw_fd(),
+                    (&mut value as *mut u64).cast(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+            if read != std::mem::size_of::<u64>() as isize {
+                // Non-blocking: EAGAIN means the counter is empty.
+                break;
+            }
+            woke = true;
+        }
+        woke
+    }
+
     pub fn next_tick(&self, now: Instant) -> Option<Instant> {
         let mut next = self.next_save;
+        // An INCR stream waits on the requestor; wake once its timeout expires
+        // so an abandoned transfer releases its buffered payload.
+        for transfer in &self.outgoing {
+            let deadline = transfer.started + OUTGOING_TIMEOUT;
+            next = Some(next.map_or(deadline, |current| current.min(deadline)));
+        }
+        if self.capture_rx.is_some() && self.capture_wake.is_none() {
+            // Only if the eventfd could not be created (fd exhaustion). A
+            // slower fallback still integrates the result without requiring
+            // unrelated X traffic.
+            let check = now + Duration::from_millis(100);
+            next = Some(next.map_or(check, |deadline| deadline.min(check)));
+        }
+        if let Some(started) = self.capture_started {
+            // A worker that never delivers must still be abandoned on time;
+            // this is a single deadline, not a polling interval.
+            let deadline = started + CAPTURE_TIMEOUT;
+            next = Some(next.map_or(deadline, |current| current.min(deadline)));
+        }
         if self.active {
             // 60 fps while either easing animation is active.
             if self.scroll_animating()
@@ -3031,6 +3222,9 @@ impl Clipboard {
     /// Flush any pending history write immediately (restart/shutdown paths,
     /// where the delayed save would otherwise be lost).
     pub fn flush(&mut self) {
+        if let Some(handle) = self.save_thread.take() {
+            let _ = handle.join();
+        }
         if self.next_save.is_some() {
             if let Err(err) = self.save() {
                 eprintln!("rwm: clipboard: cannot persist history: {err}");
@@ -3039,21 +3233,51 @@ impl Clipboard {
         }
     }
 
-    fn save(&self) -> Result {
+    /// Serializes the index on the calling thread and collects only image files
+    /// that are not on disk yet. Item ids are unique and never rewritten, so an
+    /// existing file already holds those bytes.
+    fn save_job(&self) -> Result<Option<SaveJob>> {
         let Some(dir) = &self.cache_dir else {
-            return Ok(());
+            return Ok(None);
         };
-        restricted_dir(dir)?;
+        let mut images = Vec::new();
         let mut stored = Vec::with_capacity(self.items.len());
         for item in &self.items {
             if let (Some(name), Some(image)) = (&item.image_file, &item.image) {
-                atomic_write(&dir.join(name), image)?;
+                let path = dir.join(name);
+                if !path.exists() {
+                    images.push((path, image.clone()));
+                }
             }
             stored.push(item.stored());
         }
         let index = StoredIndex { items: stored };
-        let json = serde_json::to_vec_pretty(&index)?;
-        atomic_write(&dir.join("index.json"), &json)
+        Ok(Some(SaveJob {
+            dir: dir.clone(),
+            images,
+            index: serde_json::to_vec_pretty(&index)?,
+        }))
+    }
+
+    fn save(&self) -> Result {
+        match self.save_job()? {
+            Some(job) => run_save(job),
+            None => Ok(()),
+        }
+    }
+
+    fn spawn_save(&mut self) {
+        match self.save_job() {
+            Ok(Some(job)) => {
+                self.save_thread = Some(std::thread::spawn(move || {
+                    if let Err(err) = run_save(job) {
+                        eprintln!("rwm: clipboard: cannot persist history: {err}");
+                    }
+                }));
+            }
+            Ok(None) => {}
+            Err(err) => eprintln!("rwm: clipboard: cannot prepare history save: {err}"),
+        }
     }
 
     fn hash_of(bytes: &[u8]) -> u64 {
@@ -4135,6 +4359,143 @@ fn read_atoms(conn: &RustConnection, window: Window, property: Atom) -> Result<V
         .unwrap_or_default())
 }
 
+/// Reads the current CLIPBOARD owner on a dedicated X connection. Every
+/// blocking wait here stays off the WM connection, so a slow or hung source
+/// application can no longer stall pastes, redraws, or input handling.
+fn capture_clipboard(atoms: Atoms, time: u32) -> Option<CaptureResult> {
+    let (conn, screen_num) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots.get(screen_num)?.root;
+    let window: Window = conn.generate_id().ok()?;
+    conn.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        window,
+        root,
+        -8,
+        -8,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        x11rb::COPY_FROM_PARENT,
+        &CreateWindowAux::new(),
+    )
+    .ok()?;
+
+    let deadline = Instant::now() + CAPTURE_TIMEOUT;
+    let mut result = CaptureResult {
+        text: None,
+        uri: None,
+        image: None,
+        image_w: None,
+        image_h: None,
+    };
+    let mut wanted = vec![atoms.targets];
+    conn.convert_selection(window, atoms.clipboard, atoms.targets, atoms.targets, time)
+        .ok()?;
+    conn.flush().ok()?;
+
+    while !wanted.is_empty() && Instant::now() < deadline {
+        let mut saw_event = false;
+        loop {
+            let event = match conn.poll_for_event() {
+                Ok(Some(event)) => event,
+                Ok(None) => break,
+                Err(_) => {
+                    let _ = conn.destroy_window(window);
+                    return None;
+                }
+            };
+            saw_event = true;
+            let x11rb::protocol::Event::SelectionNotify(event) = event else {
+                continue;
+            };
+            if event.requestor != window
+                || event.selection != atoms.clipboard
+                || !wanted.contains(&event.target)
+            {
+                continue;
+            }
+            wanted.retain(|target| *target != event.target);
+            if event.property == NONE {
+                continue;
+            }
+            if event.target == atoms.targets {
+                let Ok(targets) = read_atoms(&conn, window, event.property) else {
+                    continue;
+                };
+                let text_target = [
+                    atoms.utf8_string,
+                    atoms.text_plain_utf8,
+                    atoms.text_plain_utf8_upper,
+                    atoms.string,
+                ]
+                .into_iter()
+                .find(|target| targets.contains(target));
+                let image_target = [
+                    atoms.image_png,
+                    atoms.image_jpeg,
+                    atoms.image_bmp,
+                    atoms.image_gif,
+                    atoms.image_webp,
+                ]
+                .into_iter()
+                .find(|target| targets.contains(target));
+                let uri_target = targets
+                    .contains(&atoms.text_uri_list)
+                    .then_some(atoms.text_uri_list);
+
+                let mut requested = Vec::new();
+                if let Some(target) = text_target {
+                    requested.push(target);
+                }
+                if let Some(target) = uri_target {
+                    requested.push(target);
+                }
+                if let Some(target) = image_target {
+                    requested.push(target);
+                }
+                for &target in &requested {
+                    conn.convert_selection(window, atoms.clipboard, target, target, time)
+                        .ok()?;
+                }
+                conn.flush().ok()?;
+                wanted = requested;
+            } else {
+                let Ok(bytes) = read_bytes(&conn, window, event.property) else {
+                    continue;
+                };
+                if event.target == atoms.text_uri_list {
+                    result.uri = Some(bytes);
+                } else if [
+                    atoms.utf8_string,
+                    atoms.text_plain_utf8,
+                    atoms.text_plain_utf8_upper,
+                    atoms.string,
+                ]
+                .contains(&event.target)
+                {
+                    result.text = Some(bytes);
+                } else if let Some((png, w, h)) = normalize_image(bytes, event.target, atoms) {
+                    result.image = Some(png);
+                    result.image_w = Some(w);
+                    result.image_h = Some(h);
+                }
+            }
+        }
+        if !saw_event {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    let _ = conn.destroy_window(window);
+    let _ = conn.flush();
+    if result.text.is_none() && result.uri.is_none() && result.image.is_none() {
+        None
+    } else {
+        Some(result)
+    }
+}
+
 impl Drop for Clipboard {
     fn drop(&mut self) {
         let textures: Vec<_> = self
@@ -4177,7 +4538,7 @@ mod tests {
             created: 1,
             text: text.map(str::to_string),
             uri: None,
-            image: image.then(|| vec![1, 2, 3]),
+            image: image.then(|| Arc::new(vec![1, 2, 3])),
             image_file: None,
             image_w: image.then_some(16),
             image_h: image.then_some(9),
@@ -4203,6 +4564,7 @@ mod tests {
                 image_bmp: 12,
                 image_gif: 13,
                 image_webp: 14,
+                incr: 15,
             },
             candidates: Vec::new(),
             visible: (0..items.len()).collect(),
@@ -4231,12 +4593,17 @@ mod tests {
             drag: None,
             scrollbar_drag: None,
             notice: None,
-            pending: None,
+            capture_rx: None,
+            capture_wake: None,
+            capture_gen: 0,
+            capture_started: None,
+            outgoing: Vec::new(),
             owned: None,
             next_id: 0,
             caret_base: Instant::now(),
             caret_visible: true,
             next_save: None,
+            save_thread: None,
             drw: None,
             gpu_surface: None,
             gl_font: None,
@@ -4319,6 +4686,105 @@ mod tests {
         clipboard.motion(cards[0].x + 1, y, 0);
         assert!(!clipboard.keyboard_selection);
         assert_eq!(clipboard.selection_lifts.get(&0).unwrap().target, 0.0);
+    }
+
+    #[test]
+    fn stale_capture_is_dropped_after_timeout() {
+        let mut clipboard = clipboard_with_text_entries(&["one"]);
+        let started = Instant::now();
+        let (_tx, rx) = mpsc::channel();
+        clipboard.capture_rx = Some(rx);
+        clipboard.capture_gen = 0;
+        clipboard.capture_started = Some(started);
+        clipboard.tick(started + CAPTURE_TIMEOUT - Duration::from_millis(1));
+        assert!(clipboard.capture_rx.is_some());
+        clipboard.tick(started + CAPTURE_TIMEOUT);
+        assert!(clipboard.capture_rx.is_none());
+        assert!(clipboard.capture_started.is_none());
+    }
+
+    #[test]
+    fn capture_result_is_added_to_history() {
+        let mut clipboard = clipboard_with_text_entries(&[]);
+        let (tx, rx) = mpsc::channel();
+        clipboard.capture_rx = Some(rx);
+        clipboard.capture_gen = 7;
+        clipboard.capture_started = Some(Instant::now());
+        tx.send((
+            7,
+            Some(CaptureResult {
+                text: Some(b"copied".to_vec()),
+                uri: None,
+                image: None,
+                image_w: None,
+                image_h: None,
+            }),
+        ))
+        .unwrap();
+        assert!(clipboard.poll_capture(Instant::now()));
+        assert_eq!(clipboard.items[0].text.as_deref(), Some("copied"));
+        assert!(clipboard.notice.is_some());
+        assert!(clipboard.capture_rx.is_none());
+        assert!(clipboard.capture_started.is_none());
+    }
+
+    #[test]
+    fn stale_capture_generation_is_ignored() {
+        let mut clipboard = clipboard_with_text_entries(&[]);
+        let (tx, rx) = mpsc::channel();
+        clipboard.capture_rx = Some(rx);
+        clipboard.capture_gen = 8;
+        clipboard.capture_started = Some(Instant::now());
+        tx.send((
+            7,
+            Some(CaptureResult {
+                text: Some(b"old".to_vec()),
+                uri: None,
+                image: None,
+                image_w: None,
+                image_h: None,
+            }),
+        ))
+        .unwrap();
+        assert!(!clipboard.poll_capture(Instant::now()));
+        assert!(clipboard.items.is_empty());
+    }
+
+    #[test]
+    fn capture_wake_wakes_the_poll_and_drains_once() {
+        let mut clipboard = clipboard_with_text_entries(&[]);
+        clipboard.capture_wake = capture_wake_fd();
+        assert!(clipboard.capture_wake.is_some());
+        assert!(!clipboard.drain_capture_wake());
+        signal_capture_wake(clipboard.capture_wake.as_deref());
+        assert!(clipboard.drain_capture_wake());
+        assert!(!clipboard.drain_capture_wake());
+    }
+
+    #[test]
+    fn only_property_deletes_continue_an_outgoing_transfer() {
+        let mut clipboard = clipboard_with_text_entries(&[]);
+        clipboard.outgoing.push(OutgoingTransfer {
+            requestor: 42,
+            property: 7,
+            target: 6,
+            data: vec![0; INCR_THRESHOLD + 1],
+            offset: 0,
+            started: Instant::now(),
+            restore_mask: EventMask::NO_EVENT,
+        });
+        let event = |window, atom, state| PropertyNotifyEvent {
+            response_type: xproto::PROPERTY_NOTIFY_EVENT,
+            sequence: 0,
+            window,
+            atom,
+            time: 0,
+            state,
+        };
+        assert!(clipboard.wants_property_notify(&event(42, 7, Property::DELETE)));
+        assert!(!clipboard.wants_property_notify(&event(42, 7, Property::NEW_VALUE)));
+        assert!(!clipboard.wants_property_notify(&event(43, 7, Property::DELETE)));
+        assert!(!clipboard.wants_property_notify(&event(42, 8, Property::DELETE)));
     }
 
     #[test]
@@ -4406,6 +4872,7 @@ mod tests {
                 image_bmp: 12,
                 image_gif: 13,
                 image_webp: 14,
+                incr: 15,
             },
             items: vec![
                 item("new", Some("newest"), false),
@@ -4437,12 +4904,17 @@ mod tests {
             drag: None,
             scrollbar_drag: None,
             notice: None,
-            pending: None,
+            capture_rx: None,
+            capture_wake: None,
+            capture_gen: 0,
+            capture_started: None,
+            outgoing: Vec::new(),
             owned: None,
             next_id: 0,
             caret_base: Instant::now(),
             caret_visible: true,
             next_save: None,
+            save_thread: None,
             drw: None,
             gpu_surface: None,
             gl_font: None,
@@ -4491,6 +4963,7 @@ mod tests {
                 image_bmp: 12,
                 image_gif: 13,
                 image_webp: 14,
+                incr: 15,
             },
             items: vec![
                 item("one", Some("text"), false),
@@ -4524,12 +4997,17 @@ mod tests {
             drag: None,
             scrollbar_drag: None,
             notice: None,
-            pending: None,
+            capture_rx: None,
+            capture_wake: None,
+            capture_gen: 0,
+            capture_started: None,
+            outgoing: Vec::new(),
             owned: None,
             next_id: 0,
             caret_base: Instant::now(),
             caret_visible: true,
             next_save: None,
+            save_thread: None,
             drw: None,
             gpu_surface: None,
             gl_font: None,

@@ -495,9 +495,10 @@ pub struct Client {
     /// Set by Super+W. An explicit user choice outranks the automatic
     /// floating policy, so a later property update cannot undo it.
     float_override: Option<bool>,
-    /// Monotonic stacking token. Adoption and fullscreen/floating changes take
-    /// a new token, so an overlay opened after a fullscreen request stays on
-    /// top of it while the next fullscreen request covers the overlay again.
+    /// Monotonic stacking token. Adoption, raising a floating window and
+    /// fullscreen/floating changes take a new token, so an overlay opened after
+    /// a fullscreen request stays on top of it while the next fullscreen
+    /// request covers the overlay again.
     stack_seq: u64,
     /// Temporarily outside the tiling tree while Super+drag moves it. Its tree
     /// leaf stays in place, so siblings expand until the drop reinserts it.
@@ -4856,9 +4857,9 @@ impl Wm {
             self.finder.next_tick(now)
         });
         let clipboard_active = self.clipboard.is_active();
-        let clipboard_next = clipboard_active
-            .then(|| self.clipboard.next_tick(now))
-            .flatten();
+        // Also poll for a capture result or a pending history write while the
+        // strip is closed; both complete on background threads.
+        let clipboard_next = self.clipboard.next_tick(now);
         let notification_center_active = self.notification.is_center_active();
         let next = Self::bar_next_tick(
             now,
@@ -5602,12 +5603,15 @@ impl Wm {
     /// redraws the bars only when their contents or layout changed. Window
     /// motion and client configure events do not get here.
     pub fn refresh(&mut self) -> Result {
+        // The capture worker runs off-connection; fold its result in before
+        // taking the notice so a new copy appears in this frame.
+        let clipboard_capture = self.clipboard.poll_capture(Instant::now());
         let clipboard_notice = self.clipboard.take_notice();
         // A transition forces bar_dirty above, so the frame that enters or
         // leaves fullscreen still runs the full path. Steady-state timed ticks
         // while fullscreen take the cheap path below.
         self.sync_bar_suspended();
-        let mut bars = std::mem::take(&mut self.bar_dirty);
+        let mut bars = std::mem::take(&mut self.bar_dirty) | clipboard_capture;
         if self.bar_suspended && !bars && !self.finder.is_active() && !self.clipboard.is_active() {
             // Keep draining notification events with fullscreen=true so they
             // are filed in history instead of popping up when fullscreen ends.
@@ -5626,6 +5630,9 @@ impl Wm {
         let finder_active = self.finder.is_active();
         // The strip's caret blink and delayed disk flush run on the bar tick.
         let clipboard_dirty = self.clipboard.tick(Instant::now());
+        // A capture can land between the poll above and this tick; prefer the
+        // newest notice so that copy is not held until the next refresh.
+        let clipboard_notice = self.clipboard.take_notice().or(clipboard_notice);
         let clipboard_active = self.clipboard.is_active();
         self.notification
             .set_finder_active(finder_active || clipboard_active);
@@ -5646,7 +5653,7 @@ impl Wm {
                 let clock_min = self.metrics.text_width(&self.clock) + 2 * CLOCKPAD;
                 self.notification.show_clipboard(
                     notice.text,
-                    notice.png.as_deref(),
+                    notice.png.as_ref(),
                     clock_min,
                     self.bar_h(),
                 );
@@ -6024,8 +6031,8 @@ impl Wm {
         // the clipboard even while Finder or the strip is modal: a new copy can
         // arrive, and other clients can request the CLIPBOARD we own.
         match &event {
-            Event::SelectionNotify(e) if e.requestor == self.clipboard.selection_window() => {
-                return self.clipboard.selection_reply(&self.conn, e);
+            Event::PropertyNotify(e) if self.clipboard.wants_property_notify(e) => {
+                return self.clipboard.property_notify(&self.conn, e);
             }
             Event::SelectionRequest(e) if self.clipboard.is_selection(e.selection) => {
                 return self.clipboard.selection_request(&self.conn, e);
@@ -6035,7 +6042,11 @@ impl Wm {
                 return Ok(());
             }
             Event::XfixesSelectionNotify(e) if self.clipboard.is_selection(e.selection) => {
-                return self.clipboard.selection_owner_changed(&self.conn, e);
+                let result = self.clipboard.selection_owner_changed(&self.conn, e);
+                // The capture worker cannot wake poll(2); refresh soon so its
+                // result is integrated and the notice popup appears at once.
+                self.bar_dirty = true;
+                return result;
             }
             _ => {}
         }
@@ -7365,6 +7376,7 @@ impl Wm {
             .touchpad_input
             .as_ref()
             .map_or(-1, |input| input.as_raw_fd());
+        let wake_fd = self.clipboard.capture_wake_fd().unwrap_or(-1);
         let mut pfds = [
             libc::pollfd {
                 fd: self.conn.stream().as_raw_fd(),
@@ -7376,12 +7388,22 @@ impl Wm {
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: wake_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
         if unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, ms) } < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() != std::io::ErrorKind::Interrupted {
                 return Err(err.into());
             }
+        }
+        if pfds[2].revents != 0 && self.clipboard.drain_capture_wake() {
+            // A capture worker finished; force refresh so the new entry and
+            // notice popup are integrated on this loop iteration.
+            self.bar_dirty = true;
         }
         let input_events = pfds[1].revents;
         if input_events & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
@@ -8036,12 +8058,15 @@ impl Wm {
     }
 
     /// Puts the floating window `win` on top, with its hover zones right above
-    /// it.
+    /// it. Raising takes a new stacking token so the next layout pass keeps it
+    /// above the other floating windows instead of restoring the old order.
     fn raise_floating(&mut self, win: Window) -> Result {
         let Some(i) = self.clients.iter().position(|c| c.win == win) else {
             return Ok(());
         };
-        let client = self.clients.remove(i);
+        let stack_seq = self.next_stack_seq();
+        let mut client = self.clients.remove(i);
+        client.stack_seq = stack_seq;
         self.clients.insert(0, client);
         self.conn
             .configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;

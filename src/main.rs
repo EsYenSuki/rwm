@@ -148,6 +148,11 @@ fn main() -> Result {
             wm.refresh()?;
             next_refresh = wm.next_tick();
         }
+        // Handlers and refresh queue X requests (bar redraws, selection
+        // replies). The wait below only polls the socket, so flush first or a
+        // reply can sit in x11rb's buffer until an unrelated later request
+        // flushes it, delaying the client waiting on it.
+        wm.conn.flush()?;
         // All animated bar values advance on the single deadline refresh()
         // just computed. Block on the X connection until then or an event.
         wm.wait_event_with_touchpad(next_refresh.saturating_duration_since(Instant::now()))?;
