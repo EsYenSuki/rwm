@@ -16,7 +16,7 @@ use input::event::gesture::{
     GestureEndEvent, GestureEventCoordinates, GestureEventTrait, GestureSwipeEvent,
 };
 use input::event::{DeviceEvent, Event as InputEvent, EventTrait as InputEventTrait, GestureEvent};
-use input::{Device, DeviceCapability, Libinput, LibinputInterface};
+use input::{Device, DeviceCapability, Libinput, LibinputInterface, SendEventsMode};
 
 use x11::keysym::XK_Escape;
 use x11::xlib;
@@ -130,6 +130,18 @@ impl LibinputInterface for TouchpadInterface {
 
     fn close_restricted(&mut self, fd: OwnedFd) {
         drop(fd);
+    }
+}
+
+/// rwm only uses libinput for swipe gestures; the X server already delivers
+/// the pointer and keyboard. A udev libinput context opens every device in the
+/// seat, so leaving the mouse enabled makes the WM read and decode every
+/// motion event a second time while the pointer moves. Suspending the devices
+/// without gesture support closes their fds and removes them from libinput's
+/// event loop, so only touchpads keep generating work.
+fn suspend_without_gestures(device: &Device) {
+    if !device.has_capability(DeviceCapability::Gesture) {
+        let _ = device.config_send_events_set_mode(SendEventsMode::DISABLED);
     }
 }
 
@@ -1019,11 +1031,15 @@ impl Wm {
         conn.change_window_attributes(
             root,
             &ChangeWindowAttributesAux::new().event_mask(
+                // No POINTER_MOTION here: without an X grab rwm has nothing to
+                // do with a bare-root move, and a high-rate mouse would wake the
+                // WM for every event. Drags receive motion through the mask
+                // passed to grab_pointer(), and the bar/popup windows select
+                // their own motion events.
                 EventMask::SUBSTRUCTURE_REDIRECT
                     | EventMask::SUBSTRUCTURE_NOTIFY
                     | EventMask::KEY_PRESS
                     | EventMask::PROPERTY_CHANGE
-                    | EventMask::POINTER_MOTION
                     | EventMask::FOCUS_CHANGE,
             ),
         )?
@@ -7427,6 +7443,17 @@ impl Wm {
         // Like C, ignore the initial dispatch result: the fd stays readable
         // until a later call can process pending device events.
         let _ = input.dispatch();
+        // `udev_assign_seat` adds every device in the seat. Process the queued
+        // DeviceAdded events now so the mouse and keyboard are suspended before
+        // the main loop starts polling (a queued libinput event does not
+        // necessarily keep the fd readable, so waiting for the next dispatch
+        // would leave them enabled until the pointer first moves).
+        let events: Vec<InputEvent> = (&mut input).collect();
+        for event in events {
+            if let InputEvent::Device(DeviceEvent::Added(added)) = event {
+                suspend_without_gestures(&added.device());
+            }
+        }
         self.touchpad_input = Some(input);
     }
 
@@ -7446,10 +7473,16 @@ impl Wm {
             return Ok(());
         }
         self.touchpad_failures = 0;
-        let events: Vec<InputEvent> = self
-            .touchpad_input
-            .as_mut()
-            .map_or_else(Vec::new, |input| input.collect());
+        // Only gestures and device add/remove can affect the swipe logic.
+        // Keeping pointer motion out of the queue avoids allocating and
+        // matching an event for every motion frame the touchpad reports.
+        let events: Vec<InputEvent> = self.touchpad_input.as_mut().map_or_else(Vec::new, |input| {
+            input
+                .filter(|event| {
+                    matches!(event, InputEvent::Gesture(_) | InputEvent::Device(_))
+                })
+                .collect()
+        });
         for event in events {
             self.handle_touchpad_event(event)?;
         }
@@ -7467,6 +7500,11 @@ impl Wm {
                     self.touchpad_device = None;
                     self.reset_swipe_transient();
                 }
+            }
+            // Hotplugged devices are added to the same seat, so apply the same
+            // gesture-only filter to them.
+            InputEvent::Device(DeviceEvent::Added(added)) => {
+                suspend_without_gestures(&added.device());
             }
             InputEvent::Device(_) => {}
             InputEvent::Gesture(GestureEvent::Swipe(swipe)) => {
