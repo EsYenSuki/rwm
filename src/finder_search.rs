@@ -253,7 +253,12 @@ impl FuzzyCache {
     /// Score the next chunk of candidates. Label hits carry a high bit so they
     /// always sort above Exec/path-only hits; exact/prefix/substring hits get
     /// priority bits above plain fuzzy hits.
-    fn score_chunk(&mut self, candidates: &[Candidate], query: &str) {
+    fn score_chunk(
+        &mut self,
+        candidates: &[Candidate],
+        query_lower: &str,
+        label_lowers: &[String],
+    ) {
         let end = (self.scanned + MATCH_CHUNK).min(candidates.len());
         if end <= self.scanned {
             return;
@@ -272,7 +277,7 @@ impl FuzzyCache {
             }
             label_hit[offset] = true;
             let index = self.scanned + offset;
-            let priority = label_priority(&chunk[offset].label, query);
+            let priority = label_priority(&label_lowers[index], query_lower);
             self.scores.push(Scored {
                 index,
                 score: LABEL_HIT | ((priority as u32) << PRIORITY_SHIFT) | hit.score as u32,
@@ -292,7 +297,7 @@ impl FuzzyCache {
                     continue;
                 };
                 let index = self.scanned + offset;
-                let priority = label_priority(&chunk[offset].label, query);
+                let priority = label_priority(&label_lowers[index], query_lower);
                 self.scores.push(Scored {
                     index,
                     score: ((priority as u32) << PRIORITY_SHIFT) | hit.score as u32,
@@ -302,32 +307,41 @@ impl FuzzyCache {
         self.scanned = end;
     }
 
-    fn finish(&mut self, candidates: &[Candidate], query: &str) -> Vec<Scored> {
+    fn finish(
+        &mut self,
+        candidates: &[Candidate],
+        query_lower: &str,
+        label_lowers: &[String],
+    ) -> Vec<Scored> {
         while self.scanned < candidates.len() {
-            self.score_chunk(candidates, query);
+            self.score_chunk(candidates, query_lower, label_lowers);
         }
         self.scores.clone()
     }
 }
 
 /// Exact/prefix/substring tiers mirror the old substring ranking's intent
-/// while leaving the remaining order to frizbee's similarity score.
-fn label_priority(label: &str, query: &str) -> u8 {
-    let label_lower = label.to_lowercase();
-    let query_lower = query.to_lowercase();
+/// while leaving the remaining order to frizbee's similarity score. Both
+/// strings arrive lowercased so a chunk of hits does not reallocate them.
+fn label_priority(label_lower: &str, query_lower: &str) -> u8 {
     if query_lower.is_empty() {
         return 0;
     }
     if label_lower == query_lower {
         return 4;
     }
-    if label_lower.starts_with(&query_lower) {
+    if label_lower.starts_with(query_lower) {
         return 3;
     }
-    let Some(pos) = label_lower.find(&query_lower) else {
+    let Some(pos) = label_lower.find(query_lower) else {
         return 0;
     };
-    if pos > 0 && !label_lower.as_bytes()[pos - 1].is_ascii_alphanumeric() {
+    if pos > 0
+        && !label_lower[..pos]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric())
+    {
         2
     } else {
         1
@@ -336,24 +350,30 @@ fn label_priority(label: &str, query: &str) -> u8 {
 
 /// Token fallback for multi-word queries whose whole string does not align.
 /// Every whitespace-separated token must appear somewhere in the search text.
-fn token_matches(candidates: &[Candidate], query: &str) -> Vec<Scored> {
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(|token| token.to_lowercase())
-        .collect();
+fn token_matches(
+    candidates: &[Candidate],
+    query_lower: &str,
+    label_lowers: &[String],
+    search_lowers: &[String],
+) -> Vec<Scored> {
+    let tokens: Vec<&str> = query_lower.split_whitespace().collect();
     if tokens.is_empty() {
         return Vec::new();
     }
     candidates
         .iter()
         .enumerate()
-        .filter_map(|(index, candidate)| {
-            let search_lower = candidate.search_text.to_lowercase();
-            if !tokens.iter().all(|token| search_lower.contains(token)) {
+        .filter_map(|(index, _)| {
+            if !tokens
+                .iter()
+                .all(|token| search_lowers[index].contains(token))
+            {
                 return None;
             }
-            let label_lower = candidate.label.to_lowercase();
-            let source = if tokens.iter().all(|token| label_lower.contains(token)) {
+            let source = if tokens
+                .iter()
+                .all(|token| label_lowers[index].contains(token))
+            {
                 LABEL_HIT
             } else {
                 0
@@ -364,6 +384,14 @@ fn token_matches(candidates: &[Candidate], query: &str) -> Vec<Scored> {
             })
         })
         .collect()
+}
+
+/// Per-candidate history values used as sort keys. Computing them once avoids
+/// repeated MRU scans, frecency decay math and lowercase allocations inside
+/// the comparison closure.
+struct HistoryKeys {
+    mru_rank: Vec<usize>,
+    frecency: Vec<f64>,
 }
 
 /// Finder's search state. Stored on `Finder` so rendering and WM code keep
@@ -398,25 +426,38 @@ impl SearchEngine {
         self.cache = None;
     }
 
-    fn mru_rank(&self, id: &str) -> usize {
-        self.mru
-            .iter()
-            .position(|recent| recent == id)
-            .unwrap_or(usize::MAX)
+    fn history_keys(&self, candidates: &[Candidate], now: SystemTime) -> HistoryKeys {
+        let mut mru: HashMap<&str, usize> = HashMap::with_capacity(self.mru.len());
+        for (rank, id) in self.mru.iter().enumerate() {
+            mru.entry(id.as_str()).or_insert(rank);
+        }
+        HistoryKeys {
+            mru_rank: candidates
+                .iter()
+                .map(|candidate| {
+                    mru.get(candidate.id.as_str())
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                })
+                .collect(),
+            frecency: candidates
+                .iter()
+                .map(|candidate| self.frecency.score_of(&candidate.id, now))
+                .collect(),
+        }
     }
 
     fn sort_by_history(&self, indices: &mut [usize], candidates: &[Candidate], now: SystemTime) {
+        let label_lowers: Vec<String> = candidates
+            .iter()
+            .map(|candidate| candidate.label.to_lowercase())
+            .collect();
+        let keys = self.history_keys(candidates, now);
         indices.sort_by(|&a, &b| {
-            let a = &candidates[a];
-            let b = &candidates[b];
-            self.mru_rank(&a.id)
-                .cmp(&self.mru_rank(&b.id))
-                .then_with(|| {
-                    self.frecency
-                        .score_of(&b.id, now)
-                        .total_cmp(&self.frecency.score_of(&a.id, now))
-                })
-                .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+            keys.mru_rank[a]
+                .cmp(&keys.mru_rank[b])
+                .then_with(|| keys.frecency[b].total_cmp(&keys.frecency[a]))
+                .then_with(|| label_lowers[a].cmp(&label_lowers[b]))
         });
     }
 
@@ -434,6 +475,11 @@ impl SearchEngine {
             self.cache = None;
             return self.rank_empty(candidates);
         }
+        let query_lower = query.to_lowercase();
+        let label_lowers: Vec<String> = candidates
+            .iter()
+            .map(|candidate| candidate.label.to_lowercase())
+            .collect();
         if self
             .cache
             .as_ref()
@@ -443,25 +489,22 @@ impl SearchEngine {
         }
         let mut scored = {
             let cache = self.cache.as_mut().unwrap();
-            cache.finish(candidates, query)
+            cache.finish(candidates, &query_lower, &label_lowers)
         };
         if scored.is_empty() {
-            scored = token_matches(candidates, query);
+            let search_lowers: Vec<String> = candidates
+                .iter()
+                .map(|candidate| candidate.search_text.to_lowercase())
+                .collect();
+            scored = token_matches(candidates, &query_lower, &label_lowers, &search_lowers);
         }
 
-        let now = SystemTime::now();
+        let keys = self.history_keys(candidates, SystemTime::now());
         scored.sort_by(|a, b| {
             b.score
                 .cmp(&a.score)
-                .then_with(|| {
-                    self.mru_rank(&candidates[a.index].id)
-                        .cmp(&self.mru_rank(&candidates[b.index].id))
-                })
-                .then_with(|| {
-                    self.frecency
-                        .score_of(&candidates[b.index].id, now)
-                        .total_cmp(&self.frecency.score_of(&candidates[a.index].id, now))
-                })
+                .then_with(|| keys.mru_rank[a.index].cmp(&keys.mru_rank[b.index]))
+                .then_with(|| keys.frecency[b.index].total_cmp(&keys.frecency[a.index]))
                 .then_with(|| a.index.cmp(&b.index))
         });
         scored.into_iter().map(|hit| hit.index).collect()

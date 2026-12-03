@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::ffi::{c_uint, c_ulong};
+use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
@@ -543,6 +544,10 @@ pub struct Client {
     pub take_focus: bool,
     pub wants_input: bool,
     pub urgent: bool,
+    /// Cached `_NET_WM_STRUT_PARTIAL`/`_NET_WM_STRUT` left/right/top/bottom.
+    /// Read once when the client is managed and refreshed on PropertyNotify,
+    /// so `update_workarea` never needs blocking X round-trips per client.
+    strut: Option<[u32; 4]>,
 }
 
 /// Resize cursors from the user's cursor theme. `0` is `None`.
@@ -723,6 +728,10 @@ pub struct Wm {
     pub monitors: Vec<Monitor>,
     /// Newest first, like dwm's client list. Its order is the focus and move order.
     pub clients: Vec<Client>,
+    /// `win -> index in clients`, so the dozens of per-event lookups are O(1)
+    /// instead of a linear scan. Rebuilt whenever `clients` is reordered or a
+    /// client is added or removed (all O(n) anyway).
+    client_index: RefCell<HashMap<Window, usize>>,
     /// Last stacking token handed out by `next_stack_seq`.
     stack_seq: u64,
     /// Iconified clients in the order they were unmapped. `Deiconify` pops the
@@ -882,6 +891,10 @@ pub struct Wm {
     /// going through the selection, so focus() puts it back. This keeps the
     /// border colour, _NET_ACTIVE_WINDOW and what picom sees in agreement.
     intended_focus: Option<Window>,
+    /// Window currently carrying the selected border colour. `focus()` only
+    /// recolours the windows whose colour actually changed instead of sending
+    /// one ChangeWindowAttributes per client on every layout pass.
+    focus_border: Option<Window>,
     /// True while a pointer grab drives a move/resize. Crossings forwarded
     /// through handle() must not reselect a window under the dragged client.
     pointer_grabbed: bool,
@@ -1255,6 +1268,7 @@ impl Wm {
             root,
             monitors,
             clients: Vec::new(),
+            client_index: RefCell::new(HashMap::new()),
             stack_seq: 0,
             iconified_stack: Vec::new(),
             client_maps: RefCell::new(HashMap::new()),
@@ -1325,6 +1339,7 @@ impl Wm {
             finder_grabbed: false,
             finder_saved_focus: None,
             intended_focus: None,
+            focus_border: None,
             pointer_grabbed: false,
             focus_hold_until: Instant::now(),
             _cursor_loader: cursor_loader,
@@ -1839,7 +1854,33 @@ impl Wm {
     }
 
     fn is_managed(&self, win: Window) -> bool {
-        self.clients.iter().any(|c| c.win == win)
+        self.client_index.borrow().contains_key(&win)
+    }
+
+    /// Index of `win` in `clients`, from the maintained window map.
+    fn client_index_of(&self, win: Window) -> Option<usize> {
+        self.client_index.borrow().get(&win).copied()
+    }
+
+    /// Rebuild the `win -> index` map after `clients` was reordered.
+    fn rebuild_client_index(&self) {
+        let mut index = self.client_index.borrow_mut();
+        index.clear();
+        index.reserve(self.clients.len());
+        for (i, c) in self.clients.iter().enumerate() {
+            index.insert(c.win, i);
+        }
+    }
+
+    /// Debug-only consistency check for the index. Called after the mutation
+    /// points settled, so a missed reorder is caught by the test suite.
+    #[cfg(debug_assertions)]
+    fn assert_client_index(&self) {
+        let index = self.client_index.borrow();
+        debug_assert_eq!(index.len(), self.clients.len());
+        for (i, c) in self.clients.iter().enumerate() {
+            debug_assert_eq!(index.get(&c.win), Some(&i));
+        }
     }
 
     fn bar_h(&self) -> i32 {
@@ -2181,6 +2222,26 @@ impl Wm {
             .and_then(|r| r.value32().and_then(|mut it| it.next()))
     }
 
+    /// `_NET_WM_STRUT_PARTIAL` (preferred) or `_NET_WM_STRUT`, cached on the
+    /// client so work-area updates never block on the X server.
+    fn read_strut(&self, win: Window) -> Option<[u32; 4]> {
+        let read = |atom: u32, len: u32| -> Option<[u32; 4]> {
+            let reply = self
+                .conn
+                .get_property(false, win, atom, AtomEnum::CARDINAL, 0, len)
+                .ok()?
+                .reply()
+                .ok()?;
+            let mut values = reply.value32()?;
+            let left = values.next()?;
+            let right = values.next()?;
+            let top = values.next()?;
+            let bottom = values.next()?;
+            Some([left, right, top, bottom])
+        };
+        read(self.atoms.net_wm_strut_partial, 12).or_else(|| read(self.atoms.net_wm_strut, 4))
+    }
+
     fn read_net_wm_state(&self, win: Window) -> Vec<u32> {
         self.conn
             .get_property(false, win, self.atoms.net_wm_state, AtomEnum::ATOM, 0, 64)
@@ -2395,10 +2456,21 @@ impl Wm {
             .collect()
     }
 
+    /// Number of tiled windows on `mi`, without allocating the window list.
+    fn tiled_order_count(&self, mi: usize) -> usize {
+        self.clients
+            .iter()
+            .filter(|c| c.mon == mi && !c.floating && !c.dragging && self.is_visible(c))
+            .count()
+    }
+
     /// The outer box `win` is drawn in: the monitor for a fullscreen client,
     /// otherwise its floating geometry or its tile.
     fn geometry(&self, mi: usize, win: Window) -> Option<Rect> {
-        if let Some(c) = self.clients.iter().find(|c| c.win == win && c.fullscreen) {
+        let c = self
+            .client_index_of(win)
+            .and_then(|idx| self.clients.get(idx))?;
+        if c.fullscreen {
             let m = self.monitors[c.mon].rect;
             return Some(Rect {
                 x: m.x,
@@ -2407,11 +2479,7 @@ impl Wm {
                 h: m.h,
             });
         }
-        if let Some(c) = self
-            .clients
-            .iter()
-            .find(|c| c.win == win && (c.floating || c.dragging))
-        {
+        if c.floating || c.dragging {
             return Some(c.geom);
         }
         self.layout_mon(mi)
@@ -2444,11 +2512,15 @@ impl Wm {
 
     /// dwm's `getgaps()`: the gaps in use for the current window count.
     fn effective_gaps(&self, mi: usize) -> Gaps {
+        self.effective_gaps_for(mi, self.tiled_order_count(mi))
+    }
+
+    /// `effective_gaps` when the caller already counted the tiled windows.
+    fn effective_gaps_for(&self, mi: usize, n: usize) -> Gaps {
         let m = &self.monitors[mi];
         if !self.gaps_enabled {
             return Gaps::default();
         }
-        let n = self.tiled_order(mi).len();
         let outer = !(config::SMARTGAPS && n == 1);
         Gaps {
             oh: if outer { m.gaps.oh } else { 0 },
@@ -2460,7 +2532,12 @@ impl Wm {
 
     /// The area tiled windows are laid out in: `work` inside the outer gaps.
     fn tile_area(&self, mi: usize) -> Rect {
-        tree::inset(self.work(mi), &self.effective_gaps(mi))
+        self.tile_area_for(mi, self.tiled_order_count(mi))
+    }
+
+    /// `tile_area` when the caller already counted the tiled windows.
+    fn tile_area_for(&self, mi: usize, n: usize) -> Rect {
+        tree::inset(self.work(mi), &self.effective_gaps_for(mi, n))
     }
 
     /// dwm's `updatebarpos()`, without the showtab branch.
@@ -3341,11 +3418,18 @@ impl Wm {
     }
 
     fn layout_mon(&self, mi: usize) -> Vec<(Window, Rect)> {
+        self.layout_mon_with_count(mi, self.tiled_order_count(mi))
+    }
+
+    /// `layout_mon` when the caller already counted the tiled windows. The
+    /// count drives the gaps, so this avoids recomputing `tiled_order` three
+    /// or four times per monitor per layout pass.
+    fn layout_mon_with_count(&self, mi: usize, n: usize) -> Vec<(Window, Rect)> {
         let mut out = Vec::new();
         let vis: HashSet<Window> = self.tiled_order(mi).into_iter().collect();
-        let gaps = self.effective_gaps(mi);
+        let gaps = self.effective_gaps_for(mi, n);
         if let Some(tree) = &self.monitors[mi].tree {
-            tree.layout(self.tile_area(mi), &vis, &gaps, &mut out);
+            tree.layout(self.tile_area_for(mi, n), &vis, &gaps, &mut out);
         }
         out
     }
@@ -3452,7 +3536,7 @@ impl Wm {
                 .map(|c| c.win)
                 .collect();
             for win in moved {
-                if let Some(ci) = self.clients.iter().position(|c| c.win == win) {
+                if let Some(ci) = self.client_index_of(win) {
                     self.monitors[old].tree =
                         self.monitors[old].tree.take().and_then(|t| t.remove(win));
                     if self.monitors[old].sel == Some(win) {
@@ -3550,7 +3634,10 @@ impl Wm {
         let Some(sel) = self.monitors[mon].sel else {
             return false;
         };
-        let Some(sel_client) = self.clients.iter().find(|c| c.win == sel) else {
+        let Some(sel_client) = self
+            .client_index_of(sel)
+            .and_then(|idx| self.clients.get(idx))
+        else {
             return false;
         };
         if sel_client.mon != mon || !self.is_visible(sel_client) {
@@ -3707,46 +3794,10 @@ impl Wm {
         let is_rightmost = (m.rect.x + m.rect.w as i32) == max_x;
         let is_topmost = m.rect.y == min_y;
         let is_bottommost = (m.rect.y + m.rect.h as i32) == max_y;
-        // Apply STRUTs: use cached atoms
+        // Apply STRUTs from the value cached when the client was managed (or
+        // last sent a PropertyNotify), so this stays round-trip free.
         for c in &self.clients {
-            let mut v4: Option<[u32; 4]> = None;
-            if let Ok(prop) = self.conn.get_property(
-                false,
-                c.win,
-                self.atoms.net_wm_strut_partial,
-                AtomEnum::CARDINAL,
-                0,
-                12,
-            ) {
-                if let Ok(r2) = prop.reply() {
-                    if let Some(vals) = r2.value32() {
-                        let v: Vec<u32> = vals.collect();
-                        if v.len() >= 4 {
-                            v4 = Some([v[0], v[1], v[2], v[3]]);
-                        }
-                    }
-                }
-            }
-            if v4.is_none() {
-                if let Ok(prop) = self.conn.get_property(
-                    false,
-                    c.win,
-                    self.atoms.net_wm_strut,
-                    AtomEnum::CARDINAL,
-                    0,
-                    4,
-                ) {
-                    if let Ok(r2) = prop.reply() {
-                        if let Some(vals) = r2.value32() {
-                            let v: Vec<u32> = vals.collect();
-                            if v.len() >= 4 {
-                                v4 = Some([v[0], v[1], v[2], v[3]]);
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(v) = v4 {
+            if let Some(v) = c.strut {
                 let left = v[0] as i32;
                 let right = v[1] as i32;
                 let top = v[2] as i32;
@@ -3788,16 +3839,23 @@ impl Wm {
     /// focus border colour and every other window the normal one.
     fn focus(&mut self) -> Result {
         let sel = self.monitors[self.selmon].sel;
-        for c in &self.clients {
-            let pixel = if Some(c.win) == sel {
-                config::COL_SEL_BORDER
-            } else {
-                config::COL_NORM_BORDER
-            };
-            self.conn.change_window_attributes(
-                c.win,
-                &ChangeWindowAttributesAux::new().border_pixel(pixel),
-            )?;
+        // Only the window that loses the selection and the one that gains it
+        // need a new border. Sending one request per client made every
+        // arrange() O(clients) X round-trips even when nothing changed.
+        if self.focus_border != sel {
+            if let Some(old) = self.focus_border {
+                self.conn.change_window_attributes(
+                    old,
+                    &ChangeWindowAttributesAux::new().border_pixel(config::COL_NORM_BORDER),
+                )?;
+            }
+            if let Some(new) = sel {
+                self.conn.change_window_attributes(
+                    new,
+                    &ChangeWindowAttributesAux::new().border_pixel(config::COL_SEL_BORDER),
+                )?;
+            }
+            self.focus_border = sel;
         }
         // Finder owns keyboard focus while it is modal. Layout and mapping work
         // may still update the selection and border colours, but must not hand
@@ -3809,13 +3867,19 @@ impl Wm {
         }
         let target = sel.unwrap_or(self.root);
         let mut focus_target = target;
-        if sel.is_some_and(|w| self.clients.iter().any(|c| c.win == w && c.hidden)) {
+        if sel.is_some_and(|w| {
+            self.client_index_of(w)
+                .is_some_and(|idx| self.clients[idx].hidden)
+        }) {
             // Iconified windows are unmapped; X would refuse to focus them.
             // Drop the stale selection so _NET_ACTIVE_WINDOW does not name one.
             self.monitors[self.selmon].sel = None;
             focus_target = self.root;
         } else if let Some(win) = sel {
-            if let Some(c) = self.clients.iter().find(|cc| cc.win == win) {
+            if let Some(c) = self
+                .client_index_of(win)
+                .and_then(|idx| self.clients.get(idx))
+            {
                 if c.take_focus {
                     let ev = ClientMessageEvent::new(
                         32,
@@ -3843,7 +3907,7 @@ impl Wm {
         self.set_focus_window(focus_target, InputFocus::PARENT)?;
         // Clear urgency/demands_attention on focused client
         if let Some(win) = sel {
-            if let Some(idx) = self.clients.iter().position(|c| c.win == win) {
+            if let Some(idx) = self.client_index_of(win) {
                 if self.clients[idx].demands_attention || self.clients[idx].urgent {
                     self.clients[idx].demands_attention = false;
                     self.clients[idx].urgent = false;
@@ -3963,10 +4027,22 @@ impl Wm {
     /// the earlier UnmapNotify can still be waiting in the event queue and
     /// must still be attributed to the WM, not to the client.
     fn wm_map(&self, win: Window) -> Result {
-        if let Some(state) = self.client_maps.borrow_mut().get_mut(&win) {
-            state.map();
+        let send = {
+            let mut maps = self.client_maps.borrow_mut();
+            match maps.get_mut(&win) {
+                Some(state) => {
+                    let was_mapped = state.mapped;
+                    state.map();
+                    !was_mapped
+                }
+                None => true,
+            }
+        };
+        // X already has the window mapped; a second MapWindow would only be a
+        // redundant round-trip on every layout pass.
+        if send {
+            self.conn.map_window(win)?;
         }
-        self.conn.map_window(win)?;
         self.sync_map_state(win)
     }
 
@@ -4048,7 +4124,10 @@ impl Wm {
         {
             return Ok(());
         }
-        if let Some(c) = self.clients.iter().find(|c| c.win == win) {
+        if let Some(c) = self
+            .client_index_of(win)
+            .and_then(|idx| self.clients.get(idx))
+        {
             self.sync_wm_state(c)?;
             self.sync_client_wm_state(c)?;
         }
@@ -4058,7 +4137,7 @@ impl Wm {
     /// Flip a client's hidden state, keeping the restore stack and both state
     /// properties in sync. Callers run `arrange()` afterwards to apply mapping.
     fn set_hidden(&mut self, win: Window, hidden: bool) -> Result {
-        let Some(idx) = self.clients.iter().position(|c| c.win == win) else {
+        let Some(idx) = self.client_index_of(win) else {
             return Ok(());
         };
         if self.clients[idx].hidden == hidden {
@@ -4111,7 +4190,10 @@ impl Wm {
     /// presses restore every window that was hidden, newest first.
     fn deiconify(&mut self) -> Result {
         while let Some(win) = self.iconified_stack.pop() {
-            if self.clients.iter().any(|c| c.win == win && c.hidden) {
+            if self
+                .client_index_of(win)
+                .is_some_and(|idx| self.clients[idx].hidden)
+            {
                 return self.restore_client(win);
             }
         }
@@ -4147,7 +4229,7 @@ impl Wm {
                 continue;
             }
             for (win, r) in self.layout_mon(mi) {
-                let Some(idx) = self.clients.iter().position(|c| c.win == win) else {
+                let Some(idx) = self.client_index_of(win) else {
                     continue;
                 };
                 let (rect, changed) = self.place_client(&self.clients[idx], r)?;
@@ -4200,14 +4282,18 @@ impl Wm {
                 self.unmap_hidden_client(c)?;
             }
         }
+        let placed: HashMap<Window, (Rect, bool)> = boxes
+            .iter()
+            .map(|&(w, r, changed)| (w, (r, changed)))
+            .collect();
         for idx in 0..self.clients.len() {
             let win = self.clients[idx].win;
-            match boxes.iter().find(|(w, _, _)| *w == win) {
-                Some((_, r, changed)) => {
+            match placed.get(&win) {
+                Some(&(r, changed)) => {
                     let zones = self.clients[idx].edge_wins;
                     let restack =
-                        *changed || self.clients[idx].floating || self.clients[idx].dragging;
-                    self.place_edge_zones(zones, win, *r, restack)?;
+                        changed || self.clients[idx].floating || self.clients[idx].dragging;
+                    self.place_edge_zones(zones, win, r, restack)?;
                 }
                 None => {
                     for zone in self.clients[idx].edge_wins {
@@ -4242,8 +4328,8 @@ impl Wm {
             .iter()
             .filter(|c| c.floating && self.is_visible(c))
         {
-            if let Some((_, r, _)) = boxes.iter().find(|(w, _, _)| *w == c.win) {
-                self.place_edge_zones(c.edge_wins, c.win, *r, true)?;
+            if let Some(&(r, _)) = placed.get(&c.win) {
+                self.place_edge_zones(c.edge_wins, c.win, r, true)?;
             }
         }
         // Floating windows, drag zones and mapped clients are all raised into
@@ -4284,33 +4370,31 @@ impl Wm {
     /// and new windows appear to tile on top of it at full size. Hidden clients
     /// keep their leaves so their place in the layout survives a tag switch.
     fn sync_tree(&mut self, mi: usize) {
-        let managed: HashSet<Window> = self.clients.iter().map(|c| c.win).collect();
         let mut leaves = Vec::new();
         if let Some(t) = &self.monitors[mi].tree {
             t.leaves(&mut leaves);
         }
+        // The leaf set already collected above doubles as the membership test,
+        // so appending a visible client costs a hash probe instead of walking
+        // the tree again.
+        let mut present: HashSet<Window> = leaves.iter().copied().collect();
         for win in leaves {
-            if !managed.contains(&win) {
+            if !self.is_managed(win) {
                 let tree = &mut self.monitors[mi].tree;
                 *tree = tree.take().and_then(|t| t.remove(win));
+                present.remove(&win);
             }
         }
 
-        let visible: Vec<Window> = self
-            .clients
-            .iter()
-            .filter(|c| c.mon == mi && !c.floating && !c.dragging && self.is_visible(c))
-            .map(|c| c.win)
-            .collect();
-        let area = self.tile_area(mi);
-        for win in visible {
-            let has_leaf = self.monitors[mi]
-                .tree
-                .as_ref()
-                .is_some_and(|t| t.has_leaf(win));
-            if !has_leaf {
-                let tree = &mut self.monitors[mi].tree;
-                *tree = Some(tree::append(tree.take(), win, area));
+        let visible_count = self.tiled_order_count(mi);
+        let area = self.tile_area_for(mi, visible_count);
+        for c in &self.clients {
+            if c.mon == mi && !c.floating && !c.dragging && self.is_visible(c) {
+                let win = c.win;
+                if present.insert(win) {
+                    let tree = &mut self.monitors[mi].tree;
+                    *tree = Some(tree::append(tree.take(), win, area));
+                }
             }
         }
     }
@@ -4347,6 +4431,8 @@ impl Wm {
         let _ = self.update_client_list();
         let _ = self.update_client_list_stacking();
         let _ = self.update_workarea();
+        #[cfg(debug_assertions)]
+        self.assert_client_index();
         Ok(())
     }
 
@@ -4503,9 +4589,11 @@ impl Wm {
                 saved_floating: false,
                 take_focus,
                 wants_input,
+                strut: self.read_strut(win),
                 urgent,
             },
         );
+        self.rebuild_client_index();
         self.track_client(win, initial_mapped);
         self.selmon = mi;
         self.monitors[mi].sel = Some(win);
@@ -4515,21 +4603,32 @@ impl Wm {
         let _ = self.set_client_desktop(win, tags);
         let _ = self.set_rwm_monitor(win, mi);
         if urgent {
-            if let Some(c) = self.clients.iter().find(|cc| cc.win == win) {
+            if let Some(c) = self
+                .client_index_of(win)
+                .and_then(|idx| self.clients.get(idx))
+            {
                 let _ = self.sync_client_wm_state(c);
             }
         }
-        self.conn.change_window_attributes(
-            win,
-            &ChangeWindowAttributesAux::new().event_mask(
-                EventMask::ENTER_WINDOW | EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE,
-            ),
-        )?;
+        // Focus-follows-mouse is pointless while the pointer is on a
+        // fullscreen monitor, and EnterNotify would wake the WM for every
+        // mouse movement. The subscription is restored by sync_bar_suspended.
+        let mask = if self.bar_suspended {
+            EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE
+        } else {
+            EventMask::ENTER_WINDOW | EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE
+        };
+        self.conn
+            .change_window_attributes(win, &ChangeWindowAttributesAux::new().event_mask(mask))?;
         self.grab_buttons(win)?;
         // Some clients set _NET_WM_STATE_FULLSCREEN on the window before
         // mapping instead of sending a _NET_WM_STATE message. Honor that
         // initial state so they do not need a manual keybind toggle.
-        if initial_fullscreen && !self.clients.iter().any(|c| c.win == win && c.fullscreen) {
+        if initial_fullscreen
+            && !self
+                .client_index_of(win)
+                .is_some_and(|idx| self.clients[idx].fullscreen)
+        {
             self.toggle_fullscreen_for(win)?;
         } else {
             self.arrange()?;
@@ -4538,10 +4637,15 @@ impl Wm {
     }
 
     fn unmanage(&mut self, win: Window) -> Result {
-        let Some(idx) = self.clients.iter().position(|c| c.win == win) else {
+        let Some(idx) = self.client_index_of(win) else {
             return Ok(());
         };
         let client = self.clients.remove(idx);
+        self.rebuild_client_index();
+        if self.focus_border == Some(win) {
+            // No need to repaint a border on a window that is going away.
+            self.focus_border = None;
+        }
         self.iconified_stack.retain(|&w| w != win);
         self.client_maps.borrow_mut().remove(&win);
         self.name_cache.borrow_mut().remove(&win);
@@ -4708,7 +4812,9 @@ impl Wm {
     /// Redraws every shown bar. Returns true when the status text changed.
     pub fn update_status(&mut self) -> bool {
         let new_status = self.status.sample_with_mpris(Some(&self.mpris));
-        if new_status.key() != self.bar_status.key() {
+        // Compare the typed values directly; both `key()` calls used to
+        // allocate two strings on every 1 s tick.
+        if new_status != self.bar_status {
             self.bar_status = new_status;
             true
         } else {
@@ -4856,6 +4962,22 @@ impl Wm {
             return;
         }
         self.bar_suspended = suspended;
+        // EnterNotify is only useful for focus-follows-mouse. While the
+        // pointer's monitor is fullscreen there is no bar to hover and the
+        // fullscreen client already owns focus; unsubscribing keeps mouse
+        // movement from waking the WM at all.
+        let client_mask = if suspended {
+            EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE
+        } else {
+            EventMask::ENTER_WINDOW | EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE
+        };
+        for c in &self.clients {
+            let _ = self.conn.change_window_attributes(
+                c.win,
+                &ChangeWindowAttributesAux::new().event_mask(client_mask),
+            );
+        }
+        self.set_touchpad_suspended(suspended);
         if let Some(level) = self.clock_level.as_ref() {
             crate::sound::set_paused(level, suspended);
         }
@@ -5481,6 +5603,13 @@ impl Wm {
         self.conn.flush()?;
         self.mpris_marker_rect = None;
         let bh = self.bar_h().max(1);
+        // The status half of the right window's cache key is the same on every
+        // monitor; format it once per frame instead of once per monitor.
+        let status_key = self.bar_status.key();
+        // Reuse one key buffer across sections and monitors. The key is only
+        // copied into `bar_drawn` when the section actually needs a repaint,
+        // so an unchanged bar frame allocates nothing here.
+        let mut key = String::with_capacity(128);
         for mi in 0..self.monitors.len() {
             if !self.monitors[mi].showbar {
                 continue;
@@ -5506,9 +5635,9 @@ impl Wm {
             let selected = self
                 .preview_selected_tags(mi)
                 .unwrap_or_else(|| self.tags_of(mi));
-            let kbstr = self.kbstr.clone();
-            let status = self.bar_status.clone();
-            let player = self.mpris.clone();
+            let kbstr = &self.kbstr;
+            let status = &self.bar_status;
+            let player = &self.mpris;
             let (scroll, progress, marker_hovered) = (
                 self.mpris_scroll_px,
                 self.mpris.current_progress(),
@@ -5516,17 +5645,19 @@ impl Wm {
             );
 
             let tw = b.tw.max(1) as u32;
-            let tag_key = format!("tags:{tw}:{occupied}:{selected}");
-            if self.section_changed(barwin, &tag_key) {
+            key.clear();
+            let _ = write!(&mut key, "tags:{tw}:{occupied}:{selected}");
+            if self.section_changed(barwin, &key) {
                 self.drw.resize(tw, bh as u32);
                 self.drw.tags(&self.metrics, tw as i32, occupied, selected);
                 self.drw.map(barwin as x11::xlib::Window, tw, bh as u32);
-                self.bar_drawn.borrow_mut().insert(barwin, tag_key);
+                self.bar_drawn.borrow_mut().insert(barwin, key.clone());
             }
 
             let tlw = b.tlw.max(1) as u32;
-            let title_key = format!("title:{tlw}:{title:?}:{focused}:{icon_id}");
-            if self.section_changed(titlewin, &title_key) {
+            key.clear();
+            let _ = write!(&mut key, "title:{tlw}:{title:?}:{focused}:{icon_id}");
+            if self.section_changed(titlewin, &key) {
                 self.drw.resize(tlw, bh as u32);
                 self.drw.title(
                     &self.metrics,
@@ -5536,16 +5667,17 @@ impl Wm {
                     icon.as_ref(),
                 );
                 self.drw.map(titlewin as x11::xlib::Window, tlw, bh as u32);
-                self.bar_drawn.borrow_mut().insert(titlewin, title_key);
+                self.bar_drawn.borrow_mut().insert(titlewin, key.clone());
             }
 
             let kw = b.kw.max(1) as u32;
-            let kb_key = format!("kb:{kw}:{kbstr}:{focused}");
-            if self.section_changed(kbwin, &kb_key) {
+            key.clear();
+            let _ = write!(&mut key, "kb:{kw}:{kbstr}:{focused}");
+            if self.section_changed(kbwin, &key) {
                 self.drw.resize(kw, bh as u32);
                 self.drw.kb(&self.metrics, kw as i32, &kbstr, focused);
                 self.drw.map(kbwin as x11::xlib::Window, kw, bh as u32);
-                self.bar_drawn.borrow_mut().insert(kbwin, kb_key);
+                self.bar_drawn.borrow_mut().insert(kbwin, key.clone());
             }
 
             if mi == self.selmon && self.mpris_hovered && self.mpris.present {
@@ -5567,8 +5699,8 @@ impl Wm {
                 self.drw.mpris_panel(
                     &self.metrics,
                     rw as i32,
-                    &status,
-                    &player,
+                    status,
+                    player,
                     scroll,
                     marker_hovered,
                 );
@@ -5585,21 +5717,22 @@ impl Wm {
                 self.set_mapped(marker_win, false)?;
                 let rw = b.rw.max(1) as u32;
                 let progress_key = progress.map(|p| (p * 10_000.0) as u32);
-                let right_key = format!(
-                    "status:{rw}:{bh}:{}:{scroll}:{progress_key:?}",
-                    status.key()
+                key.clear();
+                let _ = write!(
+                    &mut key,
+                    "status:{rw}:{bh}:{status_key}:{scroll}:{progress_key:?}"
                 );
-                if self.section_changed(rightwin, &right_key) {
+                if self.section_changed(rightwin, &key) {
                     self.drw.resize(rw, bh as u32);
                     if let Some(custom) = &status.custom {
                         self.drw
                             .status(&self.metrics, rw as i32, custom, scroll, progress);
                     } else {
                         self.drw
-                            .status_runs(&self.metrics, rw as i32, &status, scroll, progress);
+                            .status_runs(&self.metrics, rw as i32, status, scroll, progress);
                     }
                     self.drw.map(rightwin as x11::xlib::Window, rw, bh as u32);
-                    self.bar_drawn.borrow_mut().insert(rightwin, right_key);
+                    self.bar_drawn.borrow_mut().insert(rightwin, key.clone());
                 }
             }
             if !(mi == self.selmon
@@ -6293,8 +6426,9 @@ impl Wm {
                 if !self.consume_client_unmap(e.window) {
                     return Ok(());
                 }
-                if self.is_managed(e.window)
-                    && !self.clients.iter().any(|c| c.win == e.window && c.hidden)
+                if self
+                    .client_index_of(e.window)
+                    .is_some_and(|idx| !self.clients[idx].hidden)
                 {
                     // Without this the client stays "visible" in the tree: its
                     // tile is never released, and switching workspaces makes
@@ -6719,6 +6853,19 @@ impl Wm {
                     self.relayout_tray()?;
                 }
             }
+            Event::PropertyNotify(e)
+                if e.atom == self.atoms.net_wm_strut
+                    || e.atom == self.atoms.net_wm_strut_partial =>
+            {
+                let win = e.window;
+                let strut = self.read_strut(win);
+                if let Some(idx) = self.client_index_of(win) {
+                    if self.clients[idx].strut != strut {
+                        self.clients[idx].strut = strut;
+                        self.arrange()?;
+                    }
+                }
+            }
             Event::PropertyNotify(e) if e.atom == self.atoms.net_wm_icon => {
                 // A client changed its app icon; drop the decoded pixels so the
                 // next bar frame reads the new property (AnDWM's `updateicon`).
@@ -6752,7 +6899,7 @@ impl Wm {
                 self.bar_dirty = true;
             }
             Event::PropertyNotify(e) if e.atom == u32::from(AtomEnum::WM_NORMAL_HINTS) => {
-                if let Some(idx) = self.clients.iter().position(|c| c.win == e.window) {
+                if let Some(idx) = self.client_index_of(e.window) {
                     let hints = self.read_size_hints(e.window).unwrap_or_default();
                     let (mon, transient, win_type, is_modal, auto_place, fullscreen, old_hints) = {
                         let c = &self.clients[idx];
@@ -6796,7 +6943,7 @@ impl Wm {
                 }
             }
             Event::PropertyNotify(e) if e.atom == u32::from(AtomEnum::WM_HINTS) => {
-                if let Some(idx) = self.clients.iter().position(|c| c.win == e.window) {
+                if let Some(idx) = self.client_index_of(e.window) {
                     let (wants_input, urgent) = self.read_wm_hints(e.window);
                     self.clients[idx].wants_input = wants_input;
                     self.clients[idx].urgent = urgent;
@@ -6812,7 +6959,7 @@ impl Wm {
                     || e.atom == self.atoms.net_wm_window_type
                     || e.atom == self.atoms.net_wm_state =>
             {
-                if let Some(idx) = self.clients.iter().position(|c| c.win == e.window) {
+                if let Some(idx) = self.client_index_of(e.window) {
                     let win = e.window;
                     // Honor fullscreen requested by writing _NET_WM_STATE
                     // directly, without a _NET_WM_STATE ClientMessage.
@@ -6947,7 +7094,7 @@ impl Wm {
         }
         if e.type_ == self.atoms.net_active_window {
             let win = e.window;
-            if let Some(ci) = self.clients.iter().position(|c| c.win == win) {
+            if let Some(ci) = self.client_index_of(win) {
                 let mon = self.clients[ci].mon;
                 self.selmon = mon;
                 self.monitors[mon].sel = Some(win);
@@ -6996,7 +7143,7 @@ impl Wm {
                 let idx = desk as usize;
                 if idx < TAG_COUNT as usize {
                     let tag = 1u32 << idx;
-                    if let Some(ci) = self.clients.iter().position(|c| c.win == e.window) {
+                    if let Some(ci) = self.client_index_of(e.window) {
                         self.clients[ci].tags = tag;
                         let _ = self.set_client_desktop(self.clients[ci].win, tag);
                         self.arrange()?;
@@ -7015,7 +7162,7 @@ impl Wm {
                     if atom == 0 {
                         continue;
                     }
-                    if let Some(idx) = self.clients.iter().position(|c| c.win == win) {
+                    if let Some(idx) = self.client_index_of(win) {
                         if atom == self.atoms.net_wm_state_fullscreen {
                             let is_fs = self.clients[idx].fullscreen;
                             let want = match action {
@@ -7124,7 +7271,7 @@ impl Wm {
     }
 
     fn apply_maximize_request(&mut self, win: Window, atom: u32, action: u32) -> Result {
-        let Some(idx) = self.clients.iter().position(|c| c.win == win) else {
+        let Some(idx) = self.client_index_of(win) else {
             return Ok(());
         };
         let mi = self.clients[idx].mon;
@@ -7388,10 +7535,13 @@ impl Wm {
             ms += 1;
         }
         let ms = ms.min(i32::MAX as u128) as i32;
-        let input_fd = self
-            .touchpad_input
-            .as_ref()
-            .map_or(-1, |input| input.as_raw_fd());
+        let input_fd = if self.bar_suspended {
+            -1
+        } else {
+            self.touchpad_input
+                .as_ref()
+                .map_or(-1, |input| input.as_raw_fd())
+        };
         let wake_fd = self.clipboard.capture_wake_fd().unwrap_or(-1);
         let mut pfds = [
             libc::pollfd {
@@ -7478,9 +7628,7 @@ impl Wm {
         // matching an event for every motion frame the touchpad reports.
         let events: Vec<InputEvent> = self.touchpad_input.as_mut().map_or_else(Vec::new, |input| {
             input
-                .filter(|event| {
-                    matches!(event, InputEvent::Gesture(_) | InputEvent::Device(_))
-                })
+                .filter(|event| matches!(event, InputEvent::Gesture(_) | InputEvent::Device(_)))
                 .collect()
         });
         for event in events {
@@ -7599,6 +7747,45 @@ impl Wm {
         self.touchpad_device = None;
         self.touchpad_failures = 0;
         self.reset_swipe_transient();
+    }
+
+    /// Fullscreen-idle guard: suspending the libinput context closes its fd and
+    /// removes devices from libinput's event loop, so pointer motion cannot wake
+    /// the main poll while the bar is suspended. Gestures are not needed in this
+    /// state; resume rebuilds device state on the next libinput dispatch.
+    fn set_touchpad_suspended(&mut self, suspended: bool) {
+        if self.touchpad_input.is_none() {
+            return;
+        }
+        if suspended {
+            if self.touchpad_device.is_some() {
+                let _ = self.finish_swipe(true);
+            }
+            self.touchpad_device = None;
+            self.reset_swipe_transient();
+            if let Some(input) = self.touchpad_input.as_mut() {
+                input.suspend();
+            }
+        } else {
+            let resumed = self
+                .touchpad_input
+                .as_mut()
+                .is_some_and(|input| input.resume().is_ok());
+            if !resumed {
+                eprintln!("rwm: unable to resume libinput touchpad gestures");
+                self.touchpad_input = None;
+                self.touchpad_device = None;
+                self.touchpad_failures = 0;
+                self.reset_swipe_transient();
+                return;
+            }
+            self.touchpad_failures = 0;
+            let dispatch = self.touchpad_input.as_mut().map(|input| input.dispatch());
+            if let Some(Err(err)) = dispatch {
+                eprintln!("rwm: disabling touchpad gestures after resume dispatch error: {err}");
+                self.disable_touchpad();
+            }
+        }
     }
 
     /// The tag strip shows the destination while the slide is past halfway.
@@ -8099,13 +8286,14 @@ impl Wm {
     /// it. Raising takes a new stacking token so the next layout pass keeps it
     /// above the other floating windows instead of restoring the old order.
     fn raise_floating(&mut self, win: Window) -> Result {
-        let Some(i) = self.clients.iter().position(|c| c.win == win) else {
+        let Some(i) = self.client_index_of(win) else {
             return Ok(());
         };
         let stack_seq = self.next_stack_seq();
         let mut client = self.clients.remove(i);
         client.stack_seq = stack_seq;
         self.clients.insert(0, client);
+        self.rebuild_client_index();
         self.conn
             .configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
         // Raising a floating client must not bury a menu that was already open.
@@ -8124,7 +8312,7 @@ impl Wm {
     /// at the start of the drag already put its zones above it, so repeating
     /// eight stack requests per frame only delays the client's redraw.
     fn place_floating_inner(&mut self, win: Window, restack: bool) -> Result {
-        let Some(idx) = self.clients.iter().position(|c| c.win == win) else {
+        let Some(idx) = self.client_index_of(win) else {
             return Ok(());
         };
         let (rect, _) = self.place_client(&self.clients[idx], self.clients[idx].geom)?;
@@ -8195,7 +8383,7 @@ impl Wm {
     /// it is actually drawn instead of in its former tile.
     fn tile_at(&mut self, win: Window, point: (i32, i32)) -> Result {
         let tm = self.monitor_at(point.0, point.1);
-        let from = self.clients.iter().find(|c| c.win == win).map(|c| c.mon);
+        let from = self.client_index_of(win).map(|idx| self.clients[idx].mon);
         if Some(tm) != from {
             self.sendmon(win, tm)?;
         }
@@ -8261,7 +8449,10 @@ impl Wm {
     /// in the expanded layout, the same order `onWindowCreatedTiling` uses.
     /// A drop in a gap places the window between the two neighbours there.
     fn movemouse(&mut self, win: Window, (px, py): (i32, i32)) -> Result {
-        let Some(client) = self.clients.iter().find(|c| c.win == win) else {
+        let Some(client) = self
+            .client_index_of(win)
+            .and_then(|idx| self.clients.get(idx))
+        else {
             return Ok(());
         };
         // A fullscreen window owns the whole monitor; dragging it would break
@@ -8281,7 +8472,8 @@ impl Wm {
         } else {
             // Hide the tiled leaf so siblings expand into the whole workspace,
             // but keep the client visible and movable at its current size.
-            if let Some(c) = self.clients.iter_mut().find(|c| c.win == win) {
+            if let Some(idx) = self.client_index_of(win) {
+                let c = &mut self.clients[idx];
                 c.dragging = true;
                 c.geom = start;
             }
@@ -8303,7 +8495,8 @@ impl Wm {
         }
         let (ox, oy) = (px - start.x, py - start.y);
         let drag = self.drag_pointer(win, self.resize_cursors.moving, false, |wm, x, y| {
-            if let Some(c) = wm.clients.iter_mut().find(|c| c.win == win) {
+            if let Some(idx) = wm.client_index_of(win) {
+                let c = &mut wm.clients[idx];
                 c.geom = Self::drag_geom((x, y), (ox, oy), c.geom);
             }
             wm.place_floating_inner(win, false)
@@ -8311,7 +8504,8 @@ impl Wm {
         // Clear the temporary state before any layout decision, including when
         // the drag failed or the pointer grab never succeeded.
         if !floating {
-            if let Some(c) = self.clients.iter_mut().find(|c| c.win == win) {
+            if let Some(idx) = self.client_index_of(win) {
+                let c = &mut self.clients[idx];
                 c.dragging = false;
             }
         }
@@ -8329,7 +8523,8 @@ impl Wm {
         };
         if floating {
             // A user-placed window keeps its spot across property updates.
-            if let Some(c) = self.clients.iter_mut().find(|c| c.win == win) {
+            if let Some(idx) = self.client_index_of(win) {
+                let c = &mut self.clients[idx];
                 c.auto_place = false;
             }
             let tm = self.monitor_at(point.0, point.1);
@@ -8353,7 +8548,10 @@ impl Wm {
         (mx, my): (i32, i32),
         zone: Option<(bool, bool, bool, bool)>,
     ) -> Result {
-        let Some(client) = self.clients.iter().find(|c| c.win == win) else {
+        let Some(client) = self
+            .client_index_of(win)
+            .and_then(|idx| self.clients.get(idx))
+        else {
             return Ok(());
         };
         if client.fullscreen {
@@ -8372,12 +8570,14 @@ impl Wm {
             self.raise_floating(win)?;
             self.drag_pointer(win, cursor, true, |wm, x, y| {
                 let geom = tree::resize_rect(rect, edges, (x - mx, y - my));
-                if let Some(c) = wm.clients.iter_mut().find(|c| c.win == win) {
+                if let Some(idx) = wm.client_index_of(win) {
+                    let c = &mut wm.clients[idx];
                     c.geom = geom;
                 }
                 wm.place_floating_inner(win, false)
             })?;
-            if let Some(c) = self.clients.iter_mut().find(|c| c.win == win) {
+            if let Some(idx) = self.client_index_of(win) {
+                let c = &mut self.clients[idx];
                 c.auto_place = false;
             }
             return self.arrange();
@@ -8386,7 +8586,7 @@ impl Wm {
         self.drag_pointer(win, cursor, true, |wm, x, y| {
             wm.resize_tiled(mi, win, edges, (x - lx, y - ly));
             (lx, ly) = (x, y);
-            wm.apply_layout()
+            wm.apply_layout_mon(mi)
         })?;
         self.arrange()
     }
@@ -8400,11 +8600,31 @@ impl Wm {
         delta: (i32, i32),
     ) {
         let vis: HashSet<Window> = self.tiled_order(mi).into_iter().collect();
-        let gaps = self.effective_gaps(mi);
-        let area = self.tile_area(mi);
+        let n = vis.len();
+        let gaps = self.effective_gaps_for(mi, n);
+        let area = self.tile_area_for(mi, n);
         if let Some(tree) = self.monitors[mi].tree.as_mut() {
             tree::resize_tiled(tree, area, &vis, &gaps, win, edges, delta);
         }
+    }
+
+    /// Fast path for a pointer-driven tiled resize. Recompute only `mi`'s tile
+    /// boxes and reconfigure the windows (and their resize zones) whose
+    /// geometry changed. Mapping, client lists and the work area cannot change
+    /// while the pointer grab drives the resize, so `apply_layout` is wasteful
+    /// at the 60 Hz frame rate.
+    fn apply_layout_mon(&mut self, mi: usize) -> Result {
+        for (win, r) in self.layout_mon(mi) {
+            let Some(idx) = self.client_index_of(win) else {
+                continue;
+            };
+            let (rect, _changed) = self.place_client(&self.clients[idx], r)?;
+            self.clients[idx].geom = rect;
+            let zones = self.clients[idx].edge_wins;
+            self.place_edge_zones(zones, win, rect, false)?;
+        }
+        self.conn.flush()?;
+        Ok(())
     }
 
     /// Reconcile an already managed client with a new floating decision, for
@@ -8469,7 +8689,8 @@ impl Wm {
         let stack_seq = self.next_stack_seq();
         if floating {
             let point = Self::window_center(geom);
-            if let Some(c) = self.clients.iter_mut().find(|c| c.win == sel) {
+            if let Some(idx) = self.client_index_of(sel) {
+                let c = &mut self.clients[idx];
                 c.floating = false;
                 c.float_override = Some(false);
                 c.stack_seq = stack_seq;
@@ -8482,7 +8703,8 @@ impl Wm {
             let Some(rect) = self.geometry(mi, sel) else {
                 return Ok(());
             };
-            if let Some(c) = self.clients.iter_mut().find(|c| c.win == sel) {
+            if let Some(idx) = self.client_index_of(sel) {
+                let c = &mut self.clients[idx];
                 c.floating = true;
                 c.float_override = Some(true);
                 c.stack_seq = stack_seq;
@@ -8555,7 +8777,7 @@ impl Wm {
     }
 
     fn toggle_fullscreen_for(&mut self, win: Window) -> Result {
-        let Some(idx) = self.clients.iter().position(|c| c.win == win) else {
+        let Some(idx) = self.client_index_of(win) else {
             return Ok(());
         };
         let mi = self.clients[idx].mon;
@@ -8668,7 +8890,8 @@ impl Wm {
             return Ok(());
         }
         let mut changed: Option<(Window, u32)> = None;
-        if let Some(c) = self.clients.iter_mut().find(|c| c.win == sel) {
+        if let Some(idx) = self.client_index_of(sel) {
+            let c = &mut self.clients[idx];
             c.tags = t;
             changed = Some((c.win, c.tags));
         }
@@ -8683,7 +8906,8 @@ impl Wm {
             return Ok(());
         };
         let mut changed: Option<(Window, u32)> = None;
-        if let Some(c) = self.clients.iter_mut().find(|c| c.win == sel) {
+        if let Some(idx) = self.client_index_of(sel) {
+            let c = &mut self.clients[idx];
             let newtags = c.tags ^ (ui & TAGMASK);
             if newtags != 0 {
                 c.tags = newtags;
@@ -8777,10 +9001,11 @@ impl Wm {
             (idx + n - 1) % n
         };
         let c = order[target];
-        let sel_pos = self.clients.iter().position(|x| x.win == sel);
-        let c_pos = self.clients.iter().position(|x| x.win == c);
+        let sel_pos = self.client_index_of(sel);
+        let c_pos = self.client_index_of(c);
         if let (Some(a), Some(b)) = (sel_pos, c_pos) {
             self.clients.swap(a, b);
+            self.rebuild_client_index();
         }
         if let Some(t) = self.monitors[mi].tree.as_mut() {
             t.swap(sel, c);
@@ -8793,7 +9018,10 @@ impl Wm {
         let Some(sel) = self.monitors[mi].sel else {
             return Ok(());
         };
-        if self.clients.iter().any(|c| c.win == sel && c.floating) {
+        if self
+            .client_index_of(sel)
+            .is_some_and(|idx| self.clients[idx].floating)
+        {
             return Ok(());
         }
         let order = self.tiled_order(mi);
@@ -8808,9 +9036,10 @@ impl Wm {
         } else {
             sel
         };
-        if let Some(i) = self.clients.iter().position(|x| x.win == c) {
+        if let Some(i) = self.client_index_of(c) {
             let client = self.clients.remove(i);
             self.clients.insert(0, client);
+            self.rebuild_client_index();
         }
         let master = self.layout_mon(mi).first().map(|(w, _)| *w);
         if let (Some(master), Some(t)) = (master, self.monitors[mi].tree.as_mut())
@@ -8908,7 +9137,7 @@ impl Wm {
     }
 
     fn sendmon(&mut self, win: Window, target: usize) -> Result {
-        let Some(ci) = self.clients.iter().position(|c| c.win == win) else {
+        let Some(ci) = self.client_index_of(win) else {
             return Ok(());
         };
         let from = self.clients[ci].mon;

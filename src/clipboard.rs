@@ -5,6 +5,7 @@
 //! adjacent cards, and clicking a card only takes ownership of `CLIPBOARD`.
 //! No synthetic key event is sent to the focused application.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::{self, OpenOptions};
@@ -745,6 +746,10 @@ pub struct Clipboard {
     selection_lifts: HashMap<usize, HoverAnimation>,
     search_animations: Vec<SearchAnimation>,
     pointer_pos: Option<(i32, i32)>,
+    /// Card strip geometry for the current `items` order. It does not depend
+    /// on the scroll offset, so hover hit-testing, scrolling and drawing reuse
+    /// one computation until `items`/`visible` change.
+    layout_cache: OnceCell<(Vec<Card>, i32)>,
 }
 
 fn now_secs() -> u64 {
@@ -1492,6 +1497,7 @@ impl Clipboard {
             selection_lifts: HashMap::new(),
             search_animations: Vec::new(),
             pointer_pos: None,
+            layout_cache: OnceCell::new(),
         };
         clipboard.load();
         clipboard.rebuild_candidates();
@@ -1977,6 +1983,7 @@ impl Clipboard {
     }
 
     fn rerank(&mut self) {
+        self.invalidate_layout();
         if self.query.trim().is_empty() {
             // Newest copy first, as required; history only breaks search ties.
             self.visible = (0..self.candidates.len()).collect();
@@ -2008,16 +2015,22 @@ impl Clipboard {
     fn search_snapshots(&self, now: Instant) -> HashMap<(usize, bool), (Card, SearchPose)> {
         let (cards, _) = self.layout();
         let mut snapshots = HashMap::new();
-        for mut card in cards {
-            let pose = self
-                .search_animations
-                .iter()
-                .find(|animation| {
-                    !animation.outgoing
-                        && animation.card.item == card.item
-                        && animation.card.image == card.image
-                })
-                .map(|animation| animation.pose(now))
+        let incoming: HashMap<(usize, bool), SearchPose> = self
+            .search_animations
+            .iter()
+            .filter(|animation| !animation.outgoing)
+            .map(|animation| {
+                (
+                    (animation.card.item, animation.card.image),
+                    animation.pose(now),
+                )
+            })
+            .collect();
+        for &card in cards {
+            let mut card = card;
+            let pose = incoming
+                .get(&(card.item, card.image))
+                .copied()
                 .unwrap_or(SearchPose {
                     x: (card.x - self.offset) as f32,
                     alpha: 1.0,
@@ -2053,7 +2066,7 @@ impl Clipboard {
         let (cards, _) = self.layout();
         let mut next = HashMap::new();
         for card in cards {
-            next.insert((card.item, card.image), card);
+            next.insert((card.item, card.image), *card);
         }
         for (&key, &card) in &next {
             let to = SearchPose {
@@ -2137,7 +2150,12 @@ impl Clipboard {
         }
     }
 
-    fn layout(&self) -> (Vec<Card>, i32) {
+    fn layout(&self) -> (&[Card], i32) {
+        let (cards, content_w) = self.layout_cache.get_or_init(|| self.compute_layout());
+        (cards.as_slice(), *content_w)
+    }
+
+    fn compute_layout(&self) -> (Vec<Card>, i32) {
         let mut cards = Vec::new();
         let mut x = CARD_EDGE;
         let card_h = Self::card_h();
@@ -2171,6 +2189,11 @@ impl Clipboard {
             (x - CARD_GAP) - CARD_EDGE
         };
         (cards, content_w)
+    }
+
+    /// Drop the cached card strip after `items`/`visible` changed.
+    fn invalidate_layout(&mut self) {
+        self.layout_cache.take();
     }
 
     fn max_offset(&self) -> i32 {
@@ -3006,6 +3029,7 @@ impl Clipboard {
     }
 
     fn trim_items(&mut self) {
+        self.invalidate_layout();
         while self.items.len() > config::CLIPBOARD_MAX_ITEMS {
             self.items.pop();
         }
@@ -3400,16 +3424,23 @@ impl Clipboard {
                 draw_cards.push((animation.card, None, pose));
             }
         }
-        for (index, card) in cards.into_iter().enumerate() {
-            let pose = self
-                .search_animations
-                .iter()
-                .find(|animation| {
-                    !animation.outgoing
-                        && animation.card.item == card.item
-                        && animation.card.image == card.image
-                })
-                .map(|animation| animation.pose(now))
+        // Index the incoming animations once; the per-card linear scan was
+        // O(cards x animations) on every animated frame.
+        let incoming: HashMap<(usize, bool), SearchPose> = self
+            .search_animations
+            .iter()
+            .filter(|animation| !animation.outgoing)
+            .map(|animation| {
+                (
+                    (animation.card.item, animation.card.image),
+                    animation.pose(now),
+                )
+            })
+            .collect();
+        for (index, card) in cards.iter().enumerate() {
+            let pose = incoming
+                .get(&(card.item, card.image))
+                .copied()
                 .unwrap_or(SearchPose {
                     x: (card.x - self.offset) as f32,
                     alpha: 1.0,
@@ -3417,7 +3448,7 @@ impl Clipboard {
                     scale_y: 1.0,
                     blur: 0.0,
                 });
-            draw_cards.push((card, Some(index), pose));
+            draw_cards.push((*card, Some(index), pose));
         }
         draw_cards.sort_by_key(|(card, index, _)| {
             usize::from(
@@ -4073,16 +4104,23 @@ impl Clipboard {
                 draw_cards.push((animation.card, None, pose));
             }
         }
-        for (index, card) in cards.into_iter().enumerate() {
-            let pose = self
-                .search_animations
-                .iter()
-                .find(|animation| {
-                    !animation.outgoing
-                        && animation.card.item == card.item
-                        && animation.card.image == card.image
-                })
-                .map(|animation| animation.pose(now))
+        // Index the incoming animations once; the per-card linear scan was
+        // O(cards x animations) on every animated frame.
+        let incoming: HashMap<(usize, bool), SearchPose> = self
+            .search_animations
+            .iter()
+            .filter(|animation| !animation.outgoing)
+            .map(|animation| {
+                (
+                    (animation.card.item, animation.card.image),
+                    animation.pose(now),
+                )
+            })
+            .collect();
+        for (index, card) in cards.iter().enumerate() {
+            let pose = incoming
+                .get(&(card.item, card.image))
+                .copied()
                 .unwrap_or(SearchPose {
                     x: (card.x - self.offset) as f32,
                     alpha: 1.0,
@@ -4090,7 +4128,7 @@ impl Clipboard {
                     scale_y: 1.0,
                     blur: 0.0,
                 });
-            draw_cards.push((card, Some(index), pose));
+            draw_cards.push((*card, Some(index), pose));
         }
         draw_cards.sort_by_key(|(card, index, _)| {
             usize::from(
@@ -4620,6 +4658,7 @@ mod tests {
             selection_lifts: HashMap::new(),
             search_animations: Vec::new(),
             pointer_pos: None,
+            layout_cache: OnceCell::new(),
         };
         clipboard.rebuild_candidates();
         clipboard
@@ -4663,8 +4702,9 @@ mod tests {
     fn keyboard_selection_lifts_the_selected_card_and_clears_hover() {
         let mut clipboard = clipboard_with_text_entries(&["one", "two", "three"]);
         let (cards, _) = clipboard.layout();
+        let (first_x, second_x) = (cards[0].x, cards[1].x);
         let y = config::CLIPBOARD_SEARCH_H + 1;
-        clipboard.motion(cards[1].x + 1, y, 0);
+        clipboard.motion(second_x + 1, y, 0);
         assert_eq!(clipboard.hovered_card, Some(1));
 
         clipboard.move_selection(-1);
@@ -4683,7 +4723,7 @@ mod tests {
         assert!(!clipboard.selection_lift_animating());
 
         // The pointer moving again hands the lift back to hover.
-        clipboard.motion(cards[0].x + 1, y, 0);
+        clipboard.motion(first_x + 1, y, 0);
         assert!(!clipboard.keyboard_selection);
         assert_eq!(clipboard.selection_lifts.get(&0).unwrap().target, 0.0);
     }
@@ -4931,6 +4971,7 @@ mod tests {
             selection_lifts: HashMap::new(),
             search_animations: Vec::new(),
             pointer_pos: None,
+            layout_cache: OnceCell::new(),
         };
         clipboard.rebuild_candidates();
         assert_eq!(clipboard.visible, vec![0, 1]);
@@ -5024,6 +5065,7 @@ mod tests {
             selection_lifts: HashMap::new(),
             search_animations: Vec::new(),
             pointer_pos: None,
+            layout_cache: OnceCell::new(),
         };
         let (cards, content_w) = clipboard.layout();
         assert_eq!(cards.len(), 4);

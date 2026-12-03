@@ -58,7 +58,7 @@ pub struct StatusRun {
 /// The top-right bar's state as typed values. Icons are derived from the
 /// readings and only change when the underlying state changes; the text
 /// values are the parts that get re-polled. Nothing here is a markup string.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Status {
     /// Custom root-window text. When set it replaces the built-in cells.
     pub custom: Option<String>,
