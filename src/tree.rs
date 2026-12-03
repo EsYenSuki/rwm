@@ -118,62 +118,124 @@ pub const ZONE_EDGES: [(bool, bool, bool, bool); 8] = [
     (false, true, false, true),
 ];
 
-/// The hover zones along the edges of `rect`, `band` pixels deep: left, right,
-/// top and bottom, then the four corner squares. Corners do not overlap the
-/// side zones.
-pub fn edge_zones(rect: Rect, band: i32) -> [Rect; 8] {
+/// The hover zones along the edges of `rect`: `outer` pixels outside the frame
+/// and `inner` pixels inside it, then the four corner boxes. Corners are cut
+/// `corner` pixels before the physical corner, so the diagonal corner grip is
+/// long instead of a tiny square. Side zones stop where that cut begins and the
+/// corner boxes take over; the caller cuts each corner box along that diagonal
+/// and keeps the whole corner-side triangle hoverable.
+pub fn edge_zones(rect: Rect, outer: i32, inner: i32, corner: i32) -> [Rect; 8] {
     let (x, y) = (rect.x, rect.y);
     let (w, h) = (rect.w as i32, rect.h as i32);
-    let b = band.clamp(1, (w.min(h) / 2).max(1));
-    let side_h = (h - 2 * b).max(0) as u32;
-    let mid_w = (w - 2 * b).max(0) as u32;
-    let (rx, by) = (x + w - b, y + h - b);
-    let (b, bu) = (b, b as u32);
+    let min_dim = w.min(h).max(1);
+    let i = inner.clamp(0, min_dim / 2);
+    let o = outer.clamp(0, min_dim / 2);
+    let k = corner.clamp(i, min_dim / 2);
+    let t = (i + o).max(1) as u32;
+    let c = (k + o).max(1) as u32;
+    let side_h = (h - 2 * k).max(0) as u32;
+    let mid_w = (w - 2 * k).max(0) as u32;
+    let (lx, ty) = (x - o, y - o);
+    let (rx, by) = (x + w - k, y + h - k);
     [
         Rect {
-            x,
-            y: y + b,
-            w: bu,
+            x: lx,
+            y: y + k,
+            w: t,
             h: side_h,
         },
         Rect {
-            x: rx,
-            y: y + b,
-            w: bu,
+            x: x + w - i,
+            y: y + k,
+            w: t,
             h: side_h,
         },
         Rect {
-            x: x + b,
-            y,
+            x: x + k,
+            y: ty,
             w: mid_w,
-            h: bu,
+            h: t,
         },
         Rect {
-            x: x + b,
-            y: by,
+            x: x + k,
+            y: y + h - i,
             w: mid_w,
-            h: bu,
-        },
-        Rect { x, y, w: bu, h: bu },
-        Rect {
-            x: rx,
-            y,
-            w: bu,
-            h: bu,
+            h: t,
         },
         Rect {
-            x,
-            y: by,
-            w: bu,
-            h: bu,
+            x: lx,
+            y: ty,
+            w: c,
+            h: c,
         },
         Rect {
             x: rx,
+            y: ty,
+            w: c,
+            h: c,
+        },
+        Rect {
+            x: lx,
             y: by,
-            w: bu,
-            h: bu,
+            w: c,
+            h: c,
+        },
+        Rect {
+            x: rx,
+            y: by,
+            w: c,
+            h: c,
         },
     ]
+}
+
+/// The clickable part of a corner hover zone, as one-pixel rows. The zone is a
+/// large box reaching `corner` pixels in from the physical corner. The inner
+/// corner of that box (the one facing the window centre) is cut off along the
+/// diagonal that joins the two neighbouring `thickness`-wide side zones, and
+/// everything from that cut out to the physical corner stays hoverable. This
+/// gives the two-axis resize a large corner grip and keeps it continuous with
+/// the side zones. `corner` indexes `ZONE_EDGES[4..]`: top-left, top-right,
+/// bottom-left, bottom-right.
+pub fn corner_zone_rows(w: u32, h: u32, thickness: u32, corner: usize) -> Vec<Rect> {
+    let (w, h) = (w.max(1), h.max(1));
+    // The cut joins the inner corners of the two side zones, which stop
+    // `thickness` pixels short of the box edge.
+    let t = thickness.max(1);
+    let cut = w.saturating_sub(1).saturating_add(t.saturating_sub(1));
+    // Mirror the pixel into the top-left frame so all four corners share one
+    // test. The physical corner stays clickable; only the inner triangle
+    // facing the window centre is cut away.
+    let inside = |x: u32, y: u32| -> bool {
+        let (x, y) = match corner {
+            0 => (x, y),
+            1 => (w - 1 - x, y),
+            2 => (x, h - 1 - y),
+            _ => (w - 1 - x, h - 1 - y),
+        };
+        x + y <= cut
+    };
+    let mut rows = Vec::new();
+    for y in 0..h {
+        let mut x = 0;
+        while x < w {
+            if !inside(x, y) {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < w && inside(x, y) {
+                x += 1;
+            }
+            rows.push(Rect {
+                x: start as i32,
+                y: y as i32,
+                w: x - start,
+                h: 1,
+            });
+        }
+    }
+    rows
 }
 
 /// Moves the chosen edges of `rect` by the drag offset `(dx, dy)`. The opposite
@@ -1980,69 +2042,115 @@ mod tests {
     }
 
     #[test]
-    fn test_edge_zones_cover_border_without_overlap() {
+    fn test_edge_zones_straddle_frame_without_overlap() {
         let r = Rect {
             x: 10,
             y: 20,
             w: 300,
             h: 200,
         };
-        let z = edge_zones(r, 6);
+        // 2 px outside the frame, 2 px inside it, corners cut 24 px early.
+        let z = edge_zones(r, 2, 2, 24);
         assert_eq!(
             z[0],
             Rect {
-                x: 10,
-                y: 26,
-                w: 6,
-                h: 188
+                x: 8,
+                y: 44,
+                w: 4,
+                h: 152
             }
         );
         assert_eq!(
             z[1],
             Rect {
-                x: 304,
-                y: 26,
-                w: 6,
-                h: 188
+                x: 308,
+                y: 44,
+                w: 4,
+                h: 152
             }
         );
         assert_eq!(
             z[2],
             Rect {
-                x: 16,
-                y: 20,
-                w: 288,
-                h: 6
+                x: 34,
+                y: 18,
+                w: 252,
+                h: 4
             }
         );
         assert_eq!(
             z[3],
             Rect {
-                x: 16,
-                y: 214,
-                w: 288,
-                h: 6
+                x: 34,
+                y: 218,
+                w: 252,
+                h: 4
             }
         );
         assert_eq!(
             z[4],
             Rect {
-                x: 10,
-                y: 20,
-                w: 6,
-                h: 6
+                x: 8,
+                y: 18,
+                w: 26,
+                h: 26
             }
         );
         assert_eq!(
             z[7],
             Rect {
-                x: 304,
-                y: 214,
-                w: 6,
-                h: 6
+                x: 286,
+                y: 196,
+                w: 26,
+                h: 26
             }
         );
-        assert!(z[0].contains(10, 100) && !z[0].contains(16, 100));
+        // Both halves of the border are covered, but not the content beyond.
+        assert!(z[0].contains(9, 100) && z[0].contains(11, 100));
+        assert!(!z[0].contains(12, 100));
+        // The side zone stops where the 24 px corner cut begins; the corner box
+        // takes over from there.
+        assert!(!z[0].contains(9, 43) && z[4].contains(9, 43));
+        assert!(!z[2].contains(33, 19) && z[4].contains(33, 19));
+    }
+
+    #[test]
+    fn test_corner_zone_rows_keep_the_corner_side_of_the_cut() {
+        // A 26x26 top-left box with 4 px side zones: the diagonal joins the
+        // inner corners of the side zones at (25, 3) and (3, 25). Everything
+        // from that cut out to the physical corner (0, 0) stays hoverable.
+        let rows = corner_zone_rows(26, 26, 4, 0);
+        let covered = |x: i32, y: i32| rows.iter().any(|r| r.contains(x, y));
+        assert!(covered(0, 0) && covered(1, 0) && covered(0, 1));
+        assert!(covered(25, 0) && covered(0, 25) && covered(25, 3) && covered(3, 25));
+        assert!(covered(24, 4) && covered(4, 24));
+        // Only the inner triangle facing the window centre is cut away.
+        assert!(!covered(25, 25) && !covered(24, 24) && !covered(25, 4));
+        // 26*26 minus the 253-pixel inner triangle.
+        assert_eq!(rows.iter().map(|r| r.w * r.h).sum::<u32>(), 423);
+
+        // Each other corner cuts its inner triangle and keeps its physical
+        // corner.
+        let top_right = corner_zone_rows(26, 26, 4, 1);
+        let covered = |x: i32, y: i32| top_right.iter().any(|r| r.contains(x, y));
+        assert!(covered(25, 0) && covered(24, 0) && covered(25, 1));
+        assert!(covered(0, 0) && covered(0, 3) && covered(25, 25));
+        assert!(!covered(0, 25) && !covered(0, 24) && !covered(1, 25));
+        assert_eq!(top_right.iter().map(|r| r.w * r.h).sum::<u32>(), 423);
+
+        let bottom_left = corner_zone_rows(26, 26, 4, 2);
+        let covered = |x: i32, y: i32| bottom_left.iter().any(|r| r.contains(x, y));
+        assert!(covered(0, 25) && covered(0, 24) && covered(1, 25));
+        assert!(covered(0, 0) && covered(3, 0) && covered(25, 25));
+        assert!(!covered(25, 0) && !covered(24, 0) && !covered(25, 1));
+        assert_eq!(bottom_left.iter().map(|r| r.w * r.h).sum::<u32>(), 423);
+
+        let bottom_right = corner_zone_rows(26, 26, 4, 3);
+        let covered = |x: i32, y: i32| bottom_right.iter().any(|r| r.contains(x, y));
+        assert!(covered(25, 25) && covered(24, 25) && covered(25, 24));
+        assert!(!covered(0, 0) && !covered(1, 0) && !covered(0, 1));
+        assert!(covered(25, 0) && covered(0, 25));
+        assert_eq!(bottom_right.iter().map(|r| r.w * r.h).sum::<u32>(), 423);
     }
 
     #[test]

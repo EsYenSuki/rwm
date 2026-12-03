@@ -34,7 +34,7 @@ use x11rb::protocol::xproto::{
     ClientMessageEvent, ClipOrdering, ColormapAlloc, ConfigWindow, ConfigureNotifyEvent,
     ConfigureWindowAux, ConnectionExt, CreateWindowAux, EnterNotifyEvent, EventMask, FocusInEvent,
     GrabMode, GrabStatus, Gravity, InputFocus, KeyPressEvent, LeaveNotifyEvent, ModMask,
-    MotionNotifyEvent, PropMode, StackMode, Window, WindowClass,
+    MotionNotifyEvent, PropMode, Rectangle, StackMode, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -734,8 +734,10 @@ pub struct Wm {
     client_index: RefCell<HashMap<Window, usize>>,
     /// Last stacking token handed out by `next_stack_seq`.
     stack_seq: u64,
-    /// Iconified clients in the order they were unmapped. `Deiconify` pops the
-    /// newest, so any number of windows can be hidden and restored one by one.
+    /// Iconified clients in the order they were unmapped. `Deiconify` restores
+    /// the newest hidden client belonging to the selected monitor's tag set, so
+    /// any number of windows can be hidden and restored one by one without
+    /// leaving the current workspace.
     iconified_stack: Vec<Window>,
     /// The WM's view of each managed client's X map state, including unmap
     /// events we still owe from our own UnmapWindow requests. Those events are
@@ -825,8 +827,9 @@ pub struct Wm {
     /// Monotonic version handed to decoded icons, used in draw keys and caches.
     icon_seq: Cell<u64>,
     /// Last geometry sent to each managed window, so unchanged layouts cost no
-    /// configure requests. The last field is the border width.
-    geom_cache: RefCell<HashMap<Window, (i32, i32, u32, u32, u32)>>,
+    /// configure requests. The last field is the border width, or `None` for
+    /// InputOnly windows where the border field must be omitted.
+    geom_cache: RefCell<HashMap<Window, (i32, i32, u32, u32, Option<u32>)>>,
     /// Resize zones owned by this WM. Only newly exposed zones need mapping.
     mapped_zones: RefCell<HashSet<Window>>,
     status: crate::status::StatusSampler,
@@ -3034,7 +3037,9 @@ impl Wm {
 
     /// Configures `win` only when its geometry actually changes. This keeps the
     /// per-tick bar layout work from generating X requests and damage. Returns
-    /// whether a configure request was sent.
+    /// whether a configure request was sent. `border` is `None` for InputOnly
+    /// windows: X rejects a border-width field on them with BadMatch, even when
+    /// the value is zero, so the field has to be omitted from the request.
     fn configure_cached(
         &self,
         win: Window,
@@ -3042,28 +3047,28 @@ impl Wm {
         y: i32,
         w: i32,
         h: i32,
-        border: u32,
+        border: Option<u32>,
     ) -> Result<bool> {
         let (w, h) = (w.max(1) as u32, h.max(1) as u32);
         let key = (x, y, w, h, border);
         if self.geom_cache.borrow().get(&win) == Some(&key) {
             return Ok(false);
         }
-        self.conn.configure_window(
-            win,
-            &ConfigureWindowAux::new()
-                .x(x)
-                .y(y)
-                .width(w)
-                .height(h)
-                .border_width(border),
-        )?;
+        let mut aux = ConfigureWindowAux::new()
+            .x(x)
+            .y(y)
+            .width(w)
+            .height(h);
+        if let Some(border) = border {
+            aux = aux.border_width(border);
+        }
+        self.conn.configure_window(win, &aux)?;
         self.geom_cache.borrow_mut().insert(win, key);
         Ok(true)
     }
 
     fn place_cached(&self, win: Window, x: i32, y: i32, w: i32, h: i32) -> Result {
-        self.configure_cached(win, x, y, w, h, 0)?;
+        self.configure_cached(win, x, y, w, h, Some(0))?;
         Ok(())
     }
 
@@ -3116,7 +3121,7 @@ impl Wm {
             rect.y,
             inner_w as i32,
             inner_h as i32,
-            border as u32,
+            Some(border as u32),
         )?;
         if changed {
             self.send_configure(c.win, rect, inner_w, inner_h, border as u32)?;
@@ -4185,19 +4190,24 @@ impl Wm {
         self.arrange()
     }
 
-    /// Super+Shift+H: restore the most recently iconified client, regardless of
-    /// which window is focused now. Stale stack entries are skipped so repeated
-    /// presses restore every window that was hidden, newest first.
+    /// Super+Shift+H: restore the most recently iconified client on the current
+    /// monitor's tag set. Hidden clients on other workspaces are left on the
+    /// stack; pressing the key here must not jump to their tag or monitor.
     fn deiconify(&mut self) -> Result {
-        while let Some(win) = self.iconified_stack.pop() {
-            if self
-                .client_index_of(win)
-                .is_some_and(|idx| self.clients[idx].hidden)
-            {
-                return self.restore_client(win);
-            }
-        }
-        Ok(())
+        let mi = self.selmon;
+        let tags = self.tags_of(mi);
+        let Some(pos) = self.iconified_stack.iter().rposition(|&win| {
+            self.client_index_of(win).is_some_and(|idx| {
+                let c = &self.clients[idx];
+                c.hidden && c.mon == mi && c.tags & tags != 0
+            })
+        }) else {
+            return Ok(());
+        };
+        let win = self.iconified_stack.remove(pos);
+        self.set_hidden(win, false)?;
+        self.monitors[mi].sel = Some(win);
+        self.arrange()
     }
 
     fn apply_layout(&mut self) -> Result {
@@ -4341,12 +4351,35 @@ impl Wm {
     }
 
     /// Puts the hover zones of `win` over its outer box `r`, each directly above
-    /// the window so that other windows still stack over it correctly.
+    /// the window so that other windows still stack over it correctly. A
+    /// fullscreen window has no frame to grab, so its zones are unmapped
+    /// instead of covering the screen edge and swallowing the app's clicks.
     fn place_edge_zones(&self, zones: [Window; 8], win: Window, r: Rect, restack: bool) -> Result {
-        let rects = tree::edge_zones(r, config::RESIZE_EDGE_PX);
         let mut mapped = self.mapped_zones.borrow_mut();
-        for (zone, z) in zones.iter().zip(rects) {
-            let changed = self.configure_cached(*zone, z.x, z.y, z.w as i32, z.h as i32, 0)?;
+        if self
+            .client_index_of(win)
+            .is_some_and(|idx| self.clients[idx].fullscreen)
+        {
+            for zone in zones {
+                if mapped.remove(&zone) {
+                    self.conn.unmap_window(zone)?;
+                }
+                self.geom_cache.borrow_mut().remove(&zone);
+            }
+            return Ok(());
+        }
+        let rects = tree::edge_zones(
+            r,
+            config::RESIZE_OUTER_PX,
+            config::RESIZE_INNER_PX,
+            config::RESIZE_CORNER_PX,
+        );
+        let thickness = (config::RESIZE_INNER_PX + config::RESIZE_OUTER_PX).max(1) as u32;
+        for (i, (zone, z)) in zones.iter().zip(rects).enumerate() {
+            let changed = self.configure_cached(*zone, z.x, z.y, z.w as i32, z.h as i32, None)?;
+            if changed && i >= 4 {
+                self.shape_corner_zone(*zone, z, thickness, i - 4);
+            }
             if changed || restack || !mapped.contains(zone) {
                 self.conn.configure_window(
                     *zone,
@@ -4361,6 +4394,36 @@ impl Wm {
             }
         }
         Ok(())
+    }
+
+    /// Cuts the inner corner off a corner hover box along the diagonal joining
+    /// its two side zones. The whole remainder out to the physical corner stays
+    /// hoverable, so the two-axis resize works on the corner itself and gives a
+    /// large grip instead of a tiny corner hit target.
+    fn shape_corner_zone(&self, zone: Window, z: Rect, thickness: u32, corner: usize) {
+        let rows = tree::corner_zone_rows(z.w, z.h, thickness, corner);
+        let rects: Vec<Rectangle> = rows
+            .iter()
+            .map(|r| Rectangle {
+                x: r.x as i16,
+                y: r.y as i16,
+                width: r.w as u16,
+                height: r.h as u16,
+            })
+            .collect();
+        // The shape extension is optional; without it the corner stays square
+        // and resize still works, so a failure here is not fatal.
+        if let Ok(cookie) = self.conn.shape_rectangles(
+            SO::SET,
+            SK::INPUT,
+            ClipOrdering::UNSORTED,
+            zone,
+            0,
+            0,
+            &rects,
+        ) {
+            let _ = cookie.check();
+        }
     }
 
     /// Reconcile `mi`'s tiling tree with the current client list. A leaf can go
@@ -4553,6 +4616,7 @@ impl Wm {
                 WindowClass::INPUT_ONLY,
                 x11rb::COPY_FROM_PARENT,
                 &CreateWindowAux::new()
+                    .override_redirect(1)
                     .event_mask(EventMask::BUTTON_PRESS)
                     .cursor(self.resize_cursor(Some(tree::ZONE_EDGES[i]))),
             )?;

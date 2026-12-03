@@ -72,9 +72,17 @@ pub const GAPPOV: i32 = 14;
 
 /// config.def.h `borderpx`: border width of windows and the bar.
 pub const BORDERPX: i32 = 2;
-/// Width of the band along each window edge where hovering shows a resize
-/// cursor and a plain left click starts a resize.
-pub const RESIZE_EDGE_PX: i32 = 2;
+/// Pixels outside a window's frame that belong to its resize border (in the
+/// gap). Together with the inner half this gives a Windows-style grab area.
+pub const RESIZE_OUTER_PX: i32 = 2;
+/// Pixels inside a window's frame that belong to its resize border, covering
+/// the painted border. Hovering here shows a resize cursor and a plain left
+/// click starts a resize.
+pub const RESIZE_INNER_PX: i32 = 2;
+/// How far from each physical corner the diagonal two-axis resize band starts.
+/// The corner is cut before the corner point, so the diagonal grip is long
+/// enough to hover instead of requiring a hit on the tiny corner itself.
+pub const RESIZE_CORNER_PX: i32 = 24;
 
 /// Hyprland `dwindle:split_width_multiplier`: a tile splits left/right when its
 /// width is greater than its height times this value. The default is 1.0.
