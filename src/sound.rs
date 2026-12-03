@@ -145,17 +145,11 @@ fn run(level: Level, commands: pw::channel::Receiver<bool>) -> Result<(), Box<dy
                 return;
             }
 
-            let mut sum = 0.0f32;
-            let mut peak = 0.0f32;
-            for bytes in
-                samples[..count * mem::size_of::<f32>()].chunks_exact(mem::size_of::<f32>())
-            {
-                let sample = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                sum += sample * sample;
-                peak = peak.max(sample.abs());
-            }
-
-            let rms = (sum / count as f32).sqrt();
+            // Fast path: decode/compute directly from F32LE bytes with SIMD,
+            // no temporary Vec allocation in the RT callback. Precision is
+            // intentionally relaxed for speed (vector accumulation/FMA).
+            let bytes = &samples[..count * mem::size_of::<f32>()];
+            let (rms, peak) = crate::simd::rms_peak_f32le_bytes(bytes, count);
             state.level.rms.store(rms.to_bits(), Ordering::Relaxed);
             state.level.peak.store(peak.to_bits(), Ordering::Relaxed);
         })

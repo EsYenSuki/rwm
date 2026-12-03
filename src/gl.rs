@@ -1209,12 +1209,8 @@ impl ReadbackTarget {
                 if little_endian {
                     dst_row.copy_from_slice(&src_row[..(w * 4) as usize]);
                 } else {
-                    for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
-                        d[0] = s[3];
-                        d[1] = s[2];
-                        d[2] = s[1];
-                        d[3] = s[0];
-                    }
+                    // SIMD-dispatched byte swap; bit-exact.
+                    crate::simd::swap_bgra_to_argb_row(&src_row[..(w * 4) as usize], dst_row);
                 }
             }
 

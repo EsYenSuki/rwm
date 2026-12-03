@@ -828,16 +828,16 @@ fn atomic_write(path: &Path, contents: &[u8]) -> Result {
 }
 
 /// Premultiply an unpacked RGBA sample into the `0xAARRGGBB` form XRender uses.
+/// Integer/pixel path is bit-exact with the scalar formula.
 fn pack_premultiplied(r: u8, g: u8, b: u8, a: u8) -> u32 {
-    let a16 = a as u32;
-    let r = (r as u32 * a16 + 127) / 255;
-    let g = (g as u32 * a16 + 127) / 255;
-    let b = (b as u32 * a16 + 127) / 255;
-    (a16 << 24) | (r << 16) | (g << 8) | b
+    crate::simd::pack_premultiplied(r, g, b, a)
 }
 
 /// Coverage of a rounded rectangle, using the standard signed-distance form.
+/// Float math; SIMD dispatch may use target-featured code paths but keeps the
+/// same formula. See crate::simd for float behavior notes.
 pub(crate) fn rounded_coverage(x: f64, y: f64, w: f64, h: f64, r: f64) -> f64 {
+    // Keep a local scalar formula for callers/tests that need this exact fn.
     if w <= 0.0 || h <= 0.0 {
         return 0.0;
     }
@@ -853,57 +853,11 @@ pub(crate) fn rounded_coverage(x: f64, y: f64, w: f64, h: f64, r: f64) -> f64 {
 }
 
 fn rounded_rect_pixels(w: u32, h: u32, radius: i32, r: u8, g: u8, b: u8, a: u8) -> Vec<u32> {
-    let mut pixels = vec![0u32; (w * h) as usize];
-    for y in 0..h as i32 {
-        for x in 0..w as i32 {
-            let coverage = rounded_coverage(x as f64, y as f64, w as f64, h as f64, radius as f64);
-            if coverage <= 0.0 {
-                continue;
-            }
-            let alpha = ((a as f64 * coverage) + 0.5) as u8;
-            pixels[(y as usize * w as usize) + x as usize] = pack_premultiplied(r, g, b, alpha);
-        }
-    }
-    pixels
+    crate::simd::rounded_rect_pixels(w, h, radius, r, g, b, a)
 }
 
 fn rounded_border_pixels(w: u32, h: u32, radius: i32, thickness: i32, argb: u32) -> Vec<u32> {
-    let mut pixels = vec![0u32; (w * h) as usize];
-    let thickness = thickness.max(1);
-    let a = (argb >> 24) as u8;
-    let unpremultiply = |shift: u32| {
-        if a == 0 {
-            0
-        } else {
-            ((((argb >> shift) & 0xff) * 255 + a as u32 / 2) / a as u32).min(255) as u8
-        }
-    };
-    let (r, g, b) = (unpremultiply(16), unpremultiply(8), unpremultiply(0));
-    let inner_w = (w as i32 - 2 * thickness).max(0) as f64;
-    let inner_h = (h as i32 - 2 * thickness).max(0) as f64;
-    let inner_radius = (radius - thickness).max(0) as f64;
-    for y in 0..h as i32 {
-        for x in 0..w as i32 {
-            let outer = rounded_coverage(x as f64, y as f64, w as f64, h as f64, radius as f64);
-            let inner = if inner_w > 0.0 && inner_h > 0.0 {
-                rounded_coverage(
-                    (x - thickness) as f64,
-                    (y - thickness) as f64,
-                    inner_w,
-                    inner_h,
-                    inner_radius,
-                )
-            } else {
-                0.0
-            };
-            let coverage = (outer - inner).clamp(0.0, 1.0);
-            if coverage > 0.0 {
-                let alpha = ((a as f64 * coverage) + 0.5) as u8;
-                pixels[y as usize * w as usize + x as usize] = pack_premultiplied(r, g, b, alpha);
-            }
-        }
-    }
-    pixels
+    crate::simd::rounded_border_pixels(w, h, radius, thickness, argb)
 }
 
 fn image_pixels(png: &[u8], w: u32, h: u32, radius: i32) -> Option<Vec<u32>> {
@@ -926,85 +880,28 @@ fn image_pixels(png: &[u8], w: u32, h: u32, radius: i32) -> Option<Vec<u32>> {
     let crop_y = scaled_h.saturating_sub(crop_h) / 2;
     let cropped = image::imageops::crop_imm(&resized, crop_x, crop_y, crop_w, crop_h).to_image();
 
-    let mut pixels = vec![0u32; (w * h) as usize];
     let offset_x = ((w - crop_w) / 2) as i32;
     let offset_y = ((h - crop_h) / 2) as i32;
-    for (i, pixel) in cropped.as_raw().chunks_exact(4).enumerate() {
-        let cx = (i % crop_w as usize) as i32;
-        let cy = (i / crop_w as usize) as i32;
-        let x = cx + offset_x;
-        let y_pos = cy + offset_y;
-        let coverage = rounded_coverage(x as f64, y_pos as f64, w as f64, h as f64, radius as f64);
-        let alpha = ((pixel[3] as f64 * coverage) + 0.5) as u8;
-        pixels[y_pos as usize * w as usize + x as usize] =
-            pack_premultiplied(pixel[0], pixel[1], pixel[2], alpha);
-    }
+    // SIMD-dispatched conversion; integer pack is bit-exact, coverage uses
+    // the same f64 formula as scalar (see crate::simd notes).
+    let pixels = crate::simd::image_rgba_to_premul_argb_rounded(
+        cropped.as_raw(),
+        crop_w,
+        crop_h,
+        w,
+        h,
+        offset_x,
+        offset_y,
+        radius,
+    );
     Some(pixels)
 }
 
 fn soften_argb(pixels: &[u32], w: u32, h: u32, blur: f32, alpha: f32) -> Vec<u32> {
-    let w = w as usize;
-    let h = h as usize;
-    if w == 0 || h == 0 {
-        return Vec::new();
-    }
-    let radius = (blur * 1.5).round().clamp(0.0, 4.0) as isize;
-    let mut softened = pixels.to_vec();
-    if radius > 0 {
-        let mut horizontal = vec![0u32; pixels.len()];
-        let channels = [24, 16, 8, 0];
-        for y in 0..h {
-            for x in 0..w {
-                let start = (x as isize - radius).max(0) as usize;
-                let end = (x as isize + radius).min(w as isize - 1) as usize;
-                let count = (end - start + 1) as u32;
-                let mut sums = [0u32; 4];
-                for sx in start..=end {
-                    let pixel = pixels[y * w + sx];
-                    for (sum, shift) in sums.iter_mut().zip(channels) {
-                        *sum += (pixel >> shift) & 0xff;
-                    }
-                }
-                horizontal[y * w + x] = channels
-                    .iter()
-                    .zip(sums)
-                    .fold(0u32, |pixel, (shift, sum)| pixel | ((sum / count) << shift));
-            }
-        }
-        for y in 0..h {
-            for x in 0..w {
-                let start = (y as isize - radius).max(0) as usize;
-                let end = (y as isize + radius).min(h as isize - 1) as usize;
-                let count = (end - start + 1) as u32;
-                let mut sums = [0u32; 4];
-                for sy in start..=end {
-                    let pixel = horizontal[sy * w + x];
-                    for (sum, shift) in sums.iter_mut().zip(channels) {
-                        *sum += (pixel >> shift) & 0xff;
-                    }
-                }
-                softened[y * w + x] = channels
-                    .iter()
-                    .zip(sums)
-                    .fold(0u32, |pixel, (shift, sum)| pixel | ((sum / count) << shift));
-            }
-        }
-    }
-    if alpha >= 0.999 {
-        return softened;
-    }
-    let alpha = alpha.clamp(0.0, 1.0);
-    softened
-        .into_iter()
-        .map(|pixel| {
-            let mut scaled = 0;
-            for shift in [24, 16, 8, 0] {
-                let channel = ((pixel >> shift) & 0xff) as f32;
-                scaled |= ((channel * alpha).round() as u32) << shift;
-            }
-            scaled
-        })
-        .collect()
+    // SIMD-dispatched (AVX2/AVX-512) with scalar fallback. Integer blur/sums
+    // are bit-exact with the scalar reference; alpha scaling uses the same
+    // per-channel round() semantics.
+    crate::simd::soften_argb(pixels, w, h, blur, alpha)
 }
 
 fn normalize_image(bytes: Vec<u8>, target: Atom, atoms: Atoms) -> Option<(Vec<u8>, u32, u32)> {

@@ -12,6 +12,7 @@ mod icon;
 mod keys;
 mod mpris;
 mod notification;
+mod simd;
 mod sound;
 mod status;
 mod text;

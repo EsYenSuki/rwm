@@ -79,16 +79,9 @@ pub fn client_icon(data: &[u32], target: u32, id: u64) -> Option<ClientIcon> {
     } else {
         image::imageops::resize(&source, dw as u32, dh as u32, FilterType::Lanczos3)
     };
-    let argb = scaled
-        .pixels()
-        .map(|p| {
-            let a = p.0[3] as u32;
-            let r = p.0[0] as u32 * a / 255;
-            let g = p.0[1] as u32 * a / 255;
-            let b = p.0[2] as u32 * a / 255;
-            a << 24 | r << 16 | g << 8 | b
-        })
-        .collect();
+    let mut argb = vec![0u32; (dw * dh) as usize];
+    // SIMD-dispatched premultiply: bit-exact with truncating integer formula.
+    crate::simd::premultiply_rgba_to_argb_trunc(scaled.as_raw(), &mut argb);
 
     Some(ClientIcon {
         id,
