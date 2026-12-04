@@ -1682,16 +1682,10 @@ impl NotificationManager {
         true
     }
 
-    pub fn clock_hit(&self, x: i32, width: i32, window_width: i32) -> bool {
-        let width = if width <= 0 || width >= window_width {
-            window_width
-        } else {
-            width
-        };
+    pub fn clock_hit(&self, x: i32, left: i32, width: i32) -> bool {
         if width <= 0 {
             return true;
         }
-        let left = (window_width - width) / 2;
         x >= left && x < left + width
     }
 

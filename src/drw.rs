@@ -227,6 +227,15 @@ impl Drw {
         self.dpy
     }
 
+    /// Wait until the X server has processed everything queued on this
+    /// connection. Needed before reusing a drawable that an EGL surface writes
+    /// to directly, because those writes bypass the Xlib request stream.
+    pub fn sync(&self) {
+        unsafe {
+            xlib::XSync(self.dpy, xlib::False);
+        }
+    }
+
     pub fn screen(&self) -> c_int {
         self.screen
     }
@@ -1410,14 +1419,38 @@ impl Drw {
         self.battery_label(m, label_x, by, bh, &label, bg);
     }
 
-    /// The center clock, anchored in the middle of the window like dwm. The
-    /// text is rasterized once per text and focus state; a width step only
-    /// composites the cached picture at its new offset.
-    pub fn clock(&mut self, m: &Metrics, w: i32, clock: &str, focused: bool) {
+    /// The animated center visualizer's chrome: border and background only.
+    /// The clock text is drawn into a separate window on top of it.
+    pub fn clock_bar(&mut self, w: i32, focused: bool) {
+        let bh = self.h as i32;
+        let bh_n = bh - BORDERPX * 2;
+        let scheme = if focused {
+            scheme_title()
+        } else {
+            scheme_norm()
+        };
+        self.rect(0, 0, w, bh, col(CLRBORDER));
+        self.rect(0, BORDERPX, w, bh_n, scheme.bg);
+    }
+
+    /// The opaque fallback for the fixed text clock, used when the server has
+    /// no ARGB visual. The window sits on top of the wider visualizer; at any
+    /// edge that continues into the visualizer the divider is painted with the
+    /// bar colour so the two windows read as one continuous bar instead of two
+    /// boxes. With an ARGB visual `clock_text_overlay` is used instead.
+    pub fn clock_text(
+        &mut self,
+        m: &Metrics,
+        w: i32,
+        clock: &str,
+        focused: bool,
+        edge_left: bool,
+        edge_right: bool,
+    ) {
         let bh = self.h as i32;
         let bh_n = bh - BORDERPX * 2;
         let tcw = m.text_width(clock) + 2 * CLOCKPAD;
-        let x = if w > tcw { (w - tcw) / 2 } else { 0 };
+        let x = ((w - tcw) / 2).max(0);
         let scheme = if focused {
             scheme_title()
         } else {
@@ -1426,6 +1459,12 @@ impl Drw {
         let (ty, th) = (BORDERPX + VERTPADBAR / 2, bh - VERTPADBAR);
         self.rect(0, 0, w, bh, col(CLRBORDER));
         self.rect(0, BORDERPX, w, bh_n, scheme.bg);
+        if !edge_left {
+            self.rect(0, 0, BORDERPX, bh, scheme.bg);
+        }
+        if !edge_right {
+            self.rect(w - BORDERPX, 0, BORDERPX, bh, scheme.bg);
+        }
         let picture = self.clock_text_picture(m, clock, focused, tcw, th, scheme);
         if picture != 0 {
             self.clear_clip();
@@ -1433,6 +1472,24 @@ impl Drw {
         } else {
             self.text(m, x, ty, tcw, th, CLOCKPAD, clock, scheme);
         }
+    }
+
+    /// The clock text with a fully transparent background, for the
+    /// `dwm-clock-ex` overlay window. Callers must use an ARGB drawing context
+    /// (`Drw::with_visual`); the visualizer window behind supplies the bar
+    /// background and border, so only the glyphs are painted here.
+    pub fn clock_text_overlay(&mut self, m: &Metrics, w: i32, clock: &str, focused: bool) {
+        self.clear();
+        let tcw = m.text_width(clock) + 2 * CLOCKPAD;
+        let x = ((w - tcw) / 2).max(0);
+        let scheme = if focused {
+            scheme_title()
+        } else {
+            scheme_norm()
+        };
+        let (ty, th) = (BORDERPX + VERTPADBAR / 2, self.h as i32 - VERTPADBAR);
+        self.clear_clip();
+        self.text_transparent(m, x, ty, tcw, th, CLOCKPAD, clock, scheme.fg);
     }
 
     /// Returns the cached clock-text picture for this key, rasterizing it first

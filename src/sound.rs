@@ -22,10 +22,21 @@ use spa::utils::SpaTypes;
 use crate::config::{PW_CAPTURE_LATENCY, PW_MONITOR_SINK};
 
 /// Raw RMS for the adaptive gain and raw peak for the punchy envelope, both
-/// `0.0..=1.0` stored as f32 bits. Normalization and mapping happen in the WM.
+/// `0.0..=1.0`. Normalization and mapping happen in the WM.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ChannelLevel {
+    pub rms: f32,
+    pub peak: f32,
+}
+
+/// Per-side levels from the capture stream. The left and right channels are
+/// measured independently so the clock can grow toward the side that is
+/// actually playing instead of always expanding symmetrically.
 pub struct Levels {
-    rms: AtomicU32,
-    peak: AtomicU32,
+    left_rms: AtomicU32,
+    left_peak: AtomicU32,
+    right_rms: AtomicU32,
+    right_peak: AtomicU32,
     /// Set while the bar is hidden behind a fullscreen window. The capture
     /// stream is deactivated, so PipeWire stops delivering buffers at all.
     paused: AtomicBool,
@@ -45,8 +56,10 @@ struct State {
 pub fn start() -> Level {
     let (control, commands) = pw::channel::channel::<bool>();
     let level: Level = Arc::new(Levels {
-        rms: AtomicU32::new(0),
-        peak: AtomicU32::new(0),
+        left_rms: AtomicU32::new(0),
+        left_peak: AtomicU32::new(0),
+        right_rms: AtomicU32::new(0),
+        right_peak: AtomicU32::new(0),
         paused: AtomicBool::new(false),
         control,
     });
@@ -64,12 +77,43 @@ pub fn start() -> Level {
     level
 }
 
-/// Returns `(rms, peak)` from the most recent buffer.
-pub fn read(level: &Level) -> (f32, f32) {
+/// Returns `(left, right)` levels from the most recent buffer.
+pub fn read(level: &Level) -> (ChannelLevel, ChannelLevel) {
     (
-        f32::from_bits(level.rms.load(Ordering::Relaxed)),
-        f32::from_bits(level.peak.load(Ordering::Relaxed)),
+        ChannelLevel {
+            rms: f32::from_bits(level.left_rms.load(Ordering::Relaxed)),
+            peak: f32::from_bits(level.left_peak.load(Ordering::Relaxed)),
+        },
+        ChannelLevel {
+            rms: f32::from_bits(level.right_rms.load(Ordering::Relaxed)),
+            peak: f32::from_bits(level.right_peak.load(Ordering::Relaxed)),
+        },
     )
+}
+
+/// Picks the channels that feed the left and right halves of the visualizer.
+/// Positioned streams use front-left/front-right; unpositioned or mono streams
+/// fall back to the first two interleaved channels (or the single channel for
+/// mono, which drives both sides).
+fn stereo_channels(format: &AudioInfoRaw) -> (usize, usize) {
+    let channels = format.channels() as usize;
+    if channels <= 1 {
+        return (0, 0);
+    }
+    let positions = format.position();
+    if channels > positions.len() {
+        return (0, 1);
+    }
+    let left = positions[..channels]
+        .iter()
+        .position(|&p| p == spa::sys::SPA_AUDIO_CHANNEL_FL);
+    let right = positions[..channels]
+        .iter()
+        .position(|&p| p == spa::sys::SPA_AUDIO_CHANNEL_FR);
+    match (left, right) {
+        (Some(left), Some(right)) => (left, right),
+        _ => (0, 1),
+    }
 }
 
 /// Stops the capture stream while the animated bar is invisible, so PipeWire
@@ -132,7 +176,8 @@ fn run(level: Level, commands: pw::channel::Receiver<bool>) -> Result<(), Box<dy
                 return;
             }
             let datas = buffer.datas_mut();
-            if datas.is_empty() || state.format.channels() == 0 {
+            let channels = state.format.channels() as usize;
+            if datas.is_empty() || channels == 0 {
                 return;
             }
             let data = &mut datas[0];
@@ -141,17 +186,37 @@ fn run(level: Level, commands: pw::channel::Receiver<bool>) -> Result<(), Box<dy
                 return;
             };
             let count = (size / mem::size_of::<f32>()).min(samples.len() / mem::size_of::<f32>());
-            if count == 0 {
+            let frames = count / channels;
+            if frames == 0 {
                 return;
             }
 
-            // Fast path: decode/compute directly from F32LE bytes with SIMD,
-            // no temporary Vec allocation in the RT callback. Precision is
-            // intentionally relaxed for speed (vector accumulation/FMA).
-            let bytes = &samples[..count * mem::size_of::<f32>()];
-            let (rms, peak) = crate::simd::rms_peak_f32le_bytes(bytes, count);
-            state.level.rms.store(rms.to_bits(), Ordering::Relaxed);
-            state.level.peak.store(peak.to_bits(), Ordering::Relaxed);
+            // Compute directly from the interleaved F32LE bytes, with no
+            // temporary Vec allocation in the RT callback. Each side is
+            // measured separately so a right-only source cannot grow the left
+            // padding (and vice versa).
+            let bytes = &samples[..frames * channels * mem::size_of::<f32>()];
+            let (left_ch, right_ch) = stereo_channels(&state.format);
+            let (left_rms, left_peak) =
+                crate::simd::rms_peak_f32le_channel(bytes, frames, channels, left_ch);
+            let (right_rms, right_peak) =
+                crate::simd::rms_peak_f32le_channel(bytes, frames, channels, right_ch);
+            state
+                .level
+                .left_rms
+                .store(left_rms.to_bits(), Ordering::Relaxed);
+            state
+                .level
+                .left_peak
+                .store(left_peak.to_bits(), Ordering::Relaxed);
+            state
+                .level
+                .right_rms
+                .store(right_rms.to_bits(), Ordering::Relaxed);
+            state
+                .level
+                .right_peak
+                .store(right_peak.to_bits(), Ordering::Relaxed);
         })
         .register()?;
 
@@ -178,4 +243,35 @@ fn run(level: Level, commands: pw::channel::Receiver<bool>) -> Result<(), Box<dy
 
     mainloop.run();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mono_drives_both_sides() {
+        let mut format = AudioInfoRaw::default();
+        format.set_channels(1);
+        assert_eq!(stereo_channels(&format), (0, 0));
+    }
+
+    #[test]
+    fn unpositioned_stereo_uses_the_first_two_channels() {
+        let mut format = AudioInfoRaw::default();
+        format.set_channels(2);
+        assert_eq!(stereo_channels(&format), (0, 1));
+    }
+
+    #[test]
+    fn positioned_surround_uses_front_left_and_front_right() {
+        let mut format = AudioInfoRaw::default();
+        format.set_channels(6);
+        let mut positions = format.position();
+        positions[0] = spa::sys::SPA_AUDIO_CHANNEL_FC;
+        positions[1] = spa::sys::SPA_AUDIO_CHANNEL_FL;
+        positions[2] = spa::sys::SPA_AUDIO_CHANNEL_FR;
+        format.set_position(positions);
+        assert_eq!(stereo_channels(&format), (1, 2));
+    }
 }

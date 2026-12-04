@@ -76,6 +76,43 @@ pub fn rms_peak_f32le_bytes(bytes: &[u8], count: usize) -> (f32, f32) {
     }
 }
 
+/// Compute RMS and absolute peak of one channel in an interleaved F32LE buffer.
+/// The stride is the frame size, so this handles stereo without deinterleaving
+/// the whole buffer. The strided path stays scalar: a gather would read the
+/// same bytes anyway and is slower than a linear walk on these small buffers.
+pub fn rms_peak_f32le_channel(
+    bytes: &[u8],
+    frames: usize,
+    channels: usize,
+    channel: usize,
+) -> (f32, f32) {
+    if frames == 0 || channels == 0 || channel >= channels || bytes.len() < frames * channels * 4 {
+        return (0.0, 0.0);
+    }
+    // SAFETY: the length check above covers every sample this reads.
+    unsafe { rms_peak_f32le_channel_scalar(bytes.as_ptr(), frames, channels, channel) }
+}
+
+#[inline(always)]
+unsafe fn rms_peak_f32le_channel_scalar(
+    ptr: *const u8,
+    frames: usize,
+    channels: usize,
+    channel: usize,
+) -> (f32, f32) {
+    let mut sum = 0.0f32;
+    let mut peak = 0.0f32;
+    let stride = channels * 4;
+    let mut ptr = unsafe { ptr.add(channel * 4) };
+    for _ in 0..frames {
+        let s = unsafe { (ptr as *const f32).read_unaligned() };
+        sum += s * s;
+        peak = peak.max(s.abs());
+        ptr = unsafe { ptr.add(stride) };
+    }
+    ((sum / frames as f32).sqrt(), peak)
+}
+
 #[inline(always)]
 unsafe fn rms_peak_f32le_bytes_scalar(ptr: *const u8, count: usize) -> (f32, f32) {
     let mut sum = 0.0f32;
@@ -1050,6 +1087,26 @@ mod tests_kernels {
         let (rms_s, peak_s) = rms_peak_f32_scalar(&samples);
         assert!((rms - rms_s).abs() < 1e-5, "rms {rms} vs {rms_s}");
         assert!((peak - peak_s).abs() < 1e-6, "peak {peak} vs {peak_s}");
+    }
+
+    #[test]
+    fn rms_peak_channel_reads_each_interleaved_side() {
+        // Four stereo frames: left is a constant 0.5, right is silent.
+        let mut bytes = Vec::new();
+        for _ in 0..4 {
+            bytes.extend_from_slice(&0.5f32.to_le_bytes());
+            bytes.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        let (left_rms, left_peak) = rms_peak_f32le_channel(&bytes, 4, 2, 0);
+        let (right_rms, right_peak) = rms_peak_f32le_channel(&bytes, 4, 2, 1);
+        assert!((left_rms - 0.5).abs() < 1e-6);
+        assert!((left_peak - 0.5).abs() < 1e-6);
+        assert_eq!(right_rms, 0.0);
+        assert_eq!(right_peak, 0.0);
+
+        // Out-of-range channels and short buffers are safe and silent.
+        assert_eq!(rms_peak_f32le_channel(&bytes, 4, 2, 2), (0.0, 0.0));
+        assert_eq!(rms_peak_f32le_channel(&bytes, 8, 2, 0), (0.0, 0.0));
     }
 
     #[test]

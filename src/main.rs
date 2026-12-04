@@ -1,5 +1,6 @@
 mod bar;
 mod clipboard;
+mod clock;
 mod config;
 mod drw;
 mod egl;

@@ -46,6 +46,7 @@ use crate::bar::{
     LAYOUT_SYMBOL, Metrics, SYSTRAY_SPACING, TAG_LABEL, TAGS, TRAY_ICON_MAX, TRAY_ICON_MIN,
     VERTPADBAR,
 };
+use crate::clock::ClockGl;
 use crate::config::{self, BORDERPX, FLOATBAR, TOPBAR, TRAY_MENUS_ABOVE_BAR};
 use crate::drw::Drw;
 use crate::finder::Finder;
@@ -73,6 +74,10 @@ const BAR_TICK: Duration = Duration::from_micros(16_667);
 /// `poll()` has millisecond resolution, so accept a wakeup up to 1 ms early.
 /// Otherwise a 16 ms return skips the next 16.67 ms slot and halves the rate.
 const TICK_GRACE: Duration = Duration::from_millis(1);
+/// The root window does not select pointer motion, so moving over the bare
+/// desktop produces no crossing event. Sample the pointer at this interval so
+/// the clock highlight still follows the mouse between monitors.
+const CLOCK_FOCUS_POLL: Duration = Duration::from_millis(100);
 /// Slow fallback for wakeups that only background threads can cause (PipeWire
 /// levels and MPRIS snapshots). Used when no bar animation is active.
 const IDLE_POLL: Duration = Duration::from_millis(500);
@@ -669,7 +674,12 @@ pub struct Monitor {
     pub barwin: Window,
     pub bartitlewin: Window,
     pub barkbwin: Window,
+    /// The animated visualizer / popup surface. It owns the center input
+    /// region and is painted without the clock text.
     pub barcenterwin: Window,
+    /// `dwm-clock-ex`: the text clock in its own input-transparent window,
+    /// fixed at the clock's base position over the animated center window.
+    pub barclockwin: Window,
     pub barrightwin: Window,
     pub mpris_markerwin: Window,
     pub finder_markerwin: Window,
@@ -703,6 +713,70 @@ fn centered_bar_x(left: i32, right: i32, cw: i32, drawn_w: i32) -> Option<i32> {
         return None;
     }
     Some(left + (right - left) / 2 - drawn_w / 2)
+}
+
+/// `(x, width)` of the animated visualizer window. The base clock stays
+/// centered in the bar gap; the left extra grows the window leftwards and the
+/// right extra grows it rightwards. The fixed text clock is a separate window
+/// at `base`, so it stays on the gap center while the visualizer grows
+/// asymmetrically around it.
+fn clock_bar_rect(
+    left: i32,
+    right: i32,
+    cw: i32,
+    extra_left: i32,
+    extra_right: i32,
+) -> Option<(i32, i32)> {
+    let extra_left = extra_left.max(0);
+    let extra_right = extra_right.max(0);
+    let base = centered_bar_x(left, right, cw, cw)?;
+    Some((base - extra_left, cw + extra_left + extra_right))
+}
+
+/// Cache key for pixels drawn into a bar window. `edge_left`/`edge_right` are
+/// only meaningful for the text clock window: they decide whether its vertical
+/// border continues into the visualizer or must be suppressed to keep the bar
+/// looking continuous.
+#[derive(Clone, PartialEq, Eq)]
+struct ClockDrawn {
+    x: i32,
+    y: i32,
+    w: i32,
+    text: String,
+    focused: bool,
+    edge_left: bool,
+    edge_right: bool,
+    /// Animation frame when the text is rolling. A static frame uses `None`,
+    /// so an unchanged clock never repaints after the 180 ms transition ends.
+    roll: Option<u32>,
+}
+
+/// Per-character clock text transition. `from` is only used to draw the
+/// outgoing glyph; the incoming string stays in `Wm::clock`, so the fixed
+/// window width and hit region come from the new time for the whole roll.
+struct ClockTextRoll {
+    from: String,
+    started: Instant,
+}
+
+impl ClockTextRoll {
+    /// Cubic ease-out, matching the clipboard's scroll settle. The glyphs
+    /// themselves are aligned to whole pixels by the renderer, which keeps the
+    /// texture cache small while the movement stays smooth.
+    fn progress(&self, now: Instant) -> f32 {
+        let t = now.duration_since(self.started).as_secs_f32()
+            / (config::CLOCK_TEXT_ROLL_MS as f32 / 1000.0);
+        let t = t.clamp(0.0, 1.0);
+        1.0 - (1.0 - t).powi(3)
+    }
+
+    fn frame(&self, now: Instant) -> u32 {
+        (self.progress(now) * 255.0).round() as u32
+    }
+
+    fn done(&self, now: Instant) -> bool {
+        now.duration_since(self.started) >= Duration::from_millis(config::CLOCK_TEXT_ROLL_MS)
+    }
 }
 
 /// Who owns the shared center window. The WM_CLASS differs for each kind,
@@ -829,8 +903,17 @@ pub struct Wm {
     metrics: Metrics,
     /// Xlib/Xft/XRender drawing, like C dwm's `drw`.
     drw: Drw,
-    /// Last clock window state, so animation only repaints when it changes.
-    clock_drawn: RefCell<HashMap<Window, (i32, i32, i32, String, bool)>>,
+    /// ARGB drawing context for the transparent `dwm-clock-ex` text window.
+    /// `None` when the server has no ARGB visual, in which case the clock
+    /// window falls back to the root-depth opaque drawing path.
+    clock_drw: Option<Drw>,
+    /// OpenGL glyph renderer for the transparent clock text window, reusing the
+    /// same FreeType/HarfBuzz path as Finder and the clipboard. Glyph textures
+    /// and shaper results stay cached between animation frames.
+    clock_gl: Option<ClockGl>,
+    /// Last clock/visualizer window state, so animation only repaints when it
+    /// changes. Shared by the center visualizer and the separate text window.
+    clock_drawn: RefCell<HashMap<Window, ClockDrawn>>,
     visual_id: u32,
     depth: u8,
     /// dwm's `finder_argb_visual`/`finder_argb_depth`/`finder_argb_colormap`:
@@ -845,17 +928,28 @@ pub struct Wm {
     /// an XRender picture for the 32-bit window.
     finder_argb_visual_ptr: *mut xlib::Visual,
     clock: String,
-    /// Shared PipeWire RMS for the animated clock width. It is sampled in the
-    /// main loop instead of a separate fixed-cadence thread, so there is no
-    /// second 60 Hz wakeup just to publish one atomic.
+    /// In-flight per-character roll between the previous and current time.
+    clock_text_roll: Option<ClockTextRoll>,
+    /// Monitor under the pointer, used to light the clock and grow its audio
+    /// meter. Unlike `selmon` this follows the pointer over the bare root
+    /// window too, where the root's event mask deliberately omits motion.
+    clock_focus: usize,
+    /// Last time `clock_focus` was sampled from the real pointer position.
+    clock_focus_last: Instant,
+    /// Shared PipeWire levels for the animated clock width. It is sampled in
+    /// the main loop instead of a separate fixed-cadence thread, so there is no
+    /// second 60 Hz wakeup just to publish a few atomics.
     clock_level: Option<crate::sound::Level>,
-    /// Smoothed adaptive gain applied to the level before the dBFS mapping.
-    clock_gain: f32,
+    /// Smoothed adaptive gain per side, applied before the dBFS mapping.
+    clock_gain_left: f32,
+    clock_gain_right: f32,
     /// Last time the level was sampled, on the shared `BAR_TICK` grid.
     clock_anim_last: Instant,
-    /// dwm's `clockbar_dynw` minus `clockbar_cw`: px the clock bar grows past
-    /// its text width on the selected monitor.
-    clock_extra: i32,
+    /// px the clock bar grows past its text width on the selected monitor.
+    /// The left and right extras are independent, so stereo audio grows the
+    /// window toward the side that is actually playing.
+    clock_extra_left: i32,
+    clock_extra_right: i32,
     /// Freedesktop system tray: selection owner and the docked XEMBED icons.
     tray: crate::tray::Tray,
     /// Windows opened from a tray icon that must stay stacked above the bar.
@@ -1253,6 +1347,7 @@ impl Wm {
                 bartitlewin: 0,
                 barkbwin: 0,
                 barcenterwin: 0,
+                barclockwin: 0,
                 barrightwin: 0,
                 mpris_markerwin: 0,
                 finder_markerwin: 0,
@@ -1304,6 +1399,36 @@ impl Wm {
             };
         let metrics = Metrics::new(dpy, screen)?;
         let drw = Drw::new(dpy, screen, root as x11::xlib::Window)?;
+        // Render the clock text on the ARGB visual so the overlay window can
+        // have no background of its own. With no ARGB visual the clock falls
+        // back to the opaque `Drw::clock_text` path in `draw_clock`.
+        let clock_drw = if finder_argb_visual != 0 && !finder_argb_visual_ptr.is_null() {
+            Drw::with_visual(
+                dpy,
+                screen,
+                root as x11::xlib::Window,
+                finder_argb_visual_ptr,
+                finder_argb_colormap as u64,
+                finder_argb_depth as u32,
+            )
+            .ok()
+        } else {
+            None
+        };
+        // The clock text gets the same optimized GL glyph path as Finder and
+        // the clipboard. Without an ARGB visual the existing Xft/XRender
+        // overlay remains the fallback, so the window still appears.
+        let clock_gl = if clock_drw.is_some() && !finder_argb_visual_ptr.is_null() {
+            match ClockGl::new(dpy, screen, finder_argb_visual_ptr) {
+                Ok(gl) => Some(gl),
+                Err(err) => {
+                    eprintln!("rwm: clock GL text unavailable: {err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut clipboard = crate::clipboard::Clipboard::new(&conn, root)?;
         clipboard.prepare(
             dpy,
@@ -1319,6 +1444,17 @@ impl Wm {
             None
         };
         let monitor_count = monitors.len();
+        // Start the clock highlight on the monitor that actually contains the
+        // pointer instead of always lighting the first one.
+        let pointer = conn.query_pointer(root)?.reply()?;
+        let clock_focus = monitors
+            .iter()
+            .position(|m| {
+                m.rect
+                    .contains(pointer.root_x as i32, pointer.root_y as i32)
+            })
+            .unwrap_or(0)
+            .min(monitor_count.saturating_sub(1));
         // Use the root visual for the tray. An ARGB visual would look nicer,
         // but already-running apps (Discord included) create their icon
         // windows on the 24-bit root visual and XReparentWindow rejects a
@@ -1359,6 +1495,8 @@ impl Wm {
             atoms,
             metrics,
             drw,
+            clock_drw,
+            clock_gl,
             clock_drawn: RefCell::new(HashMap::new()),
             visual_id,
             depth,
@@ -1367,10 +1505,15 @@ impl Wm {
             finder_argb_colormap,
             finder_argb_visual_ptr,
             clock: now_clock(),
+            clock_text_roll: None,
+            clock_focus,
+            clock_focus_last: Instant::now(),
             clock_level,
-            clock_gain: 1.0,
+            clock_gain_left: 1.0,
+            clock_gain_right: 1.0,
             clock_anim_last: Instant::now() - BAR_TICK,
-            clock_extra: 0,
+            clock_extra_left: 0,
+            clock_extra_right: 0,
             tray,
             tray_menus: RefCell::new(Vec::new()),
             popup_windows: RefCell::new(Vec::new()),
@@ -1770,6 +1913,7 @@ impl Wm {
             ours.insert(m.barwin);
             ours.insert(m.bartitlewin);
             ours.insert(m.barcenterwin);
+            ours.insert(m.barclockwin);
             ours.insert(m.barkbwin);
             ours.insert(m.barrightwin);
             ours.insert(m.mpris_markerwin);
@@ -2789,6 +2933,79 @@ impl Wm {
         self.conn.map_window(center)?;
         self.bar_mapped.borrow_mut().insert(center);
 
+        // The clock text is a separate override-redirect window so it is not
+        // painted into the animated center visualizer. It keeps a fixed size
+        // and position on the clock base; an empty input shape lets pointer
+        // events fall through to the center window, which still owns the
+        // notification hover hit region. On an ARGB visual the window has no
+        // background of its own, so the visualizer behind it shows through.
+        let clock_argb = self.finder_argb_visual != 0
+            && !self.finder_argb_visual_ptr.is_null()
+            && self.clock_drw.is_some();
+        let (clock_depth, clock_visual, clock_cmap, clock_bg) = if clock_argb {
+            (
+                self.finder_argb_depth,
+                self.finder_argb_visual,
+                self.finder_argb_colormap,
+                BAR_TRANSPARENT_PIXEL,
+            )
+        } else {
+            (self.depth, self.visual_id, cmap, BAR_BACKGROUND_PIXEL)
+        };
+        let barclockwin = self.conn.generate_id()?;
+        self.conn
+            .create_window(
+                clock_depth,
+                barclockwin,
+                self.root,
+                r.x as i16,
+                r.y as i16,
+                1,
+                bh,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                clock_visual,
+                &CreateWindowAux::new()
+                    .background_pixel(clock_bg)
+                    .border_pixel(0)
+                    .bit_gravity(Gravity::NORTH_WEST)
+                    .colormap(clock_cmap)
+                    .override_redirect(1)
+                    .event_mask(EventMask::EXPOSURE),
+            )?
+            .check()?;
+        if let Ok(cookie) = self.conn.shape_rectangles(
+            SO::SET,
+            SK::INPUT,
+            ClipOrdering::UNSORTED,
+            barclockwin,
+            0,
+            0,
+            &[],
+        ) {
+            let _ = cookie.check();
+        }
+        self.conn
+            .change_property8(
+                PropMode::REPLACE,
+                barclockwin,
+                AtomEnum::WM_NAME,
+                AtomEnum::STRING,
+                b"dwm-clock-ex\0",
+            )?
+            .check()?;
+        self.conn
+            .change_property8(
+                PropMode::REPLACE,
+                barclockwin,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"dwm-clock-ex\0dwm-clock-ex\0",
+            )?
+            .check()?;
+        self.conn.map_window(barclockwin)?;
+        self.bar_mapped.borrow_mut().insert(barclockwin);
+
         let mpris_markerwin = self.conn.generate_id()?;
         self.conn
             .create_window(
@@ -2895,6 +3112,7 @@ impl Wm {
         m.barkbwin = wins[2];
         m.barrightwin = wins[3];
         m.barcenterwin = center;
+        m.barclockwin = barclockwin;
         m.colormap = cmap;
         m.mpris_markerwin = mpris_markerwin;
         m.finder_markerwin = finder_markerwin;
@@ -2916,6 +3134,7 @@ impl Wm {
                 m.barwin,
                 m.bartitlewin,
                 m.barcenterwin,
+                m.barclockwin,
                 m.barkbwin,
                 m.barrightwin,
                 m.mpris_markerwin,
@@ -2939,6 +3158,7 @@ impl Wm {
         m.barwin = 0;
         m.bartitlewin = 0;
         m.barcenterwin = 0;
+        m.barclockwin = 0;
         m.barkbwin = 0;
         m.barrightwin = 0;
         m.mpris_markerwin = 0;
@@ -3038,29 +3258,35 @@ impl Wm {
         }
     }
 
-    /// Width of the center clock window: dwm's `dcw`. Only the selected monitor
-    /// grows, and the layout keeps the fixed `cw`.
-    fn clock_window_width(&self, mi: usize, cw: i32) -> i32 {
-        if mi == self.selmon
-            && (self.finder.is_active()
-                || self.clipboard.is_active()
-                || self.notification.is_center_active())
-        {
-            // The popup geometry is already the full center width; the audio
-            // audio animation is suppressed while an overlay owns this window.
-            cw
-        } else if mi == self.selmon {
-            cw + self.clock_extra
+    /// Whether the audio growth applies to this monitor. Only the monitor
+    /// under the pointer animates, and not while Finder, clipboard or
+    /// notification history owns the center window.
+    fn clock_animated(&self, mi: usize) -> bool {
+        mi == self.clock_focus
+            && !self.finder.is_active()
+            && !self.clipboard.is_active()
+            && !self.notification.is_center_active()
+    }
+
+    fn clock_left_extra(&self, mi: usize) -> i32 {
+        if self.clock_animated(mi) {
+            self.clock_extra_left
         } else {
-            cw
+            0
         }
     }
 
-    /// dwm's center section placement from `resizebarwin()`: the clock window's
-    /// `(x, width)` on monitor `mi`, or `None` when there is no room for it. The
-    /// clock thread moves the window together with its pixels, so it never shows
-    /// a new size with the old text.
-    fn clock_place(&self, mi: usize) -> Option<(i32, i32)> {
+    fn clock_right_extra(&self, mi: usize) -> i32 {
+        if self.clock_animated(mi) {
+            self.clock_extra_right
+        } else {
+            0
+        }
+    }
+
+    /// The gap available to the center section: `(left, right, cw)`, or `None`
+    /// when the title and right bar leave no room for a `BARGAP` on each side.
+    fn clock_gap(&self, mi: usize) -> Option<(i32, i32, i32)> {
         let m = &self.monitors[mi];
         let b = self.barwidths(mi);
         let lx = if FLOATBAR { m.wx + m.gaps.ov } else { m.wx };
@@ -3069,8 +3295,28 @@ impl Wm {
         // rightbar_x() reserves the systray, so the clock follows the right
         // bar left when tray icons appear instead of staying at the old edge.
         let rx = self.rightbar_x(mi);
-        let dcw = self.clock_window_width(mi, b.cw);
-        Some((centered_bar_x(title_right, rx, b.cw, dcw)?, dcw))
+        if rx - title_right < b.cw + 2 * BARGAP {
+            return None;
+        }
+        Some((title_right, rx, b.cw))
+    }
+
+    /// dwm's center section placement from `resizebarwin()`: the animated
+    /// visualizer window's `(x, width)` on monitor `mi`, or `None` when there
+    /// is no room for it. The clock text has its own fixed window below; this
+    /// window only grows on the side that is playing.
+    fn clock_place(&self, mi: usize) -> Option<(i32, i32)> {
+        let (left, right, cw) = self.clock_gap(mi)?;
+        let extra_left = self.clock_left_extra(mi);
+        let extra_right = self.clock_right_extra(mi);
+        clock_bar_rect(left, right, cw, extra_left, extra_right)
+    }
+
+    /// `(x, width)` of the fixed text clock window: the normal clock rectangle,
+    /// centered in the same gap and independent of the visualizer growth.
+    fn clock_text_place(&self, mi: usize) -> Option<(i32, i32)> {
+        let (left, right, cw) = self.clock_gap(mi)?;
+        Some((centered_bar_x(left, right, cw, cw)?, cw))
     }
 
     /// Maps or unmaps a bar window only when its state actually changes. The
@@ -3206,7 +3452,8 @@ impl Wm {
     }
 
     /// dwm's `resizebarwin()`, without the systray, Finder, notification and
-    /// MPRIS sections. The clock window is placed by the clock thread.
+    /// MPRIS sections. Both center windows are placed by the clock thread: the
+    /// visualizer follows the audio growth, the text stays at the base center.
     fn resize_bar_win(&self, mi: usize) -> Result {
         let m = &self.monitors[mi];
         let bh = self.bar_h();
@@ -3220,6 +3467,7 @@ impl Wm {
                 m.barwin,
                 m.bartitlewin,
                 m.barcenterwin,
+                m.barclockwin,
                 m.barkbwin,
                 m.barrightwin,
             ] {
@@ -3278,8 +3526,16 @@ impl Wm {
             }
             self.clock_place(mi).is_some()
         };
+        let mut show_clock_text = false;
+        if !finder_center && !clipboard_center && !notification_center {
+            if let Some((tx, tw)) = self.clock_text_place(mi) {
+                self.place_cached(m.barclockwin, tx, m.by, tw, bh)?;
+                show_clock_text = true;
+            }
+        }
         if self.monitor_fullscreen(mi) {
             show_clock = false;
+            show_clock_text = false;
         }
         self.set_mapped(m.barcenterwin, show_clock)?;
         let was_shown = self.center_shown.borrow()[mi];
@@ -3291,6 +3547,18 @@ impl Wm {
                     self.notification_force.set(true);
                 }
             }
+        }
+        // The text window is hidden while Finder, the clipboard or a
+        // notification owns the center window. When it comes back it is mapped
+        // above the visualizer and forced to repaint its backing pixels.
+        let clock_text_was_shown = self.bar_mapped.borrow().contains(&m.barclockwin);
+        self.set_mapped(m.barclockwin, show_clock_text)?;
+        if show_clock_text && !clock_text_was_shown {
+            self.force_windows.borrow_mut().insert(m.barclockwin);
+            self.conn.configure_window(
+                m.barclockwin,
+                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+            )?;
         }
 
         let right_h = if self.mpris_hovered && mi == self.selmon && self.mpris.present {
@@ -3328,6 +3596,7 @@ impl Wm {
             m.barkbwin,
             m.barrightwin,
             m.barcenterwin,
+            m.barclockwin,
             if mi == self.selmon {
                 self.tray.window
             } else {
@@ -3372,6 +3641,7 @@ impl Wm {
                     m.bartitlewin,
                     m.barkbwin,
                     m.barcenterwin,
+                    m.barclockwin,
                     m.barrightwin,
                     m.mpris_markerwin,
                     m.finder_markerwin,
@@ -3577,6 +3847,7 @@ impl Wm {
             bartitlewin: 0,
             barkbwin: 0,
             barcenterwin: 0,
+            barclockwin: 0,
             barrightwin: 0,
             mpris_markerwin: 0,
             finder_markerwin: 0,
@@ -3666,9 +3937,12 @@ impl Wm {
 
         // Clamp and follow the pointer to a valid monitor after reconfiguration.
         let pointer = self.conn.query_pointer(self.root)?.reply()?;
-        self.selmon = self
+        let pointer_mon = self
             .monitor_at(pointer.root_x as i32, pointer.root_y as i32)
             .min(self.monitors.len().saturating_sub(1));
+        self.selmon = pointer_mon;
+        self.clock_focus = pointer_mon;
+        self.clock_focus_last = Instant::now();
         for mi in 0..self.monitors.len() {
             self.ensure_sel(mi);
         }
@@ -3744,6 +4018,11 @@ impl Wm {
     /// the previous monitor no longer stays focused.
     fn activate_monitor_at(&mut self, x: i32, y: i32) -> Result {
         let mi = self.monitor_at(x, y);
+        if self.clock_focus != mi {
+            self.clock_focus = mi;
+            self.clock_focus_last = Instant::now();
+            self.bar_dirty = true;
+        }
         if mi == self.selmon {
             return Ok(());
         }
@@ -3752,6 +4031,33 @@ impl Wm {
         self.focus()?;
         self.bar_dirty = true;
         Ok(())
+    }
+
+    /// Samples the real pointer position so the clock highlight follows the
+    /// mouse even while it is over the bare root window. Pointer crossings on
+    /// bar/client windows already update it immediately; this catches the
+    /// desktop case, where the root deliberately selects no motion events.
+    /// `force` bypasses the throttle while the bar is suspended, where refresh
+    /// only runs every few hundred milliseconds anyway.
+    /// Returns true when the focus moved to another monitor.
+    fn update_clock_focus(&mut self, force: bool) -> Result<bool> {
+        let now = Instant::now();
+        if !force && now.duration_since(self.clock_focus_last) < CLOCK_FOCUS_POLL {
+            return Ok(false);
+        }
+        self.clock_focus_last = now;
+        let pointer = self.conn.query_pointer(self.root)?.reply()?;
+        let (x, y) = (pointer.root_x as i32, pointer.root_y as i32);
+        // A pointer in the gap between monitor rectangles keeps the previous
+        // highlight instead of snapping to monitor zero.
+        let Some(mi) = self.monitors.iter().position(|m| m.rect.contains(x, y)) else {
+            return Ok(false);
+        };
+        if mi == self.clock_focus {
+            return Ok(false);
+        }
+        self.clock_focus = mi;
+        Ok(true)
     }
 
     fn update_client_list(&self) -> Result {
@@ -4055,7 +4361,10 @@ impl Wm {
         // legitimate focus owners that do not change the client selection.
         if self.tray.contains(actual)
             || self.monitors.iter().any(|m| {
-                m.barcenterwin == actual || m.finder_markerwin == actual || m.barwin == actual
+                m.barcenterwin == actual
+                    || m.barclockwin == actual
+                    || m.finder_markerwin == actual
+                    || m.barwin == actual
             })
         {
             return Ok(());
@@ -4882,12 +5191,39 @@ impl Wm {
         if now == self.clock {
             return false;
         }
-        self.clock = now;
+        let previous = std::mem::replace(&mut self.clock, now);
+        // Start the per-character roll from the time that was actually on
+        // screen. The GL path animates only digits that differ; the XRender
+        // fallback still swaps the whole string in one frame.
+        self.clock_text_roll = self.clock_gl.as_ref().map(|_| ClockTextRoll {
+            from: previous,
+            started: Instant::now(),
+        });
         true
     }
 
-    /// Maps a normalized level to the one-bar dBFS meter. `CLOCK_METER_MIN_DB`
-    /// is 0 px and full scale is `CLOCK_ANIM_EXTRA` px.
+    /// Advance the clock text roll. Returns true while a frame must be drawn,
+    /// including the final frame that replaces the animation with static text.
+    fn update_clock_text_roll(&mut self) -> bool {
+        let Some(roll) = self.clock_text_roll.as_ref() else {
+            return false;
+        };
+        if roll.done(Instant::now()) {
+            self.clock_text_roll = None;
+        }
+        true
+    }
+
+    fn clock_text_roll_active(&self) -> bool {
+        self.clock_gl.is_some()
+            && self
+                .clock_text_roll
+                .as_ref()
+                .is_some_and(|roll| !roll.done(Instant::now()))
+    }
+
+    /// Maps one side's normalized level to its dBFS meter. `CLOCK_METER_MIN_DB`
+    /// is 0 px and full scale is `CLOCK_ANIM_EXTRA` px for that side.
     fn clock_extra_from_rms(normalized_rms: f32) -> i32 {
         let db = if normalized_rms > 1e-8 {
             20.0 * normalized_rms.log10()
@@ -4922,9 +5258,10 @@ impl Wm {
         (current + (target - current) * alpha).exp()
     }
 
-    /// Samples the PipeWire RMS/peak on the shared `BAR_TICK` grid. The RMS
-    /// drives the adaptive gain (normalization); the normalized peak goes
-    /// straight to the meter. Returns true when the quantized width changed.
+    /// Samples the PipeWire levels on the shared `BAR_TICK` grid. Each side's
+    /// RMS drives its own adaptive gain (the same normalization algorithm);
+    /// the normalized peak goes straight to that side of the meter. Returns
+    /// true when either quantized width changed.
     pub fn update_clock_anim(&mut self) -> bool {
         let Some(level) = self.clock_level.as_ref() else {
             return false;
@@ -4939,13 +5276,16 @@ impl Wm {
         // Cap long gaps (e.g. while a popup owns the center window) so the
         // gain does not jump in one step when animation resumes.
         let dt = elapsed.as_secs_f32().min(0.1);
-        let (rms, peak) = crate::sound::read(level);
-        self.clock_gain = Self::adaptive_gain(self.clock_gain, rms, dt);
-        let extra = Self::clock_extra_from_rms(peak * self.clock_gain);
-        if extra == self.clock_extra {
+        let (left, right) = crate::sound::read(level);
+        self.clock_gain_left = Self::adaptive_gain(self.clock_gain_left, left.rms, dt);
+        self.clock_gain_right = Self::adaptive_gain(self.clock_gain_right, right.rms, dt);
+        let extra_left = Self::clock_extra_from_rms(left.peak * self.clock_gain_left);
+        let extra_right = Self::clock_extra_from_rms(right.peak * self.clock_gain_right);
+        if extra_left == self.clock_extra_left && extra_right == self.clock_extra_right {
             return false;
         }
-        self.clock_extra = extra;
+        self.clock_extra_left = extra_left;
+        self.clock_extra_right = extra_right;
         true
     }
 
@@ -5088,7 +5428,7 @@ impl Wm {
     fn bar_suspended_now(&self) -> bool {
         !self.finder.is_active()
             && !self.clipboard.is_active()
-            && self.monitor_fullscreen(self.selmon)
+            && self.monitor_fullscreen(self.clock_focus)
     }
 
     /// Applies the current fullscreen-idle state. Called after every event batch
@@ -5157,6 +5497,27 @@ impl Wm {
         } else {
             next
         };
+        let next = if !self.bar_suspended
+            && !finder_active
+            && !clipboard_active
+            && !notification_center_active
+            && self.clock_text_roll_active()
+        {
+            // Text rolls are short but need the same 60 Hz grid as the audio
+            // meter. Idle clocks fall back to the normal slow deadline.
+            next.min(now + BAR_TICK)
+        } else {
+            next
+        };
+        // Sample the pointer often enough that the clock highlight follows a
+        // move over the bare desktop, where the root selects no motion events.
+        // When the bar is suspended there is nothing to light, and crossings
+        // onto a mapped bar or client still wake the loop immediately.
+        let next = if self.bar_suspended {
+            next
+        } else {
+            next.min(self.clock_focus_last + CLOCK_FOCUS_POLL)
+        };
         if self.window_keys.is_active() {
             next.min(self.window_keys.next)
         } else {
@@ -5182,8 +5543,8 @@ impl Wm {
         let m = &self.monitors[mi];
         let (x, width) = self.clock_place(mi)?;
         let (w, h) = self.finder.popup_size(self.bar_h() as u32);
-        // `barwidths()` reserved exactly `w`, and `clock_window_width()` keeps
-        // it unanimated, so the center window's own geometry is the popup.
+        // `barwidths()` reserved exactly `w`, and clock animation is suppressed
+        // while Finder owns the center window, so its own geometry is the popup.
         debug_assert_eq!(width, w as i32);
         Some((x, m.by, w, h))
     }
@@ -5195,7 +5556,7 @@ impl Wm {
         let (x, width) = self.clock_place(mi)?;
         let w = config::CLIPBOARD_WIDTH;
         // `barwidths()` reserved exactly `CLIPBOARD_WIDTH` while the strip is
-        // open, and `clock_window_width()` keeps it unanimated.
+        // open, and clock animation is suppressed while it owns the window.
         debug_assert_eq!(width, w);
         Some((x, m.by, w as u32, config::CLIPBOARD_HEIGHT as u32))
     }
@@ -5701,41 +6062,127 @@ impl Wm {
         Ok(())
     }
 
-    /// Configures and draws one clock window synchronously, like C dwm's
-    /// `drawclockbar()` followed by `drw_map()`. A window whose position, size,
-    /// text and focus did not change is not touched at all, so PipeWire noise
-    /// cannot keep the compositor busy.
+    /// Configures and draws the two center windows synchronously, like C dwm's
+    /// `drawclockbar()` followed by `drw_map()`. The center window holds only
+    /// the growing visualizer; the fixed clock text lives in its own
+    /// `dwm-clock-ex` window on top of it. A window whose position, size, text
+    /// and focus did not change is not touched at all, so PipeWire noise cannot
+    /// keep the compositor busy.
     fn draw_clock(&mut self, mi: usize) -> Result {
         let m = &self.monitors[mi];
         let Some((x, w)) = self.clock_place(mi) else {
             return Ok(());
         };
-        let (win, y) = (m.barcenterwin, m.by);
-        let focused = mi == self.selmon;
-        let text = self.clock.clone();
-        let forced = self.force_windows.borrow().contains(&win);
-        let key = (x, y, w, text.clone(), focused);
-        if !forced && self.clock_drawn.borrow().get(&win) == Some(&key) {
+        let Some((tx, tw)) = self.clock_text_place(mi) else {
             return Ok(());
-        }
+        };
+        let (vizwin, clockwin, y) = (m.barcenterwin, m.barclockwin, m.by);
+        let focused = mi == self.clock_focus;
         let bh = self.bar_h();
-        let (dw, dh) = (w.max(1) as u32, bh.max(1) as u32);
-        self.place_cached(win, x, y, w, bh)?;
-        self.conn.flush()?;
-        self.drw.resize(dw, dh);
-        self.drw.clock(&self.metrics, dw as i32, &text, focused);
-        if self.finder_argb_visual != 0 && !self.finder_argb_visual_ptr.is_null() {
-            // XCopyArea would raise BadMatch against the 32-bit ARGB window.
-            self.drw.map_argb(
-                win as x11::xlib::Window,
-                self.finder_argb_visual_ptr,
-                dw,
-                dh,
-            );
-        } else {
-            self.drw.map(win as x11::xlib::Window, dw, dh);
+        let extra_left = self.clock_left_extra(mi);
+        let extra_right = self.clock_right_extra(mi);
+
+        // The visualizer is the ordinary center window: chrome only, no text.
+        let viz_key = ClockDrawn {
+            x,
+            y,
+            w,
+            text: String::new(),
+            focused,
+            edge_left: true,
+            edge_right: true,
+            roll: None,
+        };
+        let viz_forced = self.force_windows.borrow().contains(&vizwin);
+        if viz_forced || self.clock_drawn.borrow().get(&vizwin) != Some(&viz_key) {
+            let (dw, dh) = (w.max(1) as u32, bh.max(1) as u32);
+            self.place_cached(vizwin, x, y, w, bh)?;
+            self.conn.flush()?;
+            self.drw.resize(dw, dh);
+            self.drw.clock_bar(dw as i32, focused);
+            if self.finder_argb_visual != 0 && !self.finder_argb_visual_ptr.is_null() {
+                // XCopyArea would raise BadMatch against the 32-bit ARGB window.
+                self.drw.map_argb(
+                    vizwin as x11::xlib::Window,
+                    self.finder_argb_visual_ptr,
+                    dw,
+                    dh,
+                );
+            } else {
+                self.drw.map(vizwin as x11::xlib::Window, dw, dh);
+            }
+            self.clock_drawn.borrow_mut().insert(vizwin, viz_key);
         }
-        self.clock_drawn.borrow_mut().insert(win, key);
+
+        // The text is fixed at the clock base, independent of the visualizer
+        // width, and is drawn in a separate input-transparent window. With an
+        // ARGB visual the window itself stays fully transparent, so the
+        // visualizer behind supplies the background and border.
+        let clock_overlay = self.clock_drw.is_some()
+            && self.finder_argb_visual != 0
+            && !self.finder_argb_visual_ptr.is_null();
+        let now = Instant::now();
+        let (roll_progress, roll_frame, roll_from) = match self.clock_text_roll.as_ref() {
+            Some(roll) if !roll.done(now) => (
+                Some(roll.progress(now)),
+                Some(roll.frame(now)),
+                Some(roll.from.clone()),
+            ),
+            _ => (None, None, None),
+        };
+        let clock_key = ClockDrawn {
+            x: tx,
+            y,
+            w: tw,
+            text: self.clock.clone(),
+            focused,
+            edge_left: clock_overlay || extra_left == 0,
+            edge_right: clock_overlay || extra_right == 0,
+            roll: roll_frame,
+        };
+        let clock_forced = self.force_windows.borrow().contains(&clockwin);
+        if clock_forced || self.clock_drawn.borrow().get(&clockwin) != Some(&clock_key) {
+            let (dw, dh) = (tw.max(1) as u32, bh.max(1) as u32);
+            self.place_cached(clockwin, tx, y, tw, bh)?;
+            self.conn.flush()?;
+            if clock_overlay {
+                let metrics = &self.metrics;
+                let visual = self.finder_argb_visual_ptr;
+                if let Some(gl) = self.clock_gl.as_mut() {
+                    let old = roll_from.as_deref().unwrap_or(&clock_key.text);
+                    let drw = self.clock_drw.as_ref().expect("clock overlay context");
+                    gl.draw(
+                        drw,
+                        clockwin as x11::xlib::Window,
+                        visual,
+                        dw,
+                        dh,
+                        metrics,
+                        old,
+                        &clock_key.text,
+                        roll_progress,
+                        focused,
+                    )?;
+                } else {
+                    let drw = self.clock_drw.as_mut().expect("clock overlay context");
+                    drw.resize(dw, dh);
+                    drw.clock_text_overlay(metrics, dw as i32, &clock_key.text, focused);
+                    drw.map_argb(clockwin as x11::xlib::Window, visual, dw, dh);
+                }
+            } else {
+                self.drw.resize(dw, dh);
+                self.drw.clock_text(
+                    &self.metrics,
+                    dw as i32,
+                    &clock_key.text,
+                    focused,
+                    clock_key.edge_left,
+                    clock_key.edge_right,
+                );
+                self.drw.map(clockwin as x11::xlib::Window, dw, dh);
+            }
+            self.clock_drawn.borrow_mut().insert(clockwin, clock_key);
+        }
         Ok(())
     }
 
@@ -5907,8 +6354,13 @@ impl Wm {
         // A transition forces bar_dirty above, so the frame that enters or
         // leaves fullscreen still runs the full path. Steady-state timed ticks
         // while fullscreen take the cheap path below.
+        // Track the pointer before deciding whether the bar under it is
+        // suspended. The root deselects motion, so a pointer that moved over
+        // the desktop would otherwise keep the old monitor's fullscreen state.
+        let clock_focus_changed = self.update_clock_focus(self.bar_suspended)?;
         self.sync_bar_suspended();
-        let mut bars = std::mem::take(&mut self.bar_dirty) | clipboard_capture;
+        let mut bars =
+            std::mem::take(&mut self.bar_dirty) | clipboard_capture | clock_focus_changed;
         if self.bar_suspended && !bars && !self.finder.is_active() && !self.clipboard.is_active() {
             // Keep draining notification events with fullscreen=true so they
             // are filed in history instead of popping up when fullscreen ends.
@@ -6003,8 +6455,11 @@ impl Wm {
         // owns the center window, so its resize deadline never competes with
         // the popup frames. Still sample the level so it resumes in sync.
         let clock_level_changed = !self.bar_suspended && self.update_clock_anim();
-        let clock_anim =
-            !finder_active && !clipboard_active && !notification_active && clock_level_changed;
+        let clock_text_anim = !self.bar_suspended && self.update_clock_text_roll();
+        let clock_anim = !finder_active
+            && !clipboard_active
+            && !notification_active
+            && (clock_level_changed || clock_text_anim);
         if self.update_status() {
             bars = true;
         }
@@ -6183,8 +6638,10 @@ impl Wm {
             return true;
         }
         let cw = self.barwidths(mi).cw;
-        let dcw = self.clock_window_width(mi, cw);
-        self.notification.clock_hit(x, cw, dcw)
+        // The fixed clock sits after the left padding; the right padding is
+        // pure visualizer growth and must not open history on its own.
+        let left = self.clock_left_extra(mi);
+        self.notification.clock_hit(x, left, cw)
     }
 
     /// Applies the small state changes caused by pointer events. The next
@@ -7192,6 +7649,7 @@ impl Wm {
                             m.bartitlewin,
                             m.barkbwin,
                             m.barcenterwin,
+                            m.barclockwin,
                             m.barrightwin,
                         ]
                         .contains(&e.window)
@@ -9622,6 +10080,7 @@ impl Wm {
                 m.barwin,
                 m.bartitlewin,
                 m.barcenterwin,
+                m.barclockwin,
                 m.barkbwin,
                 m.barrightwin,
                 m.mpris_markerwin,
@@ -9922,6 +10381,56 @@ mod tests {
         let normal_x = centered_bar_x(200, 1000, cw, cw).unwrap();
         let grown_x = centered_bar_x(200, 1000, cw, grown).unwrap();
         assert_eq!(normal_x + cw / 2, grown_x + grown / 2);
+    }
+
+    #[test]
+    fn stereo_growth_moves_the_visualizer_around_the_fixed_clock() {
+        let (left, right, cw) = (200, 1000, 100);
+        let base = centered_bar_x(left, right, cw, cw).unwrap();
+        let text_center = base + cw / 2;
+
+        // Left-only audio: the visualizer grows left by the full extra, not
+        // half. The separate text clock window stays at `base`.
+        let (left_x, left_w) = clock_bar_rect(left, right, cw, 40, 0).unwrap();
+        assert_eq!(left_x, base - 40);
+        assert_eq!(left_w, cw + 40);
+        assert_eq!(left_x + 40, base);
+        assert_eq!(left_x + left_w, base + cw);
+        assert_eq!(base + cw / 2, text_center);
+
+        // Right-only audio: the left edge stays put and only the width grows.
+        let (right_x, right_w) = clock_bar_rect(left, right, cw, 0, 40).unwrap();
+        assert_eq!(right_x, base);
+        assert_eq!(right_w, cw + 40);
+        assert_eq!(right_x, base);
+
+        // Both sides grow outwards from the fixed base clock.
+        let (both_x, both_w) = clock_bar_rect(left, right, cw, 20, 30).unwrap();
+        assert_eq!(both_x, base - 20);
+        assert_eq!(both_w, cw + 50);
+        assert_eq!(both_x + 20, base);
+    }
+
+    #[test]
+    fn clock_text_roll_eases_out_and_finishes() {
+        let start = Instant::now();
+        let roll = ClockTextRoll {
+            from: "19:21".to_owned(),
+            started: start,
+        };
+        assert_eq!(roll.frame(start), 0);
+        assert!(!roll.done(start));
+
+        let mid = start + Duration::from_millis(config::CLOCK_TEXT_ROLL_MS / 2);
+        let eased = roll.progress(mid);
+        // The cubic ease-out is past halfway at the midpoint of the duration.
+        assert!(eased > 0.5 && eased < 1.0);
+        assert!(!roll.done(mid));
+
+        let end = start + Duration::from_millis(config::CLOCK_TEXT_ROLL_MS);
+        assert_eq!(roll.progress(end), 1.0);
+        assert_eq!(roll.frame(end), 255);
+        assert!(roll.done(end));
     }
 
     #[test]

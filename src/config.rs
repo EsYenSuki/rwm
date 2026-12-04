@@ -104,8 +104,10 @@ pub const COL_SEL_BORDER: u32 = 0x94E2D5;
 
 /// dwm.c `CLOCK_ANIMATE`: the clock bar grows with the audio level. 0 disables it.
 pub const CLOCK_ANIMATE: bool = true;
-/// dwm.c `CLOCK_ANIM_EXTRA`: most px the clock bar grows past its text width.
-pub const CLOCK_ANIM_EXTRA: i32 = 100;
+/// dwm.c `CLOCK_ANIM_EXTRA`: most px each side grows past the clock text.
+/// Left and right are measured independently, so the full bar can grow by
+/// twice this value when both channels are loud.
+pub const CLOCK_ANIM_EXTRA: i32 = 50;
 /// Adaptive RMS normalization: target output RMS. Gain is adjusted so a quiet
 /// or loud source still lands near this level, which keeps the bar useful
 /// without touching playback audio.
@@ -130,7 +132,11 @@ pub const CLOCK_EXPECTED_CREST: f32 = 3.0;
 pub const CLOCK_DYNAMIC_EXPAND: f32 = 1.7;
 /// Clock animation widths are quantized to this many pixels. Fewer, larger
 /// resizes mean fewer damaged regions for the compositor to repaint.
-pub const CLOCK_ANIM_STEP: i32 = 4;
+pub const CLOCK_ANIM_STEP: i32 = 2;
+/// Duration of the per-character clock text roll. Changed digits slide up
+/// while their replacements enter from below, on the same 60 Hz bar tick as
+/// the visualizer.
+pub const CLOCK_TEXT_ROLL_MS: u64 = 1000;
 /// dwm.c `PW_MONITOR_SINK`: capture system output (true) or the microphone (false).
 pub const PW_MONITOR_SINK: bool = true;
 /// Buffer size the clock's capture stream asks PipeWire for (`node.latency`),
