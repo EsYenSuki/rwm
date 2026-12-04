@@ -83,6 +83,12 @@ pub const RESIZE_INNER_PX: i32 = 2;
 /// The corner is cut before the corner point, so the diagonal grip is long
 /// enough to hover instead of requiring a hit on the tiny corner itself.
 pub const RESIZE_CORNER_PX: i32 = 24;
+/// Pixels the first press of a keyboard resize key changes an edge by.
+pub const KEYBOARD_RESIZE_STEP: i32 = 20;
+/// Pixels the first press of a keyboard move key shifts a floating window by.
+pub const KEYBOARD_MOVE_STEP: i32 = 20;
+/// Pixels each 60 Hz repeat tick moves or resizes while the key is held.
+pub const KEYBOARD_REPEAT_STEP: i32 = 4;
 
 /// Hyprland `dwindle:split_width_multiplier`: a tile splits left/right when its
 /// width is greater than its height times this value. The default is 1.0.

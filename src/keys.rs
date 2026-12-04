@@ -20,6 +20,38 @@ pub enum GapScope {
     OuterV,
 }
 
+/// A screen direction for the keyboard move/resize bindings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Top,
+    Left,
+    Bottom,
+    Right,
+}
+
+impl Direction {
+    /// The edges this direction resizes, as `(left, right, top, bottom)`.
+    pub fn edges(self) -> (bool, bool, bool, bool) {
+        match self {
+            Direction::Top => (false, false, true, false),
+            Direction::Left => (true, false, false, false),
+            Direction::Bottom => (false, false, false, true),
+            Direction::Right => (false, true, false, false),
+        }
+    }
+
+    /// Offset for `step` pixels toward this direction. Resizing uses it on the
+    /// direction's edge; moving applies it to the window as a whole.
+    pub fn delta(self, step: i32) -> (i32, i32) {
+        match self {
+            Direction::Top => (0, -step),
+            Direction::Left => (-step, 0),
+            Direction::Bottom => (0, step),
+            Direction::Right => (step, 0),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Action {
     View(u32),
@@ -47,6 +79,12 @@ pub enum Action {
     ToggleGaps,
     DefaultGaps,
     IncrGaps(GapScope, i32),
+    /// Grow (`amount > 0`) or shrink (`amount < 0`) the focused window on one
+    /// edge. Tiled windows move their tree boundary; floating windows resize.
+    ResizeWindow(Direction, i32),
+    /// Move the focused window one step. Tiled windows swap with the neighbour
+    /// in that direction; floating windows move by a fixed pixel step.
+    MoveWindow(Direction),
     Restart,
     Finder,
     FinderOcr,
@@ -86,6 +124,37 @@ fn tag_keys(keys: &mut Vec<Key>) {
             mods: MOD_4 | MOD_CONTROL | MOD_SHIFT,
             keysym: sym,
             action: Action::ToggleTag(bit),
+        });
+    }
+}
+
+/// Directional move/resize keys, in `i` (top), `j` (left), `k` (bottom),
+/// `l` (right) order.
+const WINDOW_KEYSYMS: [u32; 4] = [XK_i, XK_j, XK_k, XK_l];
+const WINDOW_DIRECTIONS: [Direction; 4] = [
+    Direction::Top,
+    Direction::Left,
+    Direction::Bottom,
+    Direction::Right,
+];
+
+fn window_keys(keys: &mut Vec<Key>) {
+    use Action::*;
+    for (&sym, dir) in WINDOW_KEYSYMS.iter().zip(WINDOW_DIRECTIONS) {
+        keys.push(Key {
+            mods: MOD_4,
+            keysym: sym,
+            action: MoveWindow(dir),
+        });
+        keys.push(Key {
+            mods: MOD_4 | MOD_SHIFT,
+            keysym: sym,
+            action: ResizeWindow(dir, 1),
+        });
+        keys.push(Key {
+            mods: MOD_4 | MOD_CONTROL,
+            keysym: sym,
+            action: ResizeWindow(dir, -1),
         });
     }
 }
@@ -189,23 +258,8 @@ pub fn bindings() -> Vec<Key> {
         },
         Key {
             mods: MOD_4 | MOD_CONTROL,
-            keysym: XK_i,
-            action: IncrGaps(GapScope::All, 1),
-        },
-        Key {
-            mods: MOD_4 | MOD_CONTROL,
             keysym: XK_d,
             action: IncrGaps(GapScope::All, -1),
-        },
-        Key {
-            mods: MOD_4 | MOD_SHIFT,
-            keysym: XK_i,
-            action: IncrGaps(GapScope::Inner, 1),
-        },
-        Key {
-            mods: MOD_4 | MOD_CONTROL | MOD_SHIFT,
-            keysym: XK_i,
-            action: IncrGaps(GapScope::Inner, -1),
         },
         Key {
             mods: MOD_4 | MOD_CONTROL,
@@ -264,16 +318,6 @@ pub fn bindings() -> Vec<Key> {
         },
         Key {
             mods: MOD_4,
-            keysym: XK_j,
-            action: FocusStack(1),
-        },
-        Key {
-            mods: MOD_4,
-            keysym: XK_k,
-            action: FocusStack(-1),
-        },
-        Key {
-            mods: MOD_4,
             keysym: XK_Left,
             action: ShiftView(-1),
         },
@@ -281,16 +325,6 @@ pub fn bindings() -> Vec<Key> {
             mods: MOD_4,
             keysym: XK_Right,
             action: ShiftView(1),
-        },
-        Key {
-            mods: MOD_4 | MOD_SHIFT,
-            keysym: XK_j,
-            action: MoveStack(1),
-        },
-        Key {
-            mods: MOD_4 | MOD_SHIFT,
-            keysym: XK_k,
-            action: MoveStack(-1),
         },
         Key {
             mods: MOD_4 | MOD_SHIFT,
@@ -388,6 +422,7 @@ pub fn bindings() -> Vec<Key> {
             action: FinderOcr,
         },
     ];
+    window_keys(&mut k);
     tag_keys(&mut k);
     k
 }

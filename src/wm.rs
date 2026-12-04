@@ -49,7 +49,7 @@ use crate::bar::{
 use crate::config::{self, BORDERPX, FLOATBAR, TOPBAR, TRAY_MENUS_ABOVE_BAR};
 use crate::drw::Drw;
 use crate::finder::Finder;
-use crate::keys::{self, Action, GapScope, Key, MOD_4, TAG_COUNT, TAGMASK};
+use crate::keys::{self, Action, Direction, GapScope, Key, MOD_4, TAG_COUNT, TAGMASK};
 use crate::tree::{self, Gaps, Node, Rect};
 
 pub type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -177,6 +177,79 @@ struct SwipeState {
     width_mm: f64,
     marker_active: bool,
     saved: Vec<SwipeClient>,
+}
+
+/// Whether a held direction key moves the window or resizes an edge. The
+/// resize amount is +1 for grow and -1 for shrink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowKeyMode {
+    Move,
+    Resize(i32),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HeldWindowKey {
+    code: u8,
+    dir: Direction,
+    mode: WindowKeyMode,
+}
+
+/// Direction keys currently held down. X's own auto-repeat is intentionally
+/// ignored: the first press moves once and the 60 Hz tick keeps moving until
+/// `query_keymap` shows every key released. That makes simultaneous keys (for
+/// example i+l for top-right) combine into one diagonal step.
+struct WindowKeyState {
+    held: Vec<HeldWindowKey>,
+    next: Instant,
+}
+
+impl WindowKeyState {
+    fn new() -> Self {
+        Self {
+            held: Vec::new(),
+            next: Instant::now(),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// Returns true when this key was not already held, so auto-repeat does
+    /// not apply an extra immediate step on top of the timer.
+    fn add(&mut self, code: u8, dir: Direction, mode: WindowKeyMode) -> bool {
+        if self.held.iter().any(|k| k.code == code) {
+            return false;
+        }
+        self.held.push(HeldWindowKey { code, dir, mode });
+        true
+    }
+
+    fn retain_down(&mut self, is_down: impl Fn(u8) -> bool) {
+        self.held.retain(|k| is_down(k.code));
+    }
+
+    fn directions(&self, mode: WindowKeyMode) -> Vec<Direction> {
+        let mut dirs = Vec::new();
+        for key in &self.held {
+            if key.mode == mode && !dirs.contains(&key.dir) {
+                dirs.push(key.dir);
+            }
+        }
+        dirs
+    }
+
+    /// Combined unit vector of all held move keys, for example (1, -1) for
+    /// right+top.
+    fn move_vector(&self) -> (i32, i32) {
+        let mut v = (0, 0);
+        for dir in self.directions(WindowKeyMode::Move) {
+            let (dx, dy) = dir.delta(1);
+            v.0 += dx;
+            v.1 += dy;
+        }
+        v
+    }
 }
 
 /// The parts of `WM_NORMAL_HINTS` dwm's `updatesizehints()` keeps, plus the
@@ -749,6 +822,8 @@ pub struct Wm {
     keysyms: Vec<u32>,
     min_keycode: u8,
     max_keycode: u8,
+    /// Direction keys held down for smooth, combined move/resize.
+    window_keys: WindowKeyState,
     atoms: Atoms,
     /// Text measuring for the layout, on the same Xlib display as `drw`.
     metrics: Metrics,
@@ -1280,6 +1355,7 @@ impl Wm {
             keysyms,
             min_keycode,
             max_keycode,
+            window_keys: WindowKeyState::new(),
             atoms,
             metrics,
             drw,
@@ -5076,8 +5152,13 @@ impl Wm {
             clipboard_next,
             self.bar_suspended,
         );
-        if !self.bar_suspended && self.notification.is_active() {
+        let next = if !self.bar_suspended && self.notification.is_active() {
             next.min(self.notification.next_tick(now))
+        } else {
+            next
+        };
+        if self.window_keys.is_active() {
+            next.min(self.window_keys.next)
         } else {
             next
         }
@@ -5816,6 +5897,9 @@ impl Wm {
     /// redraws the bars only when their contents or layout changed. Window
     /// motion and client configure events do not get here.
     pub fn refresh(&mut self) -> Result {
+        // Held move/resize keys advance on this same 60 Hz wakeup, before the
+        // fullscreen early return so they also work over a fullscreen client.
+        self.tick_held_window_keys()?;
         // The capture worker runs off-connection; fold its result in before
         // taking the notice so a new copy appears in this frame.
         let clipboard_capture = self.clipboard.poll_capture(Instant::now());
@@ -7424,8 +7508,22 @@ impl Wm {
         if !actions.is_empty() {
             self.sync_selmon_to_pointer()?;
         }
+        let mut window_key_added = false;
         for action in actions {
-            self.run(action)?;
+            match action {
+                Action::MoveWindow(dir) => {
+                    window_key_added |= self.window_keys.add(e.detail, dir, WindowKeyMode::Move);
+                }
+                Action::ResizeWindow(dir, amount) => {
+                    window_key_added |=
+                        self.window_keys
+                            .add(e.detail, dir, WindowKeyMode::Resize(amount));
+                }
+                _ => self.run(action)?,
+            }
+        }
+        if window_key_added {
+            self.apply_held_window_keys(true)?;
         }
         Ok(())
     }
@@ -7455,6 +7553,8 @@ impl Wm {
             Action::ToggleGaps => self.togglegaps(),
             Action::DefaultGaps => self.defaultgaps(),
             Action::IncrGaps(scope, d) => self.incrgaps(scope, d),
+            Action::ResizeWindow(dir, amount) => self.resize_window(dir, amount),
+            Action::MoveWindow(dir) => self.move_window(dir),
             Action::Finder => return self.finder_toggle(),
             Action::ClipboardToggle => return self.clipboard_toggle(),
             Action::FinderOcr => {
@@ -8672,6 +8772,212 @@ impl Wm {
         }
     }
 
+    /// Keyboard resize for the focused window. A tiled client moves the tree
+    /// boundary on `dir`'s edge; a floating client resizes its own box.
+    fn resize_window(&mut self, dir: Direction, amount: i32) -> Result {
+        let step = amount * config::KEYBOARD_RESIZE_STEP;
+        self.resize_window_edges(dir.edges(), dir.delta(step))
+    }
+
+    /// Grow or shrink one or more edges at once. Combining left+top (and so
+    /// on) is what makes two held resize keys act like a corner drag.
+    fn resize_window_edges(
+        &mut self,
+        edges: (bool, bool, bool, bool),
+        delta: (i32, i32),
+    ) -> Result {
+        let mi = self.selmon;
+        let Some(win) = self.monitors[mi].sel else {
+            return Ok(());
+        };
+        let Some(idx) = self.client_index_of(win) else {
+            return Ok(());
+        };
+        if self.clients[idx].fullscreen {
+            return Ok(());
+        }
+        let floating = self.clients[idx].floating;
+        let Some(rect) = self.geometry(mi, win) else {
+            return Ok(());
+        };
+        if floating {
+            self.clients[idx].geom = tree::resize_rect(rect, edges, delta);
+            self.clients[idx].auto_place = false;
+            self.place_floating(win)?;
+            return self.arrange();
+        }
+        self.resize_tiled(mi, win, edges, delta);
+        self.arrange()
+    }
+
+    /// Keyboard move for the focused window. A tiled client swaps with its
+    /// nearest neighbour in `dir`; a floating client moves by one step.
+    fn move_window(&mut self, dir: Direction) -> Result {
+        let (dx, dy) = dir.delta(config::KEYBOARD_MOVE_STEP);
+        self.move_window_vector(dx, dy)
+    }
+
+    /// Move the focused window in a combined direction. Floating windows
+    /// shift by `(dx, dy)`; tiled windows swap with the nearest tile in that
+    /// directional vector.
+    fn move_window_vector(&mut self, dx: i32, dy: i32) -> Result {
+        if dx == 0 && dy == 0 {
+            return Ok(());
+        }
+        let mi = self.selmon;
+        let Some(win) = self.monitors[mi].sel else {
+            return Ok(());
+        };
+        let Some(idx) = self.client_index_of(win) else {
+            return Ok(());
+        };
+        if self.clients[idx].fullscreen {
+            return Ok(());
+        }
+        if self.clients[idx].floating {
+            let c = &mut self.clients[idx];
+            c.geom.x += dx;
+            c.geom.y += dy;
+            c.auto_place = false;
+            self.place_floating(win)?;
+            return self.arrange();
+        }
+        let leaves = self.layout_mon(mi);
+        let Some(target) = Self::neighbor_in_vector(&leaves, win, dx.signum(), dy.signum()) else {
+            return Ok(());
+        };
+        let winner = self.client_index_of(win);
+        let loser = self.client_index_of(target);
+        if let (Some(a), Some(b)) = (winner, loser) {
+            self.clients.swap(a, b);
+            self.rebuild_client_index();
+        }
+        if let Some(tree) = self.monitors[mi].tree.as_mut() {
+            tree.swap(win, target);
+        }
+        self.monitors[mi].sel = Some(win);
+        self.arrange()
+    }
+
+    /// Apply every held direction key as one combined step. `immediate` uses
+    /// the larger first-press step; the 60 Hz repeat uses the smaller one.
+    fn apply_held_window_keys(&mut self, immediate: bool) -> Result {
+        let (vx, vy) = self.window_keys.move_vector();
+        if vx != 0 || vy != 0 {
+            let step = if immediate {
+                config::KEYBOARD_MOVE_STEP
+            } else {
+                config::KEYBOARD_REPEAT_STEP
+            };
+            // Normalize diagonals so two keys do not move sqrt(2) times as
+            // fast as one.
+            let (dx, dy) = if vx != 0 && vy != 0 {
+                let diag = ((step as f64 / std::f64::consts::SQRT_2).round() as i32).max(1);
+                (vx * diag, vy * diag)
+            } else {
+                (vx * step, vy * step)
+            };
+            self.move_window_vector(dx, dy)?;
+        }
+        for amount in [1, -1] {
+            let dirs = self.window_keys.directions(WindowKeyMode::Resize(amount));
+            if dirs.is_empty() {
+                continue;
+            }
+            let step = amount
+                * if immediate {
+                    config::KEYBOARD_RESIZE_STEP
+                } else {
+                    config::KEYBOARD_REPEAT_STEP
+                };
+            let mut edges = (false, false, false, false);
+            let mut delta = (0, 0);
+            for dir in dirs {
+                let e = dir.edges();
+                edges = (
+                    edges.0 || e.0,
+                    edges.1 || e.1,
+                    edges.2 || e.2,
+                    edges.3 || e.3,
+                );
+                let d = dir.delta(step);
+                delta.0 += d.0;
+                delta.1 += d.1;
+            }
+            self.resize_window_edges(edges, delta)?;
+        }
+        self.window_keys.next = Instant::now() + BAR_TICK;
+        Ok(())
+    }
+
+    /// One 60 Hz movement tick. X auto-repeat is ignored; `query_keymap` is
+    /// the source of truth for which direction keys are still physically
+    /// down, so a missed release cannot leave a window moving forever.
+    fn tick_held_window_keys(&mut self) -> Result {
+        if !self.window_keys.is_active() {
+            return Ok(());
+        }
+        if self.finder.is_active()
+            || self.clipboard.is_active()
+            || self.notification.has_input_focus()
+        {
+            self.window_keys.held.clear();
+            return Ok(());
+        }
+        let reply = self.conn.query_keymap()?.reply()?;
+        self.window_keys.retain_down(|code| {
+            let byte = reply.keys[usize::from(code) / 8];
+            byte & (1u8 << (code % 8)) != 0
+        });
+        if !self.window_keys.is_active() {
+            return Ok(());
+        }
+        if Instant::now() < self.window_keys.next {
+            return Ok(());
+        }
+        self.apply_held_window_keys(false)
+    }
+
+    /// Nearest window in the direction `(vx, vy)` from `win`. Candidates close
+    /// to that ray win, preferring a true diagonal tile when two keys are held.
+    /// This walks the laid-out tiles instead of the tree, so it also works
+    /// across nested dwindle splits.
+    fn neighbor_in_vector(
+        leaves: &[(Window, Rect)],
+        win: Window,
+        vx: i32,
+        vy: i32,
+    ) -> Option<Window> {
+        if vx == 0 && vy == 0 {
+            return None;
+        }
+        let (_, src) = leaves.iter().find(|(w, _)| *w == win)?;
+        let src_cx = src.x as i64 + src.w as i64 / 2;
+        let src_cy = src.y as i64 + src.h as i64 / 2;
+        let mut best: Option<((bool, i64, i64, i64), Window)> = None;
+        for &(cand, r) in leaves {
+            if cand == win {
+                continue;
+            }
+            let cx = r.x as i64 + r.w as i64 / 2;
+            let cy = r.y as i64 + r.h as i64 / 2;
+            let (dx, dy) = (cx - src_cx, cy - src_cy);
+            let forward = dx * i64::from(vx) + dy * i64::from(vy);
+            if forward <= 0 {
+                continue;
+            }
+            let diagonal = vx != 0 && vy != 0;
+            let on_diagonal =
+                diagonal && dx.signum() == i64::from(vx) && dy.signum() == i64::from(vy);
+            let perpendicular = (dx * i64::from(vy) - dy * i64::from(vx)).abs();
+            let score = (on_diagonal, -perpendicular, -forward, -(dx * dx + dy * dy));
+            if best.is_none_or(|(current, _)| score > current) {
+                best = Some((score, cand));
+            }
+        }
+        best.map(|(_, cand)| cand)
+    }
+
     /// Fast path for a pointer-driven tiled resize. Recompute only `mi`'s tile
     /// boxes and reconfigure the windows (and their resize zones) whose
     /// geometry changed. Mapping, client lists and the work area cannot change
@@ -9360,6 +9666,75 @@ mod tests {
         assert_eq!(wrap_tag(TAG_COUNT as i32 - 1 + 1), 0);
         assert_eq!(wrap_tag(2 - 1), 1);
         assert_eq!(wrap_tag(2 + 1), 3);
+    }
+
+    #[test]
+    fn held_window_keys_combine_and_ignore_repeat() {
+        let mut held = WindowKeyState::new();
+        assert!(held.add(1, Direction::Top, WindowKeyMode::Move));
+        // X auto-repeat sends another press for the same keycode while it is
+        // held; it must not add a second direction or restart the first step.
+        assert!(!held.add(1, Direction::Top, WindowKeyMode::Move));
+        assert!(held.add(2, Direction::Right, WindowKeyMode::Move));
+        assert_eq!(held.move_vector(), (1, -1));
+        assert!(held.directions(WindowKeyMode::Resize(1)).is_empty());
+
+        held.retain_down(|code| code != 1);
+        assert_eq!(held.move_vector(), (1, 0));
+        held.retain_down(|_| false);
+        assert!(!held.is_active());
+    }
+
+    #[test]
+    fn keyboard_move_picks_the_tile_on_that_side() {
+        let leaves = [
+            (
+                1,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 100,
+                    h: 100,
+                },
+            ),
+            (
+                2,
+                Rect {
+                    x: 100,
+                    y: 0,
+                    w: 100,
+                    h: 100,
+                },
+            ),
+            (
+                3,
+                Rect {
+                    x: 0,
+                    y: 100,
+                    w: 100,
+                    h: 100,
+                },
+            ),
+            (
+                4,
+                Rect {
+                    x: 100,
+                    y: 100,
+                    w: 100,
+                    h: 100,
+                },
+            ),
+        ];
+        assert_eq!(Wm::neighbor_in_vector(&leaves, 1, 1, 0), Some(2));
+        assert_eq!(Wm::neighbor_in_vector(&leaves, 1, 0, 1), Some(3));
+        assert_eq!(Wm::neighbor_in_vector(&leaves, 1, -1, 0), None);
+        assert_eq!(Wm::neighbor_in_vector(&leaves, 1, 0, -1), None);
+        assert_eq!(Wm::neighbor_in_vector(&leaves, 4, -1, 0), Some(3));
+        assert_eq!(Wm::neighbor_in_vector(&leaves, 4, 0, -1), Some(2));
+        assert_eq!(Wm::neighbor_in_vector(&leaves, 4, 1, 0), None);
+        assert_eq!(Wm::neighbor_in_vector(&leaves, 4, 0, 1), None);
+        assert_eq!(Wm::neighbor_in_vector(&leaves, 3, 1, -1), Some(2));
+        assert_eq!(Wm::neighbor_in_vector(&leaves, 2, -1, 1), Some(3));
     }
 
     #[test]

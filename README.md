@@ -19,9 +19,13 @@ stable daily-driver WM. Things may break, change or disappear without notice.
   over the clock bar (text and image cards, scrollable, persisted to disk).
 - Drawing through OpenGL/EGL with XRender/Xlib fallbacks for the bar and icons.
 - dwm-style keybindings: `Super` is the main modifier, `Super+1..5` views tags,
-  `Super+Shift+1..5` tags windows, `Super+Return` opens a terminal,
-  `Super+j/k` changes focus, `Super+q` closes a window, `Super+Shift+r`
-  restarts. Some media and brightness keys are bound too.
+  `Super+Shift+1..5` tags windows, `Super+Return` opens a terminal, `Super+q`
+  closes a window and `Super+Shift+r` restarts. `Super+i/j/k/l` moves the
+  focused window top/left/bottom/right (swapping tiled neighbours),
+  `Super+Shift+i/j/k/l` grows it on that edge and `Super+Ctrl+i/j/k/l` shrinks
+  it. Hold the keys to keep moving at 60 Hz; combine them, for example `i+l`,
+  for diagonal movement. `Alt+Tab` cycles focus. Some media and brightness
+  keys are bound too.
 
 See `src/keys.rs` for the full, current keymap.
 
