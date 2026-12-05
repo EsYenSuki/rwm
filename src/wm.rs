@@ -77,7 +77,6 @@ const TICK_GRACE: Duration = Duration::from_millis(1);
 /// The root window does not select pointer motion, so moving over the bare
 /// desktop produces no crossing event. Sample the pointer at this interval so
 /// the clock highlight still follows the mouse between monitors.
-const CLOCK_FOCUS_POLL: Duration = Duration::from_millis(100);
 /// Slow fallback for wakeups that only background threads can cause (PipeWire
 /// levels and MPRIS snapshots). Used when no bar animation is active.
 const IDLE_POLL: Duration = Duration::from_millis(500);
@@ -930,12 +929,6 @@ pub struct Wm {
     clock: String,
     /// In-flight per-character roll between the previous and current time.
     clock_text_roll: Option<ClockTextRoll>,
-    /// Monitor under the pointer, used to light the clock and grow its audio
-    /// meter. Unlike `selmon` this follows the pointer over the bare root
-    /// window too, where the root's event mask deliberately omits motion.
-    clock_focus: usize,
-    /// Last time `clock_focus` was sampled from the real pointer position.
-    clock_focus_last: Instant,
     /// Shared PipeWire levels for the animated clock width. It is sampled in
     /// the main loop instead of a separate fixed-cadence thread, so there is no
     /// second 60 Hz wakeup just to publish a few atomics.
@@ -1444,17 +1437,14 @@ impl Wm {
             None
         };
         let monitor_count = monitors.len();
-        // Start the clock highlight on the monitor that actually contains the
-        // pointer instead of always lighting the first one.
+        // Select the monitor under the pointer at launch, as every later pointer
+        // crossing does. Otherwise `selmon` stays 0 until the mouse moves, and
+        // the bar sections light on the wrong monitor at first open.
         let pointer = conn.query_pointer(root)?.reply()?;
-        let clock_focus = monitors
+        let start_mon = monitors
             .iter()
-            .position(|m| {
-                m.rect
-                    .contains(pointer.root_x as i32, pointer.root_y as i32)
-            })
-            .unwrap_or(0)
-            .min(monitor_count.saturating_sub(1));
+            .position(|m| m.rect.contains(pointer.root_x as i32, pointer.root_y as i32))
+            .unwrap_or(0);
         // Use the root visual for the tray. An ARGB visual would look nicer,
         // but already-running apps (Discord included) create their icon
         // windows on the 24-bit root visual and XReparentWindow rejects a
@@ -1486,7 +1476,7 @@ impl Wm {
             stack_seq: 0,
             iconified_stack: Vec::new(),
             client_maps: RefCell::new(HashMap::new()),
-            selmon: 0,
+            selmon: start_mon,
             keys,
             keysyms,
             min_keycode,
@@ -1506,8 +1496,6 @@ impl Wm {
             finder_argb_visual_ptr,
             clock: now_clock(),
             clock_text_roll: None,
-            clock_focus,
-            clock_focus_last: Instant::now(),
             clock_level,
             clock_gain_left: 1.0,
             clock_gain_right: 1.0,
@@ -3262,7 +3250,7 @@ impl Wm {
     /// under the pointer animates, and not while Finder, clipboard or
     /// notification history owns the center window.
     fn clock_animated(&self, mi: usize) -> bool {
-        mi == self.clock_focus
+        mi == self.selmon
             && !self.finder.is_active()
             && !self.clipboard.is_active()
             && !self.notification.is_center_active()
@@ -3941,8 +3929,6 @@ impl Wm {
             .monitor_at(pointer.root_x as i32, pointer.root_y as i32)
             .min(self.monitors.len().saturating_sub(1));
         self.selmon = pointer_mon;
-        self.clock_focus = pointer_mon;
-        self.clock_focus_last = Instant::now();
         for mi in 0..self.monitors.len() {
             self.ensure_sel(mi);
         }
@@ -4018,11 +4004,6 @@ impl Wm {
     /// the previous monitor no longer stays focused.
     fn activate_monitor_at(&mut self, x: i32, y: i32) -> Result {
         let mi = self.monitor_at(x, y);
-        if self.clock_focus != mi {
-            self.clock_focus = mi;
-            self.clock_focus_last = Instant::now();
-            self.bar_dirty = true;
-        }
         if mi == self.selmon {
             return Ok(());
         }
@@ -4031,33 +4012,6 @@ impl Wm {
         self.focus()?;
         self.bar_dirty = true;
         Ok(())
-    }
-
-    /// Samples the real pointer position so the clock highlight follows the
-    /// mouse even while it is over the bare root window. Pointer crossings on
-    /// bar/client windows already update it immediately; this catches the
-    /// desktop case, where the root deliberately selects no motion events.
-    /// `force` bypasses the throttle while the bar is suspended, where refresh
-    /// only runs every few hundred milliseconds anyway.
-    /// Returns true when the focus moved to another monitor.
-    fn update_clock_focus(&mut self, force: bool) -> Result<bool> {
-        let now = Instant::now();
-        if !force && now.duration_since(self.clock_focus_last) < CLOCK_FOCUS_POLL {
-            return Ok(false);
-        }
-        self.clock_focus_last = now;
-        let pointer = self.conn.query_pointer(self.root)?.reply()?;
-        let (x, y) = (pointer.root_x as i32, pointer.root_y as i32);
-        // A pointer in the gap between monitor rectangles keeps the previous
-        // highlight instead of snapping to monitor zero.
-        let Some(mi) = self.monitors.iter().position(|m| m.rect.contains(x, y)) else {
-            return Ok(false);
-        };
-        if mi == self.clock_focus {
-            return Ok(false);
-        }
-        self.clock_focus = mi;
-        Ok(true)
     }
 
     fn update_client_list(&self) -> Result {
@@ -5428,7 +5382,7 @@ impl Wm {
     fn bar_suspended_now(&self) -> bool {
         !self.finder.is_active()
             && !self.clipboard.is_active()
-            && self.monitor_fullscreen(self.clock_focus)
+            && self.monitor_fullscreen(self.selmon)
     }
 
     /// Applies the current fullscreen-idle state. Called after every event batch
@@ -5508,15 +5462,6 @@ impl Wm {
             next.min(now + BAR_TICK)
         } else {
             next
-        };
-        // Sample the pointer often enough that the clock highlight follows a
-        // move over the bare desktop, where the root selects no motion events.
-        // When the bar is suspended there is nothing to light, and crossings
-        // onto a mapped bar or client still wake the loop immediately.
-        let next = if self.bar_suspended {
-            next
-        } else {
-            next.min(self.clock_focus_last + CLOCK_FOCUS_POLL)
         };
         if self.window_keys.is_active() {
             next.min(self.window_keys.next)
@@ -6077,7 +6022,7 @@ impl Wm {
             return Ok(());
         };
         let (vizwin, clockwin, y) = (m.barcenterwin, m.barclockwin, m.by);
-        let focused = mi == self.clock_focus;
+        let focused = mi == self.selmon;
         let bh = self.bar_h();
         let extra_left = self.clock_left_extra(mi);
         let extra_right = self.clock_right_extra(mi);
@@ -6354,13 +6299,8 @@ impl Wm {
         // A transition forces bar_dirty above, so the frame that enters or
         // leaves fullscreen still runs the full path. Steady-state timed ticks
         // while fullscreen take the cheap path below.
-        // Track the pointer before deciding whether the bar under it is
-        // suspended. The root deselects motion, so a pointer that moved over
-        // the desktop would otherwise keep the old monitor's fullscreen state.
-        let clock_focus_changed = self.update_clock_focus(self.bar_suspended)?;
         self.sync_bar_suspended();
-        let mut bars =
-            std::mem::take(&mut self.bar_dirty) | clipboard_capture | clock_focus_changed;
+        let mut bars = std::mem::take(&mut self.bar_dirty) | clipboard_capture;
         if self.bar_suspended && !bars && !self.finder.is_active() && !self.clipboard.is_active() {
             // Keep draining notification events with fullscreen=true so they
             // are filed in history instead of popping up when fullscreen ends.
