@@ -3379,7 +3379,8 @@ impl Wm {
     /// centered in the same gap and independent of the visualizer growth.
     fn clock_text_place(&self, mi: usize) -> Option<(i32, i32)> {
         let (left, right, cw) = self.clock_gap(mi)?;
-        Some((centered_bar_x(left, right, cw, cw)?, cw))
+        let tw = self.metrics.text_width(&self.clock) + 2 * CLOCKPAD;
+        Some((centered_bar_x(left, right, cw, tw)?, tw))
     }
 
     /// Whether the fixed text clock is shown over monitor `mi`'s center window.
