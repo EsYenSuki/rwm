@@ -2718,6 +2718,13 @@ impl NotificationManager {
                 .as_mut()
                 .ok_or("notification GL state is unavailable")?;
             gl.surface.resize(w, surface_h)?;
+            // `resize` is a no-op when the popup keeps its size, but another
+            // popup or the clock may have bound its own EGL context since the
+            // last frame. Rebind unconditionally: our glyph texture names are
+            // only valid in this surface's context, otherwise they resolve to
+            // the clock's textures (letters turn into digits) or the wrong
+            // framebuffer (GL_INVALID_FRAMEBUFFER_OPERATION).
+            gl.surface.make_current()?;
         }
         let c = compat()?;
         unsafe {

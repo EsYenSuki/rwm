@@ -525,6 +525,10 @@ impl Finder {
         self.active
     }
 
+    pub fn query_is_empty(&self) -> bool {
+        self.query.is_empty()
+    }
+
     pub fn dirty(&self) -> bool {
         self.dirty
     }
@@ -3006,11 +3010,9 @@ impl Finder {
         } else {
             self.display_rows().saturating_sub(1)
         };
-        let placeholder = if query.is_empty() {
-            clock_text.to_string()
-        } else {
-            String::new()
-        };
+        // The idle clock is the text clock window above this popup, not text
+        // painted here, so the empty query leaves the band blank.
+        let placeholder = String::new();
         let selected = self.selected;
         let MathSnapshot {
             result: math_result,

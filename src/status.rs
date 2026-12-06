@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use zbus::blocking::{Connection, Proxy};
+use zbus::zvariant::OwnedObjectPath;
+
 use crate::bar::col;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -486,9 +489,10 @@ impl WifiMonitor {
             .spawn(move || Self::read_loop(worker_dirty, worker_reading));
 
         let signal_dirty = Arc::clone(&dirty);
+        let signal_cache = Arc::clone(&reading);
         let _ = thread::Builder::new()
             .name("rwm-wifi-dbus".into())
-            .spawn(move || Self::listen_network_manager(signal_dirty));
+            .spawn(move || Self::listen_network_manager(signal_dirty, signal_cache));
 
         Self { reading }
     }
@@ -496,7 +500,7 @@ impl WifiMonitor {
     /// D-Bus setup happens here, not in `StatusSampler::new()`. If
     /// NetworkManager is absent or slow to answer, the read loop still
     /// refreshes on its own 3 s cadence.
-    fn listen_network_manager(dirty: Arc<AtomicBool>) {
+    fn listen_network_manager(dirty: Arc<AtomicBool>, cache: Arc<Mutex<WifiReading>>) {
         let Ok(conn) = zbus::blocking::Connection::system() else {
             return;
         };
@@ -526,11 +530,16 @@ impl WifiMonitor {
         }
         let events = zbus::blocking::MessageIterator::from(&conn);
         for _ in events {
-            dirty.store(true, Ordering::Release);
+            match StatusSampler::read_wifi_dbus(&conn) {
+                Some((ok, ssid, icon)) => Self::publish(&cache, WifiReading { ok, ssid, icon }),
+                None => dirty.store(true, Ordering::Release),
+            }
         }
     }
 
     fn read_loop(dirty: Arc<AtomicBool>, cache: Arc<Mutex<WifiReading>>) {
+        // One system bus connection for the life of the worker, reused by every read.
+        let dbus = Connection::system().ok();
         let mut last_read = Instant::now() - WIFI_MIN_REFRESH;
         let mut have_reading = false;
         loop {
@@ -543,14 +552,11 @@ impl WifiMonitor {
                 // Clear before the read: signals that arrive while we are
                 // blocked schedule one more read after the minimum interval.
                 dirty.store(false, Ordering::Release);
-                let (ok, ssid, icon) = StatusSampler::read_wifi();
-                let refreshed = WifiReading { ok, ssid, icon };
-                let mut current = cache
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if Self::should_replace(&refreshed, &current) {
-                    *current = refreshed;
-                }
+                let (ok, ssid, icon) = dbus
+                    .as_ref()
+                    .and_then(|conn| StatusSampler::read_wifi_dbus(conn))
+                    .unwrap_or_else(StatusSampler::read_wifi);
+                Self::publish(&cache, WifiReading { ok, ssid, icon });
                 have_reading = true;
                 last_read = Instant::now();
             }
@@ -565,6 +571,15 @@ impl WifiMonitor {
             || !current.ok
             || current.ssid.is_empty()
             || current.ssid == "Connected"
+    }
+
+    fn publish(cache: &Mutex<WifiReading>, next: WifiReading) {
+        let mut current = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if Self::should_replace(&next, &current) {
+            *current = next;
+        }
     }
 
     fn snapshot(&self) -> (bool, String, &'static str) {
@@ -798,6 +813,90 @@ impl StatusSampler {
         }
         // Reaps the child (including one we just killed) and drains stdout.
         child.wait_with_output().ok()
+    }
+
+    fn signal_icon(strength: i32) -> &'static str {
+        if strength > 60 {
+            "󰤨"
+        } else if strength > 45 {
+            "󰤥"
+        } else if strength > 35 {
+            "󰤢"
+        } else {
+            "󰤟"
+        }
+    }
+
+    /// Reads WiFi state from NetworkManager over the already-open system bus.
+    /// Returns `None` when NetworkManager is absent or the connection is not
+    /// wired/wireless, so the caller can use the command fallback chain.
+    fn read_wifi_dbus(conn: &Connection) -> Option<(bool, String, &'static str)> {
+        let nm = Proxy::new(
+            conn,
+            "org.freedesktop.NetworkManager",
+            "/org/freedesktop/NetworkManager",
+            "org.freedesktop.NetworkManager",
+        )
+        .ok()?;
+
+        // "/" means there is no primary connection at all.
+        let primary: OwnedObjectPath = nm.get_property("PrimaryConnection").ok()?;
+        if primary.as_str() == "/" {
+            return Some((false, "Disconnected".into(), "󰤭"));
+        }
+
+        let active = Proxy::new(
+            conn,
+            "org.freedesktop.NetworkManager",
+            primary.as_str(),
+            "org.freedesktop.NetworkManager.Connection.Active",
+        )
+        .ok()?;
+        let conn_type: String = active.get_property("Type").ok()?;
+        let id: String = active.get_property("Id").unwrap_or_default();
+
+        if conn_type == "802-3-ethernet" {
+            return Some((true, if id.is_empty() { "Wired".into() } else { id }, "󰈀"));
+        }
+        if conn_type != "802-11-wireless" {
+            return None;
+        }
+
+        let devices: Vec<OwnedObjectPath> = active.get_property("Devices").unwrap_or_default();
+        for dev_path in devices {
+            let Ok(dev) = Proxy::new(
+                conn,
+                "org.freedesktop.NetworkManager",
+                dev_path.as_str(),
+                "org.freedesktop.NetworkManager.Device.Wireless",
+            ) else {
+                continue;
+            };
+            let Ok(ap_path) = dev.get_property::<OwnedObjectPath>("ActiveAccessPoint") else {
+                continue;
+            };
+            if ap_path.as_str() == "/" {
+                continue;
+            }
+            let Ok(ap) = Proxy::new(
+                conn,
+                "org.freedesktop.NetworkManager",
+                ap_path.as_str(),
+                "org.freedesktop.NetworkManager.AccessPoint",
+            ) else {
+                continue;
+            };
+            let ssid_bytes: Vec<u8> = ap.get_property("Ssid").unwrap_or_default();
+            let ssid = String::from_utf8_lossy(&ssid_bytes).into_owned();
+            if ssid.is_empty() {
+                continue;
+            }
+            let strength: u8 = ap.get_property("Strength").unwrap_or(80);
+            return Some((true, ssid, Self::signal_icon(strength as i32)));
+        }
+
+        // Connected per NM but the AP could not be read: use the profile name.
+        Some((true, if id.is_empty() { "Connected".into() } else { id }, "󰤨"))
     }
 
     fn read_wifi() -> (bool, String, &'static str) {

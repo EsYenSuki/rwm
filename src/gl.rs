@@ -1370,6 +1370,14 @@ impl EglSurface {
         if !self.surface.is_null() && (self.width, self.height) == (width, height) {
             return Ok(());
         }
+        // GL objects are context-local and another popup (the clock, Finder or
+        // the clipboard) may have bound its own context since this frame. Bind
+        // ours before deleting the readback FBO/texture: those names are only
+        // meaningful in this context, and deleting an equal name in the other
+        // one would break that surface's framebuffer.
+        if !self.surface.is_null() {
+            self.egl.make_current(self.surface)?;
+        }
         if let Some(Presentation::Readback(target)) = self.presentation.as_mut() {
             target.destroy();
         }
@@ -1521,6 +1529,11 @@ impl EglSurface {
 
 impl Drop for EglSurface {
     fn drop(&mut self) {
+        // The readback FBO/texture must be deleted in their owning context;
+        // another popup may have bound its own context by now.
+        if !self.surface.is_null() {
+            let _ = self.egl.make_current(self.surface);
+        }
         if let Some(Presentation::Readback(target)) = self.presentation.as_mut() {
             target.destroy();
         }

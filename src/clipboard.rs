@@ -1445,6 +1445,10 @@ impl Clipboard {
         self.active
     }
 
+    pub fn query_is_empty(&self) -> bool {
+        self.query.is_empty()
+    }
+
     /// Whether the pointer is over a card (or a drag is already running), so
     /// the WM can show the hand cursor for the draggable strip.
     pub fn draggable_at(&self, x: i32, y: i32) -> bool {
@@ -3837,7 +3841,6 @@ impl Clipboard {
         _screen: i32,
         visual: *mut Visual,
         win: u64,
-        clock_text: &str,
     ) -> Result {
         if self.drw.is_none() {
             return Ok(());
@@ -3866,7 +3869,7 @@ impl Clipboard {
                 drw.composite_argb_faded(&panel, w, h, 3);
             }
         }
-        self.draw_top_band(metrics, clock_text);
+        self.draw_top_band(metrics);
         // The GPU layer already paints every card: backing, image, GL text and
         // border. Only run the XRender card pass when GL text is unavailable.
         if !(use_gpu && self.gl_font.is_some() && self.card_metrics.is_some()) {
@@ -3885,7 +3888,7 @@ impl Clipboard {
         Ok(())
     }
 
-    fn draw_top_band(&mut self, metrics: &Metrics, clock_text: &str) {
+    fn draw_top_band(&mut self, metrics: &Metrics) {
         let drw = self.drw.as_mut().unwrap();
         let band = config::CLIPBOARD_SEARCH_H;
         let font_h = metrics.font_h.max(1);
@@ -3893,27 +3896,9 @@ impl Clipboard {
         let text_height = font_h.min(band);
         let text_y = (band - text_height) / 2;
 
+        // The idle clock is the text clock window above this strip; the band
+        // stays blank until typing switches it to the search input.
         if self.query.is_empty() {
-            // Show the live clock as the idle placeholder, exactly like Finder's
-            // empty-query prompt; typing switches this band to the search input.
-            let width = metrics.text_width(clock_text);
-            let x = PANEL_EDGE
-                + if width < available {
-                    (available - width) / 2
-                } else {
-                    0
-                };
-            let visible = truncate_line(clock_text, available, metrics);
-            drw.text_transparent(
-                metrics,
-                x,
-                text_y,
-                available,
-                text_height,
-                0,
-                &visible,
-                scheme_title().fg,
-            );
             return;
         }
 

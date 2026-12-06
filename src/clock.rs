@@ -11,7 +11,7 @@ use std::error::Error;
 
 use x11::xlib;
 
-use crate::bar::{BORDERPX, CLOCKPAD, Metrics, VERTPADBAR, scheme_norm, scheme_title};
+use crate::bar::{BORDERPX, CLOCKPAD, Metrics, VERTPADBAR, scheme_title};
 use crate::config;
 use crate::drw::Drw;
 use crate::finder::Finder;
@@ -29,6 +29,11 @@ const GL_MODELVIEW: u32 = 0x1700;
 pub struct ClockGl {
     font: GlFont,
     surface: EglSurface,
+    /// Last window this surface was presented to. The same EGL surface backs
+    /// every monitor's clock window, so we only need an XSync round trip when
+    /// switching targets (to ensure the previous XRender composite finished
+    /// reading the shared pixmap before we overwrite it).
+    last_win: xlib::Window,
 }
 
 impl Drop for ClockGl {
@@ -45,7 +50,11 @@ impl ClockGl {
         // The surface constructor leaves its context current, which is
         // required before FreeType glyph textures can be uploaded.
         let font = Finder::gl_font_for_names(dpy, screen, &FONTS)?;
-        Ok(ClockGl { font, surface })
+        Ok(ClockGl {
+            font,
+            surface,
+            last_win: 0,
+        })
     }
 
     /// Draw the clock into the transparent ARGB window. `progress` is `None`
@@ -65,16 +74,22 @@ impl ClockGl {
         progress: Option<f32>,
         focused: bool,
     ) -> Result {
-        // The same EGL surface is reused for every monitor's clock window.
-        // EGL writes it outside the Xlib request stream, so wait for the
-        // previous `map_picture` composite to finish reading it before
-        // clearing (or resizing) it for the next window. Without this, both
-        // monitors could show whichever text was drawn last.
-        drw.sync();
-
         let width = width.max(1);
         let height = height.max(1);
-        if self.surface.size() != (width, height) {
+
+        // The same EGL surface is reused for every monitor's clock window.
+        // EGL writes outside the Xlib stream, so wait for any in-flight XRender
+        // composite that was reading this pixmap before we clear/resize it.
+        // Only needed when switching target windows or resizing (which
+        // reallocates the pixmap). Same-window, same-size redraws are safe:
+        // X serializes requests per drawable and we glFinish() before present.
+        let switched = self.last_win != 0 && self.last_win != win;
+        let resized = self.surface.size() != (width, height);
+        if switched || (resized && self.last_win != 0) {
+            drw.sync();
+        }
+
+        if resized {
             self.surface.resize(width, height)?;
         }
         self.surface.make_current()?;
@@ -94,11 +109,7 @@ impl ClockGl {
         c.matrix_mode(GL_MODELVIEW);
         c.load_identity();
 
-        let scheme = if focused {
-            scheme_title()
-        } else {
-            scheme_norm()
-        };
+        let scheme = scheme_title();
         let fg = scheme.fg;
         let color = (fg[0], fg[1], fg[2]);
         let alpha = fg[3].clamp(0.0, 1.0);
@@ -159,7 +170,10 @@ impl ClockGl {
         }
 
         self.surface.finish()?;
-        drw.map_picture(self.surface.picture(), win, visual, 0, 0, width, height, 0);
+        // Present in one XRender Src request (no clear-then-draw), matching the
+        // clipboard/finder path and avoiding transparent flicker on the overlay.
+        drw.present_picture(self.surface.picture(), win, visual, width, height);
+        self.last_win = win;
         Ok(())
     }
 }

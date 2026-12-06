@@ -496,6 +496,21 @@ fn has_fixed_size(hints: &SizeHints) -> bool {
         && hints.max_h == hints.min_h
 }
 
+/// True when the hints request a window that covers most of the work area,
+/// like a fullscreen window that forgot to set `_NET_WM_STATE_FULLSCREEN`.
+/// Such windows are tiled instead of floating so they do not cover the bar
+/// and the whole monitor.
+fn requests_fullscreen_size(hints: &SizeHints, work_w: i32, work_h: i32) -> bool {
+    let rw = hints.requested_size.map(|(w, _)| w).unwrap_or(0);
+    let rh = hints.requested_size.map(|(_, h)| h).unwrap_or(0);
+    let w = rw.max(hints.min_w);
+    let h = rh.max(hints.min_h);
+    w > 0
+        && h > 0
+        && w as f64 >= work_w as f64 * 0.9
+        && h as f64 >= work_h as f64 * 0.9
+}
+
 /// Floating policy shared by map time and later property updates. EWMH
 /// dialog-like window types, transient/modal windows and fixed-size windows
 /// stay outside the tiling tree. Fixed size is the fallback for clients that
@@ -580,6 +595,9 @@ pub struct Client {
     pub win: Window,
     pub tags: u32,
     pub mon: usize,
+    /// `_NET_WM_PID`, used to place parentless popups (notifications) on the
+    /// monitor already showing the rest of the application.
+    pid: Option<u32>,
     /// dwm's `isfloating`: a floating window is outside the tiling tree.
     pub floating: bool,
     /// Set by Super+W. An explicit user choice outranks the automatic
@@ -613,6 +631,11 @@ pub struct Client {
     pub below: bool,
     pub demands_attention: bool,
     pub hidden: bool,
+    /// Hidden because a fullscreen window covers this monitor. Set when a
+    /// window enters fullscreen on floating windows that were already visible;
+    /// new floating windows spawned afterwards stay mapped. Alt+Tab clears it
+    /// so the window can be brought back while fullscreen is still active.
+    pub fs_hidden: bool,
     pub sticky: bool,
     pub skip_taskbar: bool,
     pub skip_pager: bool,
@@ -742,7 +765,6 @@ struct ClockDrawn {
     y: i32,
     w: i32,
     text: String,
-    focused: bool,
     edge_left: bool,
     edge_right: bool,
     /// Animation frame when the text is rolling. A static frame uses `None`,
@@ -813,6 +835,7 @@ struct Atoms {
     wm_transient_for: u32,
     net_wm_name: u32,
     net_wm_icon: u32,
+    net_wm_pid: u32,
     net_wm_window_type: u32,
     net_wm_window_type_dialog: u32,
     net_wm_window_type_utility: u32,
@@ -1211,11 +1234,13 @@ impl Wm {
             &ChangeWindowAttributesAux::new().event_mask(
                 // No POINTER_MOTION here: without an X grab rwm has nothing to
                 // do with a bare-root move, and a high-rate mouse would wake the
-                // WM for every event. Drags receive motion through the mask
-                // passed to grab_pointer(), and the bar/popup windows select
-                // their own motion events.
+                // WM for every event. ENTER_WINDOW is enough to learn that the
+                // pointer moved onto another monitor's bare desktop. Drags receive
+                // motion through the mask passed to grab_pointer(), and the
+                // bar/popup windows select their own motion events.
                 EventMask::SUBSTRUCTURE_REDIRECT
                     | EventMask::SUBSTRUCTURE_NOTIFY
+                    | EventMask::ENTER_WINDOW
                     | EventMask::KEY_PRESS
                     | EventMask::PROPERTY_CHANGE
                     | EventMask::FOCUS_CHANGE,
@@ -1256,6 +1281,7 @@ impl Wm {
             wm_transient_for: intern(b"WM_TRANSIENT_FOR")?,
             net_wm_name: intern(b"_NET_WM_NAME")?,
             net_wm_icon: intern(b"_NET_WM_ICON")?,
+            net_wm_pid: intern(b"_NET_WM_PID")?,
             net_wm_window_type: intern(b"_NET_WM_WINDOW_TYPE")?,
             net_wm_window_type_dialog: intern(b"_NET_WM_WINDOW_TYPE_DIALOG")?,
             net_wm_window_type_utility: intern(b"_NET_WM_WINDOW_TYPE_UTILITY")?,
@@ -1443,7 +1469,10 @@ impl Wm {
         let pointer = conn.query_pointer(root)?.reply()?;
         let start_mon = monitors
             .iter()
-            .position(|m| m.rect.contains(pointer.root_x as i32, pointer.root_y as i32))
+            .position(|m| {
+                m.rect
+                    .contains(pointer.root_x as i32, pointer.root_y as i32)
+            })
             .unwrap_or(0);
         // Use the root visual for the tray. An ARGB visual would look nicer,
         // but already-running apps (Discord included) create their icon
@@ -2053,15 +2082,21 @@ impl Wm {
     }
 
     /// Whether `win` may be mapped while `fs_owner` owns its monitor. Every
-    /// fullscreen client stays mapped (they form a stack, newest on top), as
-    /// do floating overlays; tiled windows stay hidden behind the stack.
+    /// fullscreen client stays mapped (they form a stack, newest on top).
+    /// Floating overlays spawned after fullscreen also stay mapped, but
+    /// floating windows that were visible when fullscreen was entered are
+    /// hidden (`fs_hidden`) until Alt+Tab brings them back. Tiled windows
+    /// always stay hidden behind the stack.
     fn map_allowed(
         win: Window,
         floating: bool,
         fullscreen: bool,
+        fs_hidden: bool,
         fs_owner: Option<Window>,
     ) -> bool {
-        fs_owner.is_none_or(|owner| owner == win || fullscreen || floating)
+        fs_owner.is_none_or(|owner| {
+            owner == win || fullscreen || (floating && !fs_hidden)
+        })
     }
 
     fn is_managed(&self, win: Window) -> bool {
@@ -2433,6 +2468,14 @@ impl Wm {
             .and_then(|r| r.value32().and_then(|mut it| it.next()))
     }
 
+    fn read_net_wm_pid(&self, win: Window) -> Option<u32> {
+        self.conn
+            .get_property(false, win, self.atoms.net_wm_pid, AtomEnum::CARDINAL, 0, 1)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut it| it.next()))
+    }
+
     /// `_NET_WM_STRUT_PARTIAL` (preferred) or `_NET_WM_STRUT`, cached on the
     /// client so work-area updates never block on the X server.
     fn read_strut(&self, win: Window) -> Option<[u32; 4]> {
@@ -2697,6 +2740,38 @@ impl Wm {
             .into_iter()
             .find(|(w, _)| *w == win)
             .map(|(_, r)| r)
+    }
+
+    /// The monitor already showing the transient parent. A dialog belongs on
+    /// its parent's monitor even when the pointer is somewhere else, so this is
+    /// consulted before falling back to the monitor under the pointer.
+    fn transient_monitor(&self, transient: Option<Window>) -> Option<usize> {
+        let parent = transient?;
+        self.clients
+            .iter()
+            .find(|c| c.win == parent)
+            .map(|c| c.mon)
+    }
+
+    /// The monitor of an application identified by `_NET_WM_PID`. Parentless
+    /// notification windows (Chromium/Electron set the type but not
+    /// `WM_TRANSIENT_FOR`) use this instead of following the pointer onto an
+    /// unrelated monitor. A focused window of the process is the best anchor,
+    /// otherwise the most recently stacked one is used.
+    fn pid_monitor(&self, pid: u32) -> Option<usize> {
+        let same_app = |c: &&Client| c.pid == Some(pid);
+        for (mi, m) in self.monitors.iter().enumerate() {
+            if let Some(sel) = m.sel {
+                if self.clients.iter().filter(same_app).any(|c| c.win == sel && c.mon == mi) {
+                    return Some(mi);
+                }
+            }
+        }
+        self.clients
+            .iter()
+            .filter(same_app)
+            .max_by_key(|c| c.stack_seq)
+            .map(|c| c.mon)
     }
 
     /// The box of a client's transient parent, when it is managed. A tiled
@@ -3307,6 +3382,22 @@ impl Wm {
         Some((centered_bar_x(left, right, cw, cw)?, cw))
     }
 
+    /// Whether the fixed text clock is shown over monitor `mi`'s center window.
+    /// Finder and the clipboard show it only while their query is empty, so the
+    /// idle prompt is the clock and typing replaces it with the search text.
+    fn clock_text_over_center(&self, mi: usize) -> bool {
+        if mi != self.selmon {
+            return true;
+        }
+        if self.finder.is_active() {
+            return self.finder.query_is_empty();
+        }
+        if self.clipboard.is_active() {
+            return self.clipboard.query_is_empty();
+        }
+        !self.notification.is_center_active()
+    }
+
     /// Maps or unmaps a bar window only when its state actually changes. The
     /// old code sent MapWindow for every mapped window on every bar frame.
     fn set_mapped(&self, win: Window, map: bool) -> Result {
@@ -3364,11 +3455,7 @@ impl Wm {
         if self.geom_cache.borrow().get(&win) == Some(&key) {
             return Ok(false);
         }
-        let mut aux = ConfigureWindowAux::new()
-            .x(x)
-            .y(y)
-            .width(w)
-            .height(h);
+        let mut aux = ConfigureWindowAux::new().x(x).y(y).width(w).height(h);
         if let Some(border) = border {
             aux = aux.border_width(border);
         }
@@ -3515,7 +3602,7 @@ impl Wm {
             self.clock_place(mi).is_some()
         };
         let mut show_clock_text = false;
-        if !finder_center && !clipboard_center && !notification_center {
+        if self.clock_text_over_center(mi) {
             if let Some((tx, tw)) = self.clock_text_place(mi) {
                 self.place_cached(m.barclockwin, tx, m.by, tw, bh)?;
                 show_clock_text = true;
@@ -3536,9 +3623,10 @@ impl Wm {
                 }
             }
         }
-        // The text window is hidden while Finder, the clipboard or a
-        // notification owns the center window. When it comes back it is mapped
-        // above the visualizer and forced to repaint its backing pixels.
+        // The text window is hidden while a notification owns the center window,
+        // and while Finder or the clipboard has typed text in its query. When it
+        // comes back it is mapped above the visualizer and forced to repaint its
+        // backing pixels.
         let clock_text_was_shown = self.bar_mapped.borrow().contains(&m.barclockwin);
         self.set_mapped(m.barclockwin, show_clock_text)?;
         if show_clock_text && !clock_text_was_shown {
@@ -3708,6 +3796,9 @@ impl Wm {
         if above {
             let aux = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
             self.conn.configure_window(m.barcenterwin, &aux)?;
+            if m.barclockwin != 0 {
+                self.conn.configure_window(m.barclockwin, &aux)?;
+            }
             if m.finder_markerwin != 0 {
                 self.conn.configure_window(m.finder_markerwin, &aux)?;
             }
@@ -4500,10 +4591,16 @@ impl Wm {
 
     /// Super+H: iconify the focused client. `arrange()` then unmaps it, lets its
     /// tile collapse and focuses the next visible client on the same monitor.
+    /// A fullscreen window cannot be iconified until it leaves fullscreen.
     fn iconify(&mut self) -> Result {
         let Some(win) = self.monitors[self.selmon].sel else {
             return Ok(());
         };
+        if let Some(idx) = self.client_index_of(win) {
+            if self.clients[idx].fullscreen {
+                return Ok(());
+            }
+        }
         self.set_hidden(win, true)?;
         self.arrange()
     }
@@ -4619,17 +4716,19 @@ impl Wm {
         // `view()` changes the tag set before `arrange()` runs, so windows from
         // the tag we just switched away from are no longer "visible" here and
         // must not be left mapped on top of the fullscreen stack.
-        for c in &self.clients {
+        let shown_on = |c: &Client| {
             let owner = fullscreen
                 .get(c.mon)
                 .and_then(|stack| stack.first().map(|(_, w)| *w));
-            let shown =
-                self.is_visible(c) && Self::map_allowed(c.win, c.floating, c.fullscreen, owner);
-            if shown {
-                self.wm_map(c.win)?;
-            } else {
-                self.unmap_hidden_client(c)?;
-            }
+            self.is_visible(c) && Self::map_allowed(c.win, c.floating, c.fullscreen, c.fs_hidden, owner)
+        };
+        // Map the newly visible windows before unmapping the old ones, so a
+        // workspace switch never leaves an empty frame in between.
+        for c in self.clients.iter().filter(|c| shown_on(c)) {
+            self.wm_map(c.win)?;
+        }
+        for c in self.clients.iter().filter(|c| !shown_on(c)) {
+            self.unmap_hidden_client(c)?;
         }
         let placed: HashMap<Window, (Rect, bool)> = boxes
             .iter()
@@ -4874,13 +4973,31 @@ impl Wm {
             .unwrap_or(true);
         let pointer = self.conn.query_pointer(self.root)?.reply()?;
         let (mx, my) = (pointer.root_x as i32, pointer.root_y as i32);
-        let mi = initial_mon
-            .filter(|&m| m < self.monitors.len())
-            .unwrap_or_else(|| self.monitor_at(mx, my));
 
         let hints = self.read_size_hints(win).unwrap_or_default();
         let transient_for = self.read_transient_for(win);
         let win_type = self.read_win_type(win);
+        let pid = self.read_net_wm_pid(win);
+        // Dialogs and popups belong on the monitor showing their parent. A
+        // notification window without `WM_TRANSIENT_FOR` is instead matched to
+        // the monitor of its application by `_NET_WM_PID`, so a popup for a
+        // window on monitor 1 does not appear on monitor 2 just because the
+        // pointer happens to be there. The pointer remains the fallback.
+        let mi = initial_mon
+            .filter(|&m| m < self.monitors.len())
+            .or_else(|| self.transient_monitor(transient_for))
+            .or_else(|| {
+                (win_type == WinType::Notification)
+                    .then(|| pid.and_then(|pid| self.pid_monitor(pid)))
+                    .flatten()
+            })
+            .unwrap_or_else(|| self.monitor_at(mx, my));
+        eprintln!(
+            "DEBUG manage win={win:#x} type={win_type:?} pid={pid:?} transient={transient_for:?} pointer_mon={} chosen_mon={mi} pid_mon={:?}",
+            self.monitor_at(mx, my),
+            pid.and_then(|p| self.pid_monitor(p)),
+        );
+
         let is_modal = self.read_net_wm_state_modal(win);
         let initial_fullscreen = self
             .read_net_wm_state(win)
@@ -4890,8 +5007,14 @@ impl Wm {
 
         // EWMH dialog-like types, transients and modal windows float; so do
         // windows whose size hints allow exactly one size, like updater popups
-        // that forget to set an EWMH window type.
-        let should_float = wants_floating(win_type, transient_for, is_modal, &hints);
+        // that forget to set an EWMH window type. A window that requests a
+        // fullscreen-sized window without the fullscreen state is tiled instead
+        // so it does not cover the whole monitor.
+        let work = self.work(mi);
+        let fullscreen_sized =
+            requests_fullscreen_size(&hints, work.w as i32, work.h as i32) && !initial_fullscreen;
+        let should_float =
+            wants_floating(win_type, transient_for, is_modal, &hints) && !fullscreen_sized;
 
         // Dock/Desktop: for now, do not tile normally in a heavy way; float them out of the way
         let is_dock_or_desktop = matches!(win_type, WinType::Dock | WinType::Desktop);
@@ -4937,6 +5060,16 @@ impl Wm {
             // the transient parent. An explicit hint position wins over both.
             let parent = self.transient_geometry(transient_for, mi);
             geom = floating_geometry(&hints, self.work(mi), parent, BORDERPX);
+            // Popup menus are positioned by the app (near the cursor or parent).
+            // Bypass the work-area position filter and clamp so a context menu
+            // can appear at the exact coordinates the app requested.
+            if win_type == WinType::PopupMenu {
+                if let Some((hx, hy)) = hints.requested_pos {
+                    let (ox, oy) = gravity_offset(hints.gravity, geom.w as i32, geom.h as i32);
+                    geom.x = hx - ox;
+                    geom.y = hy - oy;
+                }
+            }
         }
 
         let stack_seq = self.next_stack_seq();
@@ -4967,12 +5100,13 @@ impl Wm {
                 win,
                 tags,
                 mon: mi,
+                pid,
                 floating: should_float || is_dock_or_desktop,
                 float_override: None,
                 stack_seq,
                 dragging: false,
                 geom,
-                auto_place: true,
+                auto_place: win_type != WinType::PopupMenu,
                 hints,
                 edge_wins,
                 transient_for,
@@ -4985,6 +5119,7 @@ impl Wm {
                 below: false,
                 demands_attention: false,
                 hidden: false,
+                fs_hidden: false,
                 sticky: false,
                 skip_taskbar: false,
                 skip_pager: false,
@@ -4998,8 +5133,17 @@ impl Wm {
         );
         self.rebuild_client_index();
         self.track_client(win, initial_mapped);
-        self.selmon = mi;
-        self.monitors[mi].sel = Some(win);
+        // Don't let a tiled window spawned behind a fullscreen stack steal
+        // selection/focus. It will be unmapped by arrange(); keeping the
+        // fullscreen (or current) selection means actions like Super+F target
+        // the visible window, not the hidden one.
+        let hidden_by_fullscreen = self.monitor_fullscreen(mi)
+            && !(should_float || is_dock_or_desktop)
+            && !initial_fullscreen;
+        if !hidden_by_fullscreen {
+            self.selmon = mi;
+            self.monitors[mi].sel = Some(win);
+        }
         // Every managed client gets both state properties. A client adopted
         // while unmapped is iconic from the start, not just one hidden later.
         let _ = self.sync_map_state(win);
@@ -5013,14 +5157,9 @@ impl Wm {
                 let _ = self.sync_client_wm_state(c);
             }
         }
-        // Focus-follows-mouse is pointless while the pointer is on a
-        // fullscreen monitor, and EnterNotify would wake the WM for every
-        // mouse movement. The subscription is restored by sync_bar_suspended.
-        let mask = if self.bar_suspended {
-            EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE
-        } else {
-            EventMask::ENTER_WINDOW | EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE
-        };
+        // Focus-follows-mouse needs EnterNotify even on fullscreen monitors so
+        // monitor crossings restore focus when the pointer returns.
+        let mask = EventMask::ENTER_WINDOW | EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE;
         self.conn
             .change_window_attributes(win, &ChangeWindowAttributesAux::new().event_mask(mask))?;
         self.grab_buttons(win)?;
@@ -5396,24 +5535,20 @@ impl Wm {
             return;
         }
         self.bar_suspended = suspended;
-        // EnterNotify is only useful for focus-follows-mouse. While the
-        // pointer's monitor is fullscreen there is no bar to hover and the
-        // fullscreen client already owns focus; unsubscribing keeps mouse
-        // movement from waking the WM at all.
-        let client_mask = if suspended {
-            EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE
-        } else {
-            EventMask::ENTER_WINDOW | EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE
-        };
-        for c in &self.clients {
-            let _ = self.conn.change_window_attributes(
-                c.win,
-                &ChangeWindowAttributesAux::new().event_mask(client_mask),
-            );
-        }
         self.set_touchpad_suspended(suspended);
         if let Some(level) = self.clock_level.as_ref() {
             crate::sound::set_paused(level, suspended);
+        }
+        // Leaving fullscreen must pick up wherever the pointer is now, or the
+        // highlight/focus can stay stale after a monitor crossing.
+        if !suspended
+            && let Some(pointer) = self
+                .conn
+                .query_pointer(self.root)
+                .ok()
+                .and_then(|c| c.reply().ok())
+        {
+            let _ = self.activate_monitor_at(pointer.root_x as i32, pointer.root_y as i32);
         }
         self.bar_dirty = true;
     }
@@ -5675,10 +5810,9 @@ impl Wm {
         let win = self.monitors[mi].barcenterwin;
         let screen = self.drw.screen();
         let visual = self.finder_argb_visual_ptr;
-        let clock_text = self.clock.clone();
         if self
             .clipboard
-            .draw(&self.metrics, screen, visual, win as u64, &clock_text)
+            .draw(&self.metrics, screen, visual, win as u64)
             .is_err()
         {
             // A failed XRender init must not kill the WM loop; drop the modal
@@ -6014,18 +6148,20 @@ impl Wm {
     /// and focus did not change is not touched at all, so PipeWire noise cannot
     /// keep the compositor busy.
     fn draw_clock(&mut self, mi: usize) -> Result {
+        if mi == self.selmon
+            && (self.finder.is_active()
+                || self.clipboard.is_active()
+                || self.notification.is_center_active())
+        {
+            return self.draw_clock_text(mi);
+        }
         let m = &self.monitors[mi];
         let Some((x, w)) = self.clock_place(mi) else {
             return Ok(());
         };
-        let Some((tx, tw)) = self.clock_text_place(mi) else {
-            return Ok(());
-        };
-        let (vizwin, clockwin, y) = (m.barcenterwin, m.barclockwin, m.by);
+        let (vizwin, y) = (m.barcenterwin, m.by);
         let focused = mi == self.selmon;
         let bh = self.bar_h();
-        let extra_left = self.clock_left_extra(mi);
-        let extra_right = self.clock_right_extra(mi);
 
         // The visualizer is the ordinary center window: chrome only, no text.
         let viz_key = ClockDrawn {
@@ -6033,7 +6169,6 @@ impl Wm {
             y,
             w,
             text: String::new(),
-            focused,
             edge_left: true,
             edge_right: true,
             roll: None,
@@ -6047,7 +6182,9 @@ impl Wm {
             self.drw.clock_bar(dw as i32, focused);
             if self.finder_argb_visual != 0 && !self.finder_argb_visual_ptr.is_null() {
                 // XCopyArea would raise BadMatch against the 32-bit ARGB window.
-                self.drw.map_argb(
+                // Single Src present avoids the clear+composite flicker of map_picture.
+                self.drw.present_picture(
+                    self.drw.picture(),
                     vizwin as x11::xlib::Window,
                     self.finder_argb_visual_ptr,
                     dw,
@@ -6058,6 +6195,26 @@ impl Wm {
             }
             self.clock_drawn.borrow_mut().insert(vizwin, viz_key);
         }
+
+        self.draw_clock_text(mi)
+    }
+
+    /// Draws the fixed text clock window over monitor `mi`'s center. Finder and
+    /// the clipboard reuse it for their idle prompt, so it never touches the
+    /// visualizer window that is the popup itself.
+    fn draw_clock_text(&mut self, mi: usize) -> Result {
+        if !self.clock_text_over_center(mi) {
+            return Ok(());
+        }
+        let Some((tx, tw)) = self.clock_text_place(mi) else {
+            return Ok(());
+        };
+        let m = &self.monitors[mi];
+        let (clockwin, y) = (m.barclockwin, m.by);
+        let focused = mi == self.selmon;
+        let bh = self.bar_h();
+        let extra_left = self.clock_left_extra(mi);
+        let extra_right = self.clock_right_extra(mi);
 
         // The text is fixed at the clock base, independent of the visualizer
         // width, and is drawn in a separate input-transparent window. With an
@@ -6080,7 +6237,6 @@ impl Wm {
             y,
             w: tw,
             text: self.clock.clone(),
-            focused,
             edge_left: clock_overlay || extra_left == 0,
             edge_right: clock_overlay || extra_right == 0,
             roll: roll_frame,
@@ -6112,7 +6268,7 @@ impl Wm {
                     let drw = self.clock_drw.as_mut().expect("clock overlay context");
                     drw.resize(dw, dh);
                     drw.clock_text_overlay(metrics, dw as i32, &clock_key.text, focused);
-                    drw.map_argb(clockwin as x11::xlib::Window, visual, dw, dh);
+                    drw.present_picture(drw.picture(), clockwin as x11::xlib::Window, visual, dw, dh);
                 }
             } else {
                 self.drw.resize(dw, dh);
@@ -6193,7 +6349,7 @@ impl Wm {
 
             let tlw = b.tlw.max(1) as u32;
             key.clear();
-            let _ = write!(&mut key, "title:{tlw}:{title:?}:{focused}:{icon_id}");
+            let _ = write!(&mut key, "title:{tlw}:{title:?}:{icon_id}");
             if self.section_changed(titlewin, &key) {
                 self.drw.resize(tlw, bh as u32);
                 self.drw.title(
@@ -6209,7 +6365,7 @@ impl Wm {
 
             let kw = b.kw.max(1) as u32;
             key.clear();
-            let _ = write!(&mut key, "kb:{kw}:{kbstr}:{focused}");
+            let _ = write!(&mut key, "kb:{kw}:{kbstr}");
             if self.section_changed(kbwin, &key) {
                 self.drw.resize(kw, bh as u32);
                 self.drw.kb(&self.metrics, kw as i32, &kbstr, focused);
@@ -6272,13 +6428,7 @@ impl Wm {
                     self.bar_drawn.borrow_mut().insert(rightwin, key.clone());
                 }
             }
-            if !(mi == self.selmon
-                && (self.finder.is_active()
-                    || self.clipboard.is_active()
-                    || self.notification.is_center_active()))
-            {
-                self.draw_clock(mi)?;
-            }
+            self.draw_clock(mi)?;
         }
         self.conn.flush()?;
         self.force_windows.borrow_mut().clear();
@@ -6446,12 +6596,7 @@ impl Wm {
         } else if clock_anim {
             // Only the center window's width changed: redraw just the clocks.
             for mi in 0..self.monitors.len() {
-                if self.monitors[mi].showbar
-                    && !(mi == self.selmon
-                        && (self.finder.is_active()
-                            || self.clipboard.is_active()
-                            || self.notification.is_center_active()))
-                {
+                if self.monitors[mi].showbar {
                     self.draw_clock(mi)?;
                 }
             }
@@ -7082,41 +7227,49 @@ impl Wm {
                                 geom.h
                             },
                         };
-                        let m = self.monitors[mi].rect;
-                        if rect.x >= m.x + m.w as i32 {
-                            rect.x = m.x + m.w as i32 - rect.w as i32;
-                        }
-                        if rect.y >= m.y + m.h as i32 {
-                            rect.y = m.y + m.h as i32 - rect.h as i32;
-                        }
-                        if rect.x + rect.w as i32 <= m.x {
-                            rect.x = m.x;
-                        }
-                        if rect.y + rect.h as i32 <= m.y {
-                            rect.y = m.y;
-                        }
-                        let pos_mask = u16::from(ConfigWindow::X) | u16::from(ConfigWindow::Y);
-                        let asked_position = mask & pos_mask != 0;
-                        // Ignore the (0,0) default many toolkits send: they
-                        // still expect the WM to center a fresh dialog.
-                        let placeholder = asked_position
-                            && e.x == 0
-                            && e.y == 0
-                            && !self.clients[idx].hints.user_position;
-                        if asked_position && !placeholder {
-                            // The client (or the user via a launcher) picked a
-                            // position: stop auto-centering this window.
+                        if self.clients[idx].win_type == WinType::PopupMenu {
+                            // Popup menus are positioned by the app (context
+                            // menus, tray popups). Accept the requested geometry
+                            // without monitor clamping or recentering.
                             self.clients[idx].auto_place = false;
-                        } else if self.clients[idx].auto_place {
-                            // Size-only request: keep the dialog centered at
-                            // its new size, or over its transient parent.
-                            let (x, y) = self.auto_float_origin(
-                                &self.clients[idx],
-                                rect.w as i32,
-                                rect.h as i32,
-                            );
-                            rect.x = x;
-                            rect.y = y;
+                        } else {
+                            let m = self.monitors[mi].rect;
+                            if rect.x >= m.x + m.w as i32 {
+                                rect.x = m.x + m.w as i32 - rect.w as i32;
+                            }
+                            if rect.y >= m.y + m.h as i32 {
+                                rect.y = m.y + m.h as i32 - rect.h as i32;
+                            }
+                            if rect.x + rect.w as i32 <= m.x {
+                                rect.x = m.x;
+                            }
+                            if rect.y + rect.h as i32 <= m.y {
+                                rect.y = m.y;
+                            }
+                            let pos_mask =
+                                u16::from(ConfigWindow::X) | u16::from(ConfigWindow::Y);
+                            let asked_position = mask & pos_mask != 0;
+                            // Ignore the (0,0) default many toolkits send: they
+                            // still expect the WM to center a fresh dialog.
+                            let placeholder = asked_position
+                                && e.x == 0
+                                && e.y == 0
+                                && !self.clients[idx].hints.user_position;
+                            if asked_position && !placeholder {
+                                // The client (or the user via a launcher) picked a
+                                // position: stop auto-centering this window.
+                                self.clients[idx].auto_place = false;
+                            } else if self.clients[idx].auto_place {
+                                // Size-only request: keep the dialog centered at
+                                // its new size, or over its transient parent.
+                                let (x, y) = self.auto_float_origin(
+                                    &self.clients[idx],
+                                    rect.w as i32,
+                                    rect.h as i32,
+                                );
+                                rect.x = x;
+                                rect.y = y;
+                            }
                         }
                         self.clients[idx].geom = rect;
                         self.place_floating(e.window)?;
@@ -7193,6 +7346,15 @@ impl Wm {
                 if finder_crossing {
                     return Ok(());
                 }
+                // Moving the pointer to another monitor selects it and unfocuses
+                // the previously focused monitor's window. This must run before
+                // the focus-hold gate below: a crossing during that 120 ms window
+                // is the only event this monitor change will ever produce, and
+                // the pointer does not generate another one while it stays put.
+                if !self.pointer_grabbed && !self.finder.is_active() && !self.clipboard.is_active()
+                {
+                    self.activate_monitor_at(e.root_x as i32, e.root_y as i32)?;
+                }
                 // A pointer grab keeps focus on the client being moved or
                 // resized even when the pointer crosses a window stacked over
                 // it. The same hold protects an explicit Alt+Tab focus from the
@@ -7202,11 +7364,6 @@ impl Wm {
                 }
                 if self.notification_enter(&e)? {
                     return Ok(());
-                }
-                // Moving the pointer to another monitor selects it and unfocuses
-                // the previously focused monitor's window.
-                if !self.finder.is_active() && !self.clipboard.is_active() {
-                    self.activate_monitor_at(e.root_x as i32, e.root_y as i32)?;
                 }
                 if let Some(mi) = self
                     .monitors
@@ -7458,8 +7615,11 @@ impl Wm {
                             c.hints,
                         )
                     };
-                    let old_float = wants_floating(win_type, transient, is_modal, &old_hints);
-                    let new_float = wants_floating(win_type, transient, is_modal, &hints);
+                    let work = self.work(mon);
+                    let old_float = wants_floating(win_type, transient, is_modal, &old_hints)
+                        && !requests_fullscreen_size(&old_hints, work.w as i32, work.h as i32);
+                    let new_float = wants_floating(win_type, transient, is_modal, &hints)
+                        && !requests_fullscreen_size(&hints, work.w as i32, work.h as i32);
                     self.clients[idx].hints = hints;
                     // A client may publish its fixed size only after mapping;
                     // move it out of (or back into) the tiling tree then. A
@@ -7524,8 +7684,15 @@ impl Wm {
                     self.clients[idx].transient_for = transient_for;
                     self.clients[idx].win_type = win_type;
                     self.clients[idx].is_modal = is_modal;
+                    let work = self.work(mon);
+                    let fs_sized = requests_fullscreen_size(
+                        &self.clients[idx].hints,
+                        work.w as i32,
+                        work.h as i32,
+                    ) && !wants_fullscreen;
                     let want_float =
-                        wants_floating(win_type, transient_for, is_modal, &self.clients[idx].hints)
+                        (wants_floating(win_type, transient_for, is_modal, &self.clients[idx].hints)
+                            && !fs_sized)
                             || matches!(win_type, WinType::Dock | WinType::Desktop);
                     // rwm writes HIDDEN (and the other WM-owned state atoms)
                     // itself whenever a tag switch maps or unmaps a client.
@@ -8432,18 +8599,18 @@ impl Wm {
 
         let target_bit = 1u32 << target;
         let (target_boxes, target_owner) = self.target_geometry(mi, target);
-        // (window, committed geometry, tags, hidden, floating, fullscreen)
-        let seeds: Vec<(Window, Rect, u32, bool, bool, bool)> = self
+        // (window, committed geometry, tags, hidden, floating, fullscreen, fs_hidden)
+        let seeds: Vec<(Window, Rect, u32, bool, bool, bool, bool)> = self
             .clients
             .iter()
             .filter(|c| c.mon == mi)
-            .map(|c| (c.win, c.geom, c.tags, c.hidden, c.floating, c.fullscreen))
+            .map(|c| (c.win, c.geom, c.tags, c.hidden, c.floating, c.fullscreen, c.fs_hidden))
             .collect();
 
         let mut saved = Vec::with_capacity(seeds.len());
         let mut to_map = Vec::new();
         let ww = self.monitors[mi].ww;
-        for (win, geom, tags, hidden, floating, fullscreen) in seeds {
+        for (win, geom, tags, hidden, floating, fullscreen, fs_hidden) in seeds {
             let is_current = tags & current_tags != 0;
             let is_target = tags & target_bit != 0;
             let was_mapped = self
@@ -8480,7 +8647,7 @@ impl Wm {
                 && !is_current
                 && !was_mapped
                 && !hidden
-                && Self::map_allowed(win, floating, fullscreen, target_owner)
+                && Self::map_allowed(win, floating, fullscreen, fs_hidden, target_owner)
             {
                 to_map.push(win);
             }
@@ -9485,12 +9652,48 @@ impl Wm {
         self.arrange()
     }
 
+    /// Whether the pointer currently sits inside `win`'s outer box. A floating
+    /// overlay that spawned while a fullscreen client covers the monitor steals
+    /// the selection; Super+F uses this to tell apart "pointer is on the
+    /// overlay" (fullscreen it on top of the stack) from "pointer is still on
+    /// the fullscreen window" (toggle that one instead).
+    fn pointer_over_client(&self, win: Window) -> Result<bool> {
+        let Some(c) = self
+            .client_index_of(win)
+            .and_then(|idx| self.clients.get(idx))
+        else {
+            return Ok(false);
+        };
+        let rect = self.geometry(c.mon, win).unwrap_or(c.geom);
+        let (px, py) = self.pointer_root()?;
+        Ok(rect.contains(px, py))
+    }
+
     fn toggle_fullscreen(&mut self) -> Result {
         let mi = self.selmon;
         let Some(sel) = self.monitors[mi].sel else {
             return Ok(());
         };
-        self.toggle_fullscreen_for(sel)
+        // A floating overlay (dialog, notification, ...) that spawns while a
+        // fullscreen client covers the monitor steals the selection even though
+        // the pointer never moved onto it. Super+F should still act on the
+        // fullscreen window then, unless the pointer is actually hovering the
+        // overlay: in that case the user clearly means to fullscreen it on top
+        // of the stack.
+        let target = if self.monitor_fullscreen(mi)
+            && self
+                .client_index_of(sel)
+                .is_some_and(|idx| self.clients[idx].floating && !self.clients[idx].fullscreen)
+            && !self.pointer_over_client(sel)?
+        {
+            self.fullscreen_windows(mi)
+                .first()
+                .map(|&(_, w)| w)
+                .unwrap_or(sel)
+        } else {
+            sel
+        };
+        self.toggle_fullscreen_for(target)
     }
 
     fn sync_client_wm_state(&self, c: &Client) -> Result {
@@ -9574,6 +9777,12 @@ impl Wm {
                     *tree = Some(tree::append(tree.take(), win, area));
                 }
             }
+            // Un-hide every floating window that was hidden by fullscreen.
+            for c in self.clients.iter_mut() {
+                if c.mon == mi && c.fs_hidden {
+                    c.fs_hidden = false;
+                }
+            }
             let _ = self.sync_client_wm_state(&self.clients[idx]);
         } else {
             // enter fullscreen: keep current tiling/floating state but cover screen
@@ -9591,6 +9800,21 @@ impl Wm {
                 w: mrect.w,
                 h: mrect.h,
             };
+            // Hide every floating window that was already visible on this
+            // monitor when fullscreen is entered. Floating windows spawned
+            // afterwards keep fs_hidden = false and stay mapped.
+            let to_hide: Vec<usize> = self
+                .clients
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    c.mon == mi && c.floating && !c.fullscreen && self.is_visible(c)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            for i in to_hide {
+                self.clients[i].fs_hidden = true;
+            }
             let _ = self.sync_client_wm_state(&self.clients[idx]);
         }
         self.arrange()
@@ -9732,6 +9956,13 @@ impl Wm {
         let c = order[next];
         self.monitors[mi].sel = Some(c);
         if has_fullscreen {
+            // Bring the selected floating window back if it was hidden by
+            // fullscreen. It stays mapped from now on until fullscreen exits.
+            if let Some(idx) = self.client_index_of(c) {
+                if self.clients[idx].fs_hidden {
+                    self.clients[idx].fs_hidden = false;
+                }
+            }
             // Re-run the fullscreen map/stack gate so an overlay picked with
             // Alt+Tab gets raised. Tiled windows are never in `order` here and
             // stay unmapped behind the fullscreen stack.
@@ -10383,14 +10614,19 @@ mod tests {
     #[test]
     fn map_allowed_keeps_every_fullscreen_window_and_floating_overlays() {
         // No fullscreen client: every visible window may map.
-        assert!(Wm::map_allowed(1, false, false, None));
-        assert!(Wm::map_allowed(2, true, false, None));
+        assert!(Wm::map_allowed(1, false, false, false, None));
+        assert!(Wm::map_allowed(2, true, false, false, None));
         // With a fullscreen stack, all fullscreen clients stay mapped (the
         // newest one is the owner), plus floating overlays. Tiled windows do not.
-        assert!(Wm::map_allowed(1, false, true, Some(1)));
-        assert!(Wm::map_allowed(2, false, true, Some(1)));
-        assert!(Wm::map_allowed(2, true, false, Some(1)));
-        assert!(!Wm::map_allowed(2, false, false, Some(1)));
+        assert!(Wm::map_allowed(1, false, true, false, Some(1)));
+        assert!(Wm::map_allowed(2, false, true, false, Some(1)));
+        assert!(Wm::map_allowed(2, true, false, false, Some(1)));
+        assert!(!Wm::map_allowed(2, false, false, false, Some(1)));
+        // A floating window hidden by fullscreen (fs_hidden) stays unmapped
+        // until Alt+Tab brings it back.
+        assert!(!Wm::map_allowed(2, true, false, true, Some(1)));
+        // Once Alt+Tab clears fs_hidden, it maps normally again.
+        assert!(Wm::map_allowed(2, true, false, false, Some(1)));
     }
 
     #[test]

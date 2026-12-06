@@ -185,7 +185,6 @@ struct CachedBattery {
 #[derive(Clone, PartialEq, Eq)]
 struct ClockTextKey {
     text: String,
-    focused: bool,
     w: i32,
     h: i32,
 }
@@ -1162,12 +1161,7 @@ impl Drw {
         if let Some(name) = name {
             let tw = w - x;
             if tw > 0 {
-                let scheme = if focused {
-                    scheme_title()
-                } else {
-                    scheme_norm()
-                };
-                self.text(m, x, 0, tw, bh, title_lpad, name, scheme);
+                self.text(m, x, 0, tw, bh, title_lpad, name, scheme_title());
             }
         }
     }
@@ -1176,11 +1170,7 @@ impl Drw {
     pub fn kb(&mut self, m: &Metrics, w: i32, text: &str, focused: bool) {
         let bh = self.h as i32;
         let bh_n = bh - BORDERPX * 2;
-        let scheme = if focused {
-            scheme_title()
-        } else {
-            scheme_norm()
-        };
+        let scheme = scheme_title();
         self.rect(0, 0, w, bh, col(CLRBORDER));
         self.rect(0, BORDERPX, w, bh_n, scheme.bg);
         self.text(
@@ -1424,11 +1414,7 @@ impl Drw {
     pub fn clock_bar(&mut self, w: i32, focused: bool) {
         let bh = self.h as i32;
         let bh_n = bh - BORDERPX * 2;
-        let scheme = if focused {
-            scheme_title()
-        } else {
-            scheme_norm()
-        };
+        let scheme = scheme_title();
         self.rect(0, 0, w, bh, col(CLRBORDER));
         self.rect(0, BORDERPX, w, bh_n, scheme.bg);
     }
@@ -1451,11 +1437,7 @@ impl Drw {
         let bh_n = bh - BORDERPX * 2;
         let tcw = m.text_width(clock) + 2 * CLOCKPAD;
         let x = ((w - tcw) / 2).max(0);
-        let scheme = if focused {
-            scheme_title()
-        } else {
-            scheme_norm()
-        };
+        let scheme = scheme_title();
         let (ty, th) = (BORDERPX + VERTPADBAR / 2, bh - VERTPADBAR);
         self.rect(0, 0, w, bh, col(CLRBORDER));
         self.rect(0, BORDERPX, w, bh_n, scheme.bg);
@@ -1465,7 +1447,7 @@ impl Drw {
         if !edge_right {
             self.rect(w - BORDERPX, 0, BORDERPX, bh, scheme.bg);
         }
-        let picture = self.clock_text_picture(m, clock, focused, tcw, th, scheme);
+        let picture = self.clock_text_picture(m, clock, tcw, th, scheme);
         if picture != 0 {
             self.clear_clip();
             self.pic(x, ty, tcw as u32, th as u32, picture);
@@ -1482,11 +1464,7 @@ impl Drw {
         self.clear();
         let tcw = m.text_width(clock) + 2 * CLOCKPAD;
         let x = ((w - tcw) / 2).max(0);
-        let scheme = if focused {
-            scheme_title()
-        } else {
-            scheme_norm()
-        };
+        let scheme = scheme_title();
         let (ty, th) = (BORDERPX + VERTPADBAR / 2, self.h as i32 - VERTPADBAR);
         self.clear_clip();
         self.text_transparent(m, x, ty, tcw, th, CLOCKPAD, clock, scheme.fg);
@@ -1499,14 +1477,12 @@ impl Drw {
         &mut self,
         m: &Metrics,
         text: &str,
-        focused: bool,
         w: i32,
         h: i32,
         s: Scheme,
     ) -> Picture {
         let key = ClockTextKey {
             text: text.to_owned(),
-            focused,
             w,
             h,
         };
