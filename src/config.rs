@@ -1,5 +1,89 @@
 //! Layout settings, named after AnDWM's config.def.h. Edit and rebuild.
 
+/// One pinned dock application. `desktop` names the file inside the usual
+/// application directories; it supplies the launcher icon and command. The
+/// window's `WM_CLASS` instance or class is matched case-insensitively against
+/// `classes`, so a browser whose instance is `Navigator` still groups with its
+/// `zen` class.
+pub struct DockApp {
+    pub desktop: &'static str,
+    pub classes: &'static [&'static str],
+}
+
+/// config.h `dockapps`: pinned applications, left to right. A pinned app shows
+/// its launcher only while it has no windows anywhere. As soon as it has a
+/// window on the current workspace, one icon per window replaces the launcher.
+pub const DOCK_APPS: &[DockApp] = &[
+    DockApp {
+        desktop: "zen.desktop",
+        classes: &["zen", "navigator"],
+    },
+    DockApp {
+        desktop: "nemo.desktop",
+        classes: &["nemo"],
+    },
+    DockApp {
+        desktop: "kitty.desktop",
+        classes: &["kitty"],
+    },
+    DockApp {
+        desktop: "discord.desktop",
+        classes: &["discord"],
+    },
+];
+/// Base icon side in pixels at rest.
+pub const DOCK_ICON_SIZE: i32 = 44;
+/// Icon side under the pointer.
+pub const DOCK_ICON_MAX: i32 = 68;
+/// Horizontal gap between resting icons.
+pub const DOCK_ICON_GAP: i32 = 10;
+/// Equal padding around the resting icons: above/below them in the
+/// background, and left/right at the ends of the row.
+pub const DOCK_PADDING: i32 = 12;
+/// Gap below the pill, which is also the reveal trigger height.
+pub const DOCK_BOTTOM_MARGIN: i32 = 12;
+/// Extra pixels added to each side of the hover trigger strip, so the dock
+/// reveals even when the pointer is a bit outside the resting icon row.
+pub const DOCK_TRIGGER_EXTRA_W: i32 = 80;
+/// Grace period after the pointer leaves the dock before it hides.
+pub const DOCK_HIDE_DELAY_MS: u64 = 200;
+/// Cursor distance over which icons reach their full size.
+pub const DOCK_MAGNIFY_RADIUS: f32 = 110.0;
+/// Duration of the eased ramp between rest and full magnification as the
+/// pointer enters or leaves the dock.
+pub const DOCK_MAGNIFY_MS: u64 = 160;
+/// Pinned and window icons are decoded at this many pixels, then scaled down
+/// to their drawn size with an XRender transform.
+pub const DOCK_ICON_LOAD_SIZE: u32 = 96;
+/// Background fill, 25% black in 32-bit ARGB. `argb_u32` premultiplies it, so
+/// every background pixel is `(0x40, 0x00, 0x00, 0x00)` — a quarter-opaque
+/// black wash over whatever the compositor samples behind the dock.
+pub const DOCK_PANEL_COLOR: [u8; 4] = [0, 0, 0, 64];
+pub const DOCK_PANEL_BORDER: [u8; 4] = [235, 235, 245, 40];
+/// Diameter of the running-indicator dot drawn under each app icon.
+pub const DOCK_DOT_SIZE: i32 = 5;
+/// Color of the dot when the app is running but its window is not mapped on the
+/// current workspace (iconified, or on another tag). A mapped window instead
+/// gets a dot in the workspace (tag) indicator color.
+pub const DOCK_DOT_IDLE: [u8; 4] = [0x6c, 0x70, 0x86, 0xff];
+/// Scale applied to an icon while its mouse button is held down.
+pub const DOCK_PRESS_SCALE: f32 = 0.82;
+/// Opacity of an icon while its mouse button is held down.
+pub const DOCK_PRESS_ALPHA: f32 = 0.55;
+/// Duration of the press-down scale animation.
+pub const DOCK_PRESS_DOWN_MS: u64 = 110;
+/// Duration of the release (spring-back) scale animation.
+pub const DOCK_PRESS_UP_MS: u64 = 180;
+/// Upward travel of the launch "loading" bounce, in pixels. Also reserved as
+/// headroom in the icon window so a magnified bouncing icon is not clipped.
+pub const DOCK_LAUNCH_BOUNCE: i32 = 10;
+/// Duration of the upward half of the launch bounce (ease-out).
+pub const DOCK_LAUNCH_UP_MS: u64 = 320;
+/// Duration of the downward half of the launch bounce (ease-in).
+pub const DOCK_LAUNCH_DOWN_MS: u64 = 320;
+/// Give up the launch bounce after this long even if no window appeared.
+pub const DOCK_LAUNCH_TIMEOUT_MS: u64 = 10_000;
+
 /// config.def.h `floatbar`: the bar floats inside the outer gap.
 pub const FLOATBAR: bool = true;
 /// Float windows whose `WM_NORMAL_HINTS` pin both axes to one size (min == max).

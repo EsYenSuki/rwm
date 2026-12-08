@@ -30,7 +30,8 @@ use x11rb::protocol::shape::{ConnectionExt as ShapeConnectionExt, SK, SO};
 use x11rb::protocol::xinput::{self, ConnectionExt as InputConnectionExt};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    AtomEnum, ButtonIndex, ButtonPressEvent, CONFIGURE_NOTIFY_EVENT, ChangeWindowAttributesAux,
+    AtomEnum, ButtonIndex, ButtonPressEvent, ButtonReleaseEvent, CONFIGURE_NOTIFY_EVENT,
+    ChangeWindowAttributesAux,
     ClientMessageEvent, ClipOrdering, ColormapAlloc, ConfigWindow, ConfigureNotifyEvent,
     ConfigureWindowAux, ConnectionExt, CreateWindowAux, EnterNotifyEvent, EventMask, FocusInEvent,
     GrabMode, GrabStatus, Gravity, InputFocus, KeyPressEvent, LeaveNotifyEvent, ModMask,
@@ -64,6 +65,10 @@ const CLEAN_MASK: u16 = 0xFD & !MOD2_MASK;
 const WM_STATE_WITHDRAWN: u32 = 0;
 const WM_STATE_NORMAL: u32 = 1;
 const WM_STATE_ICONIC: u32 = 3;
+/// Icon id ranges reserved by the dock. Window icons use the small monotonic
+/// ids handed out by `icon_seq`, so these high bits cannot collide.
+const DOCK_PINNED_ICON_BASE: u64 = 1 << 63;
+const DOCK_PLACEHOLDER_ICON: u64 = 1 << 62;
 
 /// Pointer motion throttle during a drag, matching dwm's `1000 / 60`.
 const DRAG_FRAME: Duration = Duration::from_millis(16);
@@ -644,6 +649,10 @@ pub struct Client {
     pub take_focus: bool,
     pub wants_input: bool,
     pub urgent: bool,
+    /// Cached `WM_CLASS` `(instance, class)` for dock grouping. Read once at
+    /// adoption and refreshed on PropertyNotify; the dock never round-trips to
+    /// every client on each frame.
+    wm_class: Option<(String, String)>,
     /// Cached `_NET_WM_STRUT_PARTIAL`/`_NET_WM_STRUT` left/right/top/bottom.
     /// Read once when the client is managed and refreshed on PropertyNotify,
     /// so `update_workarea` never needs blocking X round-trips per client.
@@ -714,6 +723,8 @@ pub struct Monitor {
     /// marker while the pointer is over the marker generates crossing events,
     /// which used to feed back into another restack and make both flicker.
     finder_stacked: Cell<bool>,
+    /// Auto-hiding application dock for this monitor.
+    pub dock: crate::dock::DockPane,
 }
 
 /// dwm's `barwidths()` output.
@@ -891,6 +902,16 @@ struct Atoms {
     targets: u32,
 }
 
+/// Lazy desktop-file/icon state for one pinned launcher. The four `.desktop`
+/// reads and icon decodes happen on the first dock frame that needs them, not
+/// while the WM is starting.
+pub struct PinnedRuntime {
+    desc: Option<crate::dock::PinnedDesktop>,
+    desc_tried: bool,
+    icon: Option<std::sync::Arc<crate::dock::DockIcon>>,
+    icon_tried: bool,
+}
+
 pub struct Wm {
     pub conn: RustConnection,
     pub root: Window,
@@ -929,6 +950,25 @@ pub struct Wm {
     /// `None` when the server has no ARGB visual, in which case the clock
     /// window falls back to the root-depth opaque drawing path.
     clock_drw: Option<Drw>,
+    /// Drawing context for the dock pill. It uses the same ARGB visual as the
+    /// clock when available, so the rounded panel and icon edges stay
+    /// translucent, and falls back to the root visual otherwise.
+    dock_drw: Drw,
+    /// Whether `dock_drw` and the dock windows use the ARGB visual. False when
+    /// the server has none or ARGB creation failed, in which case the pill is
+    /// opaque but still drawn through the same path.
+    dock_argb: bool,
+    /// Decoded `_NET_WM_ICON` pixels at dock resolution, keyed by window. The
+    /// bar keeps its own 21 px cache; both are dropped when the property
+    /// changes.
+    dock_icon_cache: RefCell<HashMap<Window, Option<std::sync::Arc<crate::dock::DockIcon>>>>,
+    /// Lazy icon/desktop state of the pinned apps in `config::DOCK_APPS`.
+    dock_pinned: RefCell<Vec<PinnedRuntime>>,
+    /// Fallback glyph shared by windows that publish no `_NET_WM_ICON`.
+    dock_placeholder: RefCell<Option<std::sync::Arc<crate::dock::DockIcon>>>,
+    /// Set whenever the dock content or window membership may have changed, so
+    /// the main loop schedules a refresh even when the bar itself is idle.
+    dock_dirty: bool,
     /// OpenGL glyph renderer for the transparent clock text window, reusing the
     /// same FreeType/HarfBuzz path as Finder and the clipboard. Glyph textures
     /// and shaper results stay cached between animation frames.
@@ -1374,6 +1414,7 @@ impl Wm {
                 finder_marker_stacked: Cell::new(false),
                 finder_marker_pos: Cell::new(None),
                 finder_stacked: Cell::new(false),
+                dock: crate::dock::DockPane::default(),
             });
         }
 
@@ -1448,6 +1489,25 @@ impl Wm {
         } else {
             None
         };
+        // The dock's rounded pill and scaled icons are drawn on the ARGB
+        // visual when possible. A second root-visual context keeps the same
+        // draw code working on servers without one.
+        let (dock_drw, dock_argb) = if finder_argb_visual != 0 && !finder_argb_visual_ptr.is_null()
+        {
+            match Drw::with_visual(
+                dpy,
+                screen,
+                root as x11::xlib::Window,
+                finder_argb_visual_ptr,
+                finder_argb_colormap as u64,
+                finder_argb_depth as u32,
+            ) {
+                Ok(drw) => (drw, true),
+                Err(_) => (Drw::new(dpy, screen, root as x11::xlib::Window)?, false),
+            }
+        } else {
+            (Drw::new(dpy, screen, root as x11::xlib::Window)?, false)
+        };
         let mut clipboard = crate::clipboard::Clipboard::new(&conn, root)?;
         clipboard.prepare(
             dpy,
@@ -1515,6 +1575,21 @@ impl Wm {
             metrics,
             drw,
             clock_drw,
+            dock_drw,
+            dock_argb,
+            dock_icon_cache: RefCell::new(HashMap::new()),
+            dock_pinned: RefCell::new(
+                (0..config::DOCK_APPS.len())
+                    .map(|_| PinnedRuntime {
+                        desc: None,
+                        desc_tried: false,
+                        icon: None,
+                        icon_tried: false,
+                    })
+                    .collect(),
+            ),
+            dock_placeholder: RefCell::new(None),
+            dock_dirty: true,
             clock_gl,
             clock_drawn: RefCell::new(HashMap::new()),
             visual_id,
@@ -1935,6 +2010,9 @@ impl Wm {
             ours.insert(m.barrightwin);
             ours.insert(m.mpris_markerwin);
             ours.insert(m.finder_markerwin);
+            ours.insert(m.dock.trigger);
+            ours.insert(m.dock.bg);
+            ours.insert(m.dock.icons);
         }
         ours.insert(self.supporting_wm_check);
         ours.insert(self.tray.window);
@@ -3169,6 +3247,148 @@ impl Wm {
             )?
             .check()?;
 
+        // The dock has three X windows per monitor. The InputOnly trigger
+        // strip sits in the bottom screen gap and only reports crossings. Two
+        // ARGB windows are mapped when the trigger is entered: a translucent
+        // background window (flat fill, no border, no rounded corners, input-
+        // transparent) and a transparent icon window stacked above it that
+        // receives all pointer events. All are override-redirect, so the WM
+        // stacks them itself.
+        let dock_events = EventMask::EXPOSURE
+            | EventMask::ENTER_WINDOW
+            | EventMask::LEAVE_WINDOW
+            | EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
+            | EventMask::POINTER_MOTION;
+        let dock_trigger = self.conn.generate_id()?;
+        self.conn
+            .create_window(
+                0,
+                dock_trigger,
+                self.root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_ONLY,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new().override_redirect(1).event_mask(
+                    EventMask::ENTER_WINDOW
+                        | EventMask::LEAVE_WINDOW
+                        | EventMask::POINTER_MOTION
+                        | EventMask::BUTTON_PRESS,
+                ),
+            )?
+            .check()?;
+        self.conn
+            .change_property8(
+                PropMode::REPLACE,
+                dock_trigger,
+                AtomEnum::WM_NAME,
+                AtomEnum::STRING,
+                b"dwm-dock-trigger\0",
+            )?
+            .check()?;
+        let dock_bg = self.conn.generate_id()?;
+        let dock_icons = self.conn.generate_id()?;
+        let (dock_depth, dock_visual, dock_cmap, dock_bg_pixel) = if self.dock_argb {
+            (
+                self.finder_argb_depth,
+                self.finder_argb_visual,
+                self.finder_argb_colormap,
+                BAR_TRANSPARENT_PIXEL,
+            )
+        } else {
+            (self.depth, self.visual_id, cmap, BAR_BACKGROUND_PIXEL)
+        };
+        // Background window: a 32-bit ARGB window painted with a
+        // quarter-opaque black wash, so the compositor blends it over whatever
+        // is behind the dock. It is classed `dwm-dock-panel` rather than
+        // `dwm-dock-bg` so the picom rule that forces opacity 0.4 does not dim
+        // the wash. No input events; an empty input shape makes it transparent
+        // to clicks.
+        self.conn
+            .create_window(
+                dock_depth,
+                dock_bg,
+                self.root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                dock_visual,
+                &CreateWindowAux::new()
+                    .background_pixel(dock_bg_pixel)
+                    .border_pixel(0)
+                    .bit_gravity(Gravity::NORTH_WEST)
+                    .colormap(dock_cmap)
+                    .override_redirect(1)
+                    .event_mask(EventMask::EXPOSURE),
+            )?
+            .check()?;
+        self.conn
+            .change_property8(
+                PropMode::REPLACE,
+                dock_bg,
+                AtomEnum::WM_NAME,
+                AtomEnum::STRING,
+                b"dwm-dock-panel\0",
+            )?
+            .check()?;
+        self.conn
+            .change_property8(
+                PropMode::REPLACE,
+                dock_bg,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"dwm-dock-panel\0dwm-dock-panel\0",
+            )?
+            .check()?;
+        // Icon window: transparent background, draws only icons, receives all
+        // pointer events for the dock.
+        self.conn
+            .create_window(
+                dock_depth,
+                dock_icons,
+                self.root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                dock_visual,
+                &CreateWindowAux::new()
+                    .background_pixel(dock_bg_pixel)
+                    .border_pixel(0)
+                    .bit_gravity(Gravity::NORTH_WEST)
+                    .colormap(dock_cmap)
+                    .override_redirect(1)
+                    .event_mask(dock_events),
+            )?
+            .check()?;
+        self.conn
+            .change_property8(
+                PropMode::REPLACE,
+                dock_icons,
+                AtomEnum::WM_NAME,
+                AtomEnum::STRING,
+                b"dwm-dock-icons\0",
+            )?
+            .check()?;
+        self.conn
+            .change_property8(
+                PropMode::REPLACE,
+                dock_icons,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"dwm-dock-icons\0dwm-dock-icons\0",
+            )?
+            .check()?;
+
         let m = &mut self.monitors[mi];
         m.barwin = wins[0];
         m.bartitlewin = wins[1];
@@ -3179,6 +3399,10 @@ impl Wm {
         m.colormap = cmap;
         m.mpris_markerwin = mpris_markerwin;
         m.finder_markerwin = finder_markerwin;
+        m.dock = crate::dock::DockPane::default();
+        m.dock.trigger = dock_trigger;
+        m.dock.bg = dock_bg;
+        m.dock.icons = dock_icons;
         m.finder_marker_stacked.set(false);
         m.finder_marker_pos.set(None);
         m.finder_stacked.set(false);
@@ -3202,6 +3426,9 @@ impl Wm {
                 m.barrightwin,
                 m.mpris_markerwin,
                 m.finder_markerwin,
+                m.dock.trigger,
+                m.dock.bg,
+                m.dock.icons,
             ]
         };
         for win in windows.into_iter().filter(|w| *w != 0) {
@@ -3226,6 +3453,7 @@ impl Wm {
         m.barrightwin = 0;
         m.mpris_markerwin = 0;
         m.finder_markerwin = 0;
+        m.dock.clear_windows();
         m.colormap = 0;
     }
 
@@ -3681,6 +3909,9 @@ impl Wm {
             },
             m.mpris_markerwin,
             m.finder_markerwin,
+            m.dock.trigger,
+            m.dock.bg,
+            m.dock.icons,
         ] {
             if win != 0 {
                 self.conn.configure_window(
@@ -3722,6 +3953,9 @@ impl Wm {
                     m.barrightwin,
                     m.mpris_markerwin,
                     m.finder_markerwin,
+                    m.dock.trigger,
+                    m.dock.bg,
+                    m.dock.icons,
                 ]
                 .contains(&win)
             })
@@ -3935,6 +4169,7 @@ impl Wm {
             finder_marker_stacked: Cell::new(false),
             finder_marker_pos: Cell::new(None),
             finder_stacked: Cell::new(false),
+            dock: crate::dock::DockPane::default(),
         }
     }
 
@@ -4573,6 +4808,7 @@ impl Wm {
     /// Flip a client's hidden state, keeping the restore stack and both state
     /// properties in sync. Callers run `arrange()` afterwards to apply mapping.
     fn set_hidden(&mut self, win: Window, hidden: bool) -> Result {
+        self.dock_dirty = true;
         let Some(idx) = self.client_index_of(win) else {
             return Ok(());
         };
@@ -4902,6 +5138,7 @@ impl Wm {
     }
 
     fn arrange(&mut self) -> Result {
+        self.dock_dirty = true;
         self.cancel_swipe_for_layout()?;
         for mi in 0..self.monitors.len() {
             self.ensure_sel(mi);
@@ -4992,7 +5229,13 @@ impl Wm {
                     .then(|| pid.and_then(|pid| self.pid_monitor(pid)))
                     .flatten()
             })
-            .unwrap_or_else(|| self.monitor_at(mx, my));
+            .unwrap_or_else(|| {
+                if win_type == WinType::Notification {
+                    self.selmon
+                } else {
+                    self.monitor_at(mx, my)
+                }
+            });
         eprintln!(
             "DEBUG manage win={win:#x} type={win_type:?} pid={pid:?} transient={transient_for:?} pointer_mon={} chosen_mon={mi} pid_mon={:?}",
             self.monitor_at(mx, my),
@@ -5128,6 +5371,7 @@ impl Wm {
                 saved_floating: false,
                 take_focus,
                 wants_input,
+                wm_class: self.read_wm_class(win),
                 strut: self.read_strut(win),
                 urgent,
             },
@@ -5193,6 +5437,7 @@ impl Wm {
         self.client_maps.borrow_mut().remove(&win);
         self.name_cache.borrow_mut().remove(&win);
         self.icon_cache.borrow_mut().remove(&win);
+        self.dock_icon_cache.borrow_mut().remove(&win);
         self.geom_cache.borrow_mut().remove(&win);
         for zone in client.edge_wins {
             self.conn.destroy_window(zone)?;
@@ -5251,6 +5496,10 @@ impl Wm {
     }
 
     fn read_client_icon(&self, win: Window) -> Option<crate::icon::ClientIcon> {
+        self.read_client_icon_sized(win, CLIENT_ICON_SIZE)
+    }
+
+    fn read_client_icon_sized(&self, win: Window, target: u32) -> Option<crate::icon::ClientIcon> {
         let prop = self
             .conn
             .get_property(
@@ -5274,7 +5523,7 @@ impl Wm {
             .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
         let id = self.icon_seq.get() + 1;
-        let icon = crate::icon::client_icon(&data, CLIENT_ICON_SIZE, id)?;
+        let icon = crate::icon::client_icon(&data, target, id)?;
         self.icon_seq.set(id);
         Some(icon)
     }
@@ -5508,7 +5757,7 @@ impl Wm {
     }
 
     pub fn needs_refresh(&self) -> bool {
-        self.bar_dirty
+        self.bar_dirty || self.dock_dirty
     }
 
     pub fn finder_active(&self) -> bool {
@@ -5599,11 +5848,19 @@ impl Wm {
         } else {
             next
         };
-        if self.window_keys.is_active() {
+        let mut next = if self.window_keys.is_active() {
             next.min(self.window_keys.next)
         } else {
             next
+        };
+        // The dock has no slide animation; it only needs a wakeup when its
+        // hide deadline comes due.
+        for m in &self.monitors {
+            if let Some(deadline) = m.dock.next_deadline() {
+                next = next.min(deadline);
+            }
         }
+        next
     }
 
     pub fn clipboard_active(&self) -> bool {
@@ -6288,6 +6545,795 @@ impl Wm {
         Ok(())
     }
 
+    /// Whether the dock may appear on `mi`. Finder and the clipboard strip own
+    /// the pointer and keyboard while modal, drags hold a pointer grab, and a
+    /// fullscreen client covers the whole monitor, so the dock stays hidden.
+    /// A dock pinned open by an empty workspace stays visible during a pointer
+    /// grab: dragging a window on one monitor must not hide another monitor's
+    /// only launcher.
+    fn dock_active_for(&self, mi: usize, empty_workspace: bool) -> bool {
+        (empty_workspace || !self.pointer_grabbed)
+            && !self.finder.is_active()
+            && !self.clipboard.is_active()
+            && !self.monitor_fullscreen(mi)
+    }
+
+    /// Whether the monitor's current workspace has any taskbar-eligible window.
+    /// A hidden (iconified) client still counts as open, because it belongs to
+    /// this workspace and can be restored from the dock. Only helper windows
+    /// (desktop, notifications, splash, popups) are ignored.
+    fn dock_workspace_has_windows(&self, mi: usize) -> bool {
+        let tags = self.tags_of(mi);
+        self.clients.iter().any(|c| {
+            c.mon == mi
+                && c.tags & tags != 0
+                && !c.skip_taskbar
+                && !is_popup_win_type(c.win_type)
+                && !matches!(
+                    c.win_type,
+                    WinType::Desktop
+                        | WinType::Dock
+                        | WinType::Notification
+                        | WinType::Splash
+                        | WinType::Combo
+                        | WinType::Dnd
+                )
+        })
+    }
+
+    fn dock_pinned_index(&self, class: Option<&(String, String)>) -> Option<usize> {
+        let (instance, class) = class?;
+        config::DOCK_APPS.iter().position(|app| {
+            app.classes.iter().any(|alias| {
+                alias.eq_ignore_ascii_case(instance) || alias.eq_ignore_ascii_case(class)
+            })
+        })
+    }
+
+    /// Resolve a pinned app's desktop entry once. A missing file is remembered
+    /// so an absent app is not re-walked on every frame.
+    fn dock_pinned_desc(&self, idx: usize) -> Option<crate::dock::PinnedDesktop> {
+        let mut pinned = self.dock_pinned.borrow_mut();
+        let rt = pinned.get_mut(idx)?;
+        if !rt.desc_tried {
+            rt.desc_tried = true;
+            rt.desc = crate::dock::resolve_pinned(&config::DOCK_APPS[idx]);
+        }
+        rt.desc.clone()
+    }
+
+    fn dock_pinned_icon(&self, idx: usize) -> Option<std::sync::Arc<crate::dock::DockIcon>> {
+        let mut pinned = self.dock_pinned.borrow_mut();
+        let rt = pinned.get_mut(idx)?;
+        if rt.icon_tried {
+            return rt.icon.clone();
+        }
+        rt.icon_tried = true;
+        if !rt.desc_tried {
+            rt.desc_tried = true;
+            rt.desc = crate::dock::resolve_pinned(&config::DOCK_APPS[idx]);
+        }
+        let desc = rt.desc.as_ref()?;
+        rt.icon = crate::dock::load_pinned_icon(desc, DOCK_PINNED_ICON_BASE + idx as u64)
+            .map(std::sync::Arc::new);
+        rt.icon.clone()
+    }
+
+    fn dock_placeholder_icon(&self) -> std::sync::Arc<crate::dock::DockIcon> {
+        if let Some(icon) = self.dock_placeholder.borrow().as_ref() {
+            return icon.clone();
+        }
+        let icon = std::sync::Arc::new(crate::dock::placeholder_icon(DOCK_PLACEHOLDER_ICON));
+        *self.dock_placeholder.borrow_mut() = Some(icon.clone());
+        icon
+    }
+
+    /// Decode and cache one window's icon at dock resolution. `_NET_WM_ICON`
+    /// updates clear this cache alongside the bar's smaller one.
+    fn dock_window_icon(&self, win: Window) -> Option<std::sync::Arc<crate::dock::DockIcon>> {
+        if let Some(cached) = self.dock_icon_cache.borrow().get(&win) {
+            return cached.clone();
+        }
+        let icon = self
+            .read_client_icon_sized(win, config::DOCK_ICON_LOAD_SIZE)
+            .map(|icon| {
+                std::sync::Arc::new(crate::dock::DockIcon::new(
+                    icon.id,
+                    icon.width,
+                    icon.height,
+                    icon.argb,
+                ))
+            });
+        self.dock_icon_cache.borrow_mut().insert(win, icon.clone());
+        icon
+    }
+
+    fn dock_window_item(&self, win: Window) -> Option<crate::dock::DockItem> {
+        let idx = self.client_index_of(win)?;
+        let c = &self.clients[idx];
+        Some(crate::dock::DockItem {
+            kind: crate::dock::ItemKind::Window(win),
+            icon: Some(
+                self.dock_window_icon(win)
+                    .unwrap_or_else(|| self.dock_placeholder_icon()),
+            ),
+            hidden: c.hidden,
+            running: true,
+            focused: self.monitors[c.mon].sel == Some(win),
+            urgent: c.urgent,
+            size: 0.0,
+            x: 0.0,
+        })
+    }
+
+    /// Build one monitor's dock row: pinned apps in config order, then the
+    /// remaining running windows. A pinned app always contributes an item on
+    /// every workspace: its actual windows when it has any on this monitor's
+    /// current tag, otherwise its launcher. Clicking that launcher starts a new
+    /// instance in the current workspace instead of jumping to the tag that
+    /// already has one open. The launcher carries no running dot, so the
+    /// indicators stay scoped to the current workspace.
+    fn dock_build_items(&self, mi: usize) -> Vec<crate::dock::DockItem> {
+        use crate::dock::{DockItem, ItemKind};
+        let tags = self.tags_of(mi);
+        let app_count = config::DOCK_APPS.len();
+        let mut pinned_windows: Vec<Vec<Window>> = vec![Vec::new(); app_count];
+        let mut running: Vec<Window> = Vec::new();
+        for c in &self.clients {
+            if c.skip_taskbar
+                || is_popup_win_type(c.win_type)
+                || matches!(
+                    c.win_type,
+                    WinType::Desktop
+                        | WinType::Dock
+                        | WinType::Notification
+                        | WinType::Splash
+                        | WinType::Combo
+                        | WinType::Dnd
+                )
+            {
+                continue;
+            }
+            let current = c.mon == mi && c.tags & tags != 0;
+            match self.dock_pinned_index(c.wm_class.as_ref()) {
+                Some(idx) => {
+                    if current {
+                        pinned_windows[idx].push(c.win);
+                    }
+                }
+                None => {
+                    if current {
+                        running.push(c.win);
+                    }
+                }
+            }
+        }
+
+        let mut items = Vec::new();
+        for idx in 0..app_count {
+            if !pinned_windows[idx].is_empty() {
+                for win in pinned_windows[idx].iter().copied() {
+                    if let Some(item) = self.dock_window_item(win) {
+                        items.push(item);
+                    }
+                }
+            } else if let Some(icon) = self
+                .dock_pinned_icon(idx)
+                .or_else(|| Some(self.dock_placeholder_icon()))
+            {
+                items.push(DockItem {
+                    kind: ItemKind::Pinned(idx),
+                    icon: Some(icon),
+                    hidden: false,
+                    // No dot: the app has no window on this workspace, so the
+                    // running indicators are per-workspace. Switching to a tag
+                    // without the app shows a plain launcher, not a grey dot.
+                    running: false,
+                    focused: false,
+                    urgent: false,
+                    size: 0.0,
+                    x: 0.0,
+                });
+            }
+        }
+        for win in running {
+            if let Some(item) = self.dock_window_item(win) {
+                items.push(item);
+            }
+        }
+        items
+    }
+
+    /// Advance every dock's content/visibility, rebuild its row, move/map its
+    /// windows and repaint the pill. Called from `refresh()` before the bar's
+    /// fullscreen early return so a hide that started before a fullscreen change
+    /// still finishes and unmaps its window.
+    fn refresh_docks(&mut self, now: Instant) -> Result<()> {
+        self.dock_dirty = false;
+        let mut keep = HashSet::new();
+        let mut work = Vec::with_capacity(self.monitors.len());
+        for mi in 0..self.monitors.len() {
+            // On a workspace with nothing open the dock is the only thing to
+            // interact with, so it stays visible without hovering or a pointer
+            // trigger. Any open window brings back the usual auto-hide.
+            let empty_workspace = !self.dock_workspace_has_windows(mi);
+            let active = self.dock_active_for(mi, empty_workspace);
+            let items = if active {
+                self.dock_build_items(mi)
+            } else {
+                Vec::new()
+            };
+            let always_shown = active && empty_workspace;
+            let monitor_rect = self.monitors[mi].rect;
+            let mut magnify_animating = false;
+            let pane = &mut self.monitors[mi].dock;
+            let content_changed = pane.set_items(items);
+            // Reserve headroom above the tallest icon for the launch bounce so
+            // a magnified, bouncing icon is never clipped by the icon window.
+            pane.win_h = (config::DOCK_ICON_MAX.max(config::DOCK_ICON_SIZE)
+                + 2 * config::DOCK_PADDING
+                + config::DOCK_LAUNCH_BOUNCE)
+                .max(1);
+            // Background is bottom-aligned and sized to the resting (small)
+            // icon plus equal `DOCK_PADDING` above and below, so the icons sit
+            // centred vertically in the bar at rest.
+            pane.bg_h = (config::DOCK_ICON_SIZE + 2 * config::DOCK_PADDING).max(1);
+            if pane.items.is_empty() {
+                pane.hide_at = None;
+                pane.shown = false;
+            } else if always_shown || pane.hovered || pane.trigger_hovered {
+                pane.hide_at = None;
+                pane.shown = true;
+            } else if pane.shown && pane.hide_at.is_none() {
+                // The workspace just became non-empty while the dock was pinned
+                // open, and the pointer is away. Resume the normal auto-hide
+                // instead of leaving the dock up until the next hover.
+                pane.hide_at =
+                    Some(now + Duration::from_millis(config::DOCK_HIDE_DELAY_MS));
+            }
+            if let Some(at) = pane.hide_at {
+                if now >= at {
+                    pane.hide_at = None;
+                    if !pane.hovered && !pane.trigger_hovered {
+                        pane.shown = false;
+                    }
+                }
+            }
+            if !pane.shown {
+                pane.hovered = false;
+                pane.trigger_hovered = false;
+                pane.cursor_x = None;
+                pane.magnify = 0.0;
+                pane.magnify_anim = None;
+                pane.press = None;
+                pane.loading = None;
+            } else {
+                // Ramp the cursor-driven growth in and out instead of snapping
+                // between rest and magnified sizes on the first/last frame.
+                let pointer_inside = pane.hovered || pane.trigger_hovered;
+                pane.set_pointer_inside(pointer_inside, now);
+                let magnifying = pane.magnify_anim.is_some();
+                pane.step_magnify(now);
+                magnify_animating = magnifying || pane.magnify_anim.is_some();
+                if always_shown && !pointer_inside && pane.magnify_anim.is_none() {
+                    // No hide will reset the magnification here, so drop the
+                    // stale cursor once the ramp has settled back to rest.
+                    let _ = pane.set_cursor(None);
+                }
+            }
+            // End a launch bounce once the app has a window on this workspace
+            // (its item is no longer the pinned launcher) or after a timeout.
+            if let Some(launch) = pane.loading {
+                let still_launching = pane
+                    .items
+                    .iter()
+                    .any(|it| it.kind == crate::dock::ItemKind::Pinned(launch.idx));
+                let expired = now.saturating_duration_since(launch.started)
+                    >= Duration::from_millis(config::DOCK_LAUNCH_TIMEOUT_MS);
+                if !still_launching || expired {
+                    pane.loading = None;
+                }
+            }
+            // A press on an item that disappeared (window closed, tag change)
+            // must not leave the icon stuck in the pressed look. A finished
+            // release animation is dropped so no frames are scheduled.
+            if let Some(press) = pane.press
+                && (!pane.items.iter().any(|it| it.kind == press.kind)
+                    || (!press.down && press.finished(now)))
+            {
+                pane.press = None;
+            }
+            let monitor_center = monitor_rect.x + monitor_rect.w as i32 / 2;
+            pane.layout(monitor_center, monitor_rect.w as i32);
+            let animating = pane.loading.is_some()
+                || pane
+                    .press
+                    .as_ref()
+                    .is_some_and(|p| !p.finished(now))
+                || magnify_animating;
+            for item in &pane.items {
+                if let Some(icon) = &item.icon {
+                    keep.insert(icon.id);
+                }
+            }
+            work.push((mi, content_changed || pane.dirty || animating));
+        }
+        // Release source pictures of windows that left every dock.
+        self.dock_drw.retain_dock_icons(&keep);
+        for (mi, content_changed) in work {
+            self.update_dock_window(mi, content_changed)?;
+        }
+        Ok(())
+    }
+
+    /// Apply one dock's geometry, mapping and input shape, then draw it when
+    /// the dock is on screen.
+    fn update_dock_window(&mut self, mi: usize, redraw: bool) -> Result<()> {
+        let rect = self.monitors[mi].rect;
+        let (
+            bg,
+            icons,
+            trigger,
+            win_w,
+            win_h,
+            shown,
+            panel,
+            item_count,
+            trigger_w,
+            mut mapped,
+            mut trigger_mapped,
+            mut shape,
+        ) = {
+            let pane = &self.monitors[mi].dock;
+            (
+                pane.bg,
+                pane.icons,
+                pane.trigger,
+                pane.win_w,
+                pane.win_h,
+                pane.shown,
+                pane.panel,
+                pane.items.len(),
+                (pane.resting_width() + 2 * config::DOCK_TRIGGER_EXTRA_W)
+                    .min(rect.w as i32)
+                    .max(1),
+                pane.mapped,
+                pane.trigger_mapped,
+                pane.shape,
+            )
+        };
+        if bg == 0 || icons == 0 || trigger == 0 {
+            return Ok(());
+        }
+
+        let bottom = rect.y + rect.h as i32;
+        let win_x = rect.x + (rect.w as i32 - win_w) / 2;
+        let win_y = bottom - config::DOCK_BOTTOM_MARGIN - win_h;
+        let want_trigger = item_count > 0;
+        let mut newly_mapped = false;
+        // All dock windows are borderless. The trigger is InputOnly, where X
+        // rejects any `border-width` in a ConfigureWindow with BadMatch, so
+        // configure it with no border field at all.
+        //
+        // When the dock is hidden the trigger is just the bottom gap strip,
+        // wide enough to catch a hover near the dock's resting footprint.
+        // When the dock is shown the trigger expands to cover the full dock
+        // area plus a margin on every side, so the pointer can wander off the
+        // icon window sideways or upward without the dock hiding.
+        if want_trigger {
+            let (tx, ty, tw, th) = if shown {
+                (
+                    (win_x - config::DOCK_TRIGGER_EXTRA_W).max(rect.x),
+                    win_y,
+                    (win_w + 2 * config::DOCK_TRIGGER_EXTRA_W).min(rect.w as i32),
+                    win_h + config::DOCK_BOTTOM_MARGIN,
+                )
+            } else {
+                let tw = trigger_w.min(rect.w as i32);
+                (
+                    rect.x + (rect.w as i32 - tw) / 2,
+                    bottom - config::DOCK_BOTTOM_MARGIN,
+                    tw,
+                    config::DOCK_BOTTOM_MARGIN,
+                )
+            };
+            self.configure_cached(trigger, tx, ty, tw, th, None)?;
+            if !trigger_mapped {
+                self.set_mapped(trigger, true)?;
+                trigger_mapped = true;
+                newly_mapped = true;
+            }
+        } else if trigger_mapped {
+            self.set_mapped(trigger, false)?;
+            trigger_mapped = false;
+        }
+
+        let show = item_count > 0 && shown;
+        if show {
+            // The background window is only as tall as the translucent bar
+            // (`bg_h`, bottom-aligned) rather than the full icon window. This
+            // keeps compositor effects (blur/glass/shadows that follow the
+            // window rectangle) from stretching the visible background to the
+            // full icon-window height. The icon window stays full height so
+            // magnified icons can extend above the background.
+            let bg_y = panel.1;
+            let bg_h = panel.3.max(1);
+            self.configure_cached(bg, win_x, win_y + bg_y, win_w, bg_h, None)?;
+            self.configure_cached(icons, win_x, win_y, win_w, win_h, None)?;
+            if !mapped {
+                self.set_mapped(bg, true)?;
+                self.set_mapped(icons, true)?;
+                mapped = true;
+                newly_mapped = true;
+            }
+        } else if mapped {
+            self.set_mapped(bg, false)?;
+            self.set_mapped(icons, false)?;
+            mapped = false;
+        }
+        if newly_mapped {
+            self.raise_bar_layer(mi)?;
+        }
+
+        // The background window is input-transparent: an empty input shape
+        // makes clicks pass through it to the icon window or clients below.
+        // The icon window is clickable across its full area — including the
+        // region above the background where magnified icons extend.
+        let want_shape = (0, 0, win_w, win_h);
+        if item_count > 0 && shape != want_shape {
+            // Empty input shape on bg so it never intercepts pointer events.
+            if let Ok(cookie) =
+                self.conn
+                    .shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, bg, 0, 0, &[])
+            {
+                let _ = cookie.check();
+            }
+            // Full-window input shape on icons.
+            let rects = [Rectangle {
+                x: 0,
+                y: 0,
+                width: win_w.max(1) as u16,
+                height: win_h.max(1) as u16,
+            }];
+            if let Ok(cookie) = self.conn.shape_rectangles(
+                SO::SET,
+                SK::INPUT,
+                ClipOrdering::UNSORTED,
+                icons,
+                0,
+                0,
+                &rects,
+            ) {
+                let _ = cookie.check();
+            }
+            shape = want_shape;
+        }
+
+        {
+            let pane = &mut self.monitors[mi].dock;
+            pane.win_x = win_x;
+            pane.win_y = win_y;
+            pane.mapped = mapped;
+            pane.trigger_mapped = trigger_mapped;
+            pane.shape = shape;
+            if show {
+                pane.dirty = false;
+            }
+        }
+
+        if show && (redraw || mapped) {
+            self.draw_dock(mi)?;
+        }
+        Ok(())
+    }
+
+    fn draw_dock(&mut self, mi: usize) -> Result<()> {
+        let (bg, icons, win_w, win_h, panel, items, press, loading) = {
+            let pane = &self.monitors[mi].dock;
+            (
+                pane.bg,
+                pane.icons,
+                pane.win_w,
+                pane.win_h,
+                pane.panel,
+                pane.items.clone(),
+                pane.press,
+                pane.loading,
+            )
+        };
+        if bg == 0 || icons == 0 || win_w <= 0 || win_h <= 0 {
+            return Ok(());
+        }
+        let w = win_w as u32;
+        let h = win_h as u32;
+        let (_px, py, pw, ph) = panel;
+
+        // Running-indicator dots: the active color is the workspace (tag)
+        // indicator color; a window that is not mapped on this workspace gets
+        // the idle grey instead. Icons are no longer dimmed for hidden windows.
+        let dot_size = config::DOCK_DOT_SIZE.max(1) as u32;
+        let tags = self.tags_of(mi);
+        let tag_index = if tags == 0 {
+            0
+        } else {
+            (tags.trailing_zeros() as usize).min(crate::bar::TAGS.saturating_sub(1))
+        };
+        let fg = crate::bar::scheme_tag(tag_index).fg;
+        let to_u8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let active_color = [to_u8(fg[0]), to_u8(fg[1]), to_u8(fg[2]), 255];
+        let active_dot = crate::dock::indicator_pixels(dot_size, active_color);
+        let idle_dot = crate::dock::indicator_pixels(dot_size, config::DOCK_DOT_IDLE);
+        let icon_bottom = py + ph - config::DOCK_PADDING;
+        let dot_y = icon_bottom + (config::DOCK_PADDING - config::DOCK_DOT_SIZE).max(0) / 2;
+
+        // Pass 1: flat translucent background on the ARGB bg window. The bg
+        // window is only `bg_h` tall and bottom aligned, so this pass renders
+        // into a `bg_h`-sized drawable and the whole thing is the
+        // quarter-opaque black fill. No rounded corners, no border.
+        let bg_w = pw.max(1) as u32;
+        let bg_h = ph.max(1) as u32;
+        self.dock_drw.resize(bg_w, bg_h);
+        self.dock_drw.clear();
+        if pw > 0 && ph > 0 {
+            let fill = crate::dock::panel_pixels(bg_w, bg_h);
+            self.dock_drw.composite_argb(&fill, bg_w, bg_h, 0, 0);
+        }
+        if self.dock_argb {
+            self.dock_drw
+                .map_argb(bg as x11::xlib::Window, self.finder_argb_visual_ptr, bg_w, bg_h);
+        } else {
+            self.dock_drw.map(bg as x11::xlib::Window, bg_w, bg_h);
+        }
+
+        // Pass 2: icons only on the transparent icon window (full height).
+        // Icons sit at the bottom of the background with DOCK_PADDING below
+        // them, and grow upward, so a magnified icon extends above the shorter
+        // background.
+        self.dock_drw.resize(w, h);
+        self.dock_drw.clear();
+        let now = Instant::now();
+        for item in items {
+            let Some(icon) = item.icon.as_ref() else {
+                continue;
+            };
+            // Pressed icons shrink around their horizontal centre while their
+            // bottom stays anchored, and fade until release. Both are driven by
+            // the animated press scale.
+            let scale = match press {
+                Some(p) if p.kind == item.kind => p.scale(now),
+                _ => 1.0,
+            }
+            .clamp(0.0, 1.02);
+            let fade = if scale >= 1.0 {
+                1.0
+            } else {
+                let t = ((scale - config::DOCK_PRESS_SCALE)
+                    / (1.0 - config::DOCK_PRESS_SCALE))
+                    .clamp(0.0, 1.0);
+                config::DOCK_PRESS_ALPHA + (1.0 - config::DOCK_PRESS_ALPHA) * t
+            };
+            let draw_size = item.size * scale;
+            let left = (item.x + (item.size - draw_size) / 2.0).round() as i32;
+            let right = (left as f32 + draw_size).round() as i32;
+            let iw = (right - left).max(1);
+            let ih = (draw_size.round() as i32).max(1).min(win_h);
+            // Launching pinned apps bounce up and down until their window
+            // appears. Negative offsets move the icon upward.
+            let bounce = match loading {
+                Some(launch) if item.kind == crate::dock::ItemKind::Pinned(launch.idx) => {
+                    launch.offset(now).round() as i32
+                }
+                _ => 0,
+            };
+            // Bottom-anchored: the icon grows upward from the background's
+            // bottom edge.
+            let iy = icon_bottom - ih + bounce;
+            let Some(source) =
+                self.dock_drw
+                    .dock_icon_picture(icon.id, &icon.pixels, icon.width, icon.height)
+            else {
+                continue;
+            };
+            self.dock_drw.draw_dock_icon(
+                source,
+                icon.width,
+                icon.height,
+                left,
+                iy,
+                iw as u32,
+                ih as u32,
+                fade,
+            );
+
+            // Running indicator: a dot under the icon, scoped to this
+            // workspace. A mapped window here gets the workspace color; a
+            // hidden (unmapped) one gets the idle grey. Pinned launchers for
+            // apps that are not open on this workspace have no dot.
+            if item.running {
+                let dot = if item.hidden { &idle_dot } else { &active_dot };
+                let cx = item.x + item.size / 2.0;
+                let dot_x = (cx - dot_size as f32 / 2.0).round() as i32;
+                self.dock_drw
+                    .composite_argb(dot, dot_size, dot_size, dot_x, dot_y);
+            }
+        }
+        if self.dock_argb {
+            self.dock_drw
+                .map_argb(icons as x11::xlib::Window, self.finder_argb_visual_ptr, w, h);
+        } else {
+            self.dock_drw.map(icons as x11::xlib::Window, w, h);
+        }
+        Ok(())
+    }
+
+    fn dock_monitor_win(&self, win: Window) -> Option<(usize, bool)> {
+        self.monitors
+            .iter()
+            .position(|m| m.dock.bg == win || m.dock.icons == win || m.dock.trigger == win)
+            .map(|mi| (mi, self.monitors[mi].dock.trigger == win))
+    }
+
+    fn dock_enter(&mut self, e: &EnterNotifyEvent) -> Result<bool> {
+        let Some((mi, trigger)) = self.dock_monitor_win(e.event) else {
+            return Ok(false);
+        };
+        self.activate_monitor_at(e.root_x as i32, e.root_y as i32)?;
+        let pane = &mut self.monitors[mi].dock;
+        if trigger {
+            pane.trigger_hovered = true;
+        } else {
+            pane.hovered = true;
+        }
+        pane.hide_at = None;
+        pane.dirty = true;
+        pane.shown = true;
+        // Cursor in root coordinates; `layout` anchors magnification to the
+        // monitor centre in root space, so the window offset must not appear.
+        let _ = pane.set_cursor(Some(e.root_x as f32));
+        self.dock_dirty = true;
+        Ok(true)
+    }
+
+    fn dock_leave(&mut self, e: &LeaveNotifyEvent) -> Result<bool> {
+        let Some((mi, trigger)) = self.dock_monitor_win(e.event) else {
+            return Ok(false);
+        };
+        let pane = &mut self.monitors[mi].dock;
+        if trigger {
+            pane.trigger_hovered = false;
+        } else {
+            pane.hovered = false;
+        }
+        if !pane.hovered && !pane.trigger_hovered && pane.shown {
+            pane.hide_at = Some(Instant::now() + Duration::from_millis(config::DOCK_HIDE_DELAY_MS));
+        }
+        pane.dirty = true;
+        self.dock_dirty = true;
+        Ok(true)
+    }
+
+    fn dock_motion(&mut self, e: &MotionNotifyEvent) -> Result<bool> {
+        let Some((mi, _)) = self.dock_monitor_win(e.event) else {
+            return Ok(false);
+        };
+        let pane = &mut self.monitors[mi].dock;
+        let _ = pane.set_cursor(Some(e.root_x as f32));
+        pane.hide_at = None;
+        pane.dirty = true;
+        pane.shown = true;
+        self.dock_dirty = true;
+        Ok(true)
+    }
+
+    fn dock_button(&mut self, e: &ButtonPressEvent) -> Result<bool> {
+        let Some((mi, _)) = self.dock_monitor_win(e.event) else {
+            return Ok(false);
+        };
+        if e.detail != 1 {
+            return Ok(true);
+        }
+        let (win_x, win_y) = {
+            let pane = &self.monitors[mi].dock;
+            (pane.win_x, pane.win_y)
+        };
+        let x = (e.root_x as i32 - win_x) as f32;
+        let y = (e.root_y as i32 - win_y) as f32;
+        let kind = self.monitors[mi].dock.item_at(x, y);
+        let Some(kind) = kind else {
+            self.dock_dirty = true;
+            return Ok(true);
+        };
+        // Press feedback only: the icon eases down to a smaller, faded look
+        // while held. The click itself fires on release, so a press can still
+        // be cancelled by dragging off the icon.
+        let now = Instant::now();
+        let pane = &mut self.monitors[mi].dock;
+        let from = pane
+            .press
+            .filter(|p| p.kind == kind)
+            .map(|p| p.scale(now))
+            .unwrap_or(1.0);
+        pane.press = Some(crate::dock::PressAnim::down(kind, now, from));
+        pane.dirty = true;
+        self.dock_dirty = true;
+        Ok(true)
+    }
+
+    /// Run a dock item's action. Called when the mouse button is released over
+    /// the same icon it was pressed on.
+    fn dock_activate(&mut self, mi: usize, kind: crate::dock::ItemKind) -> Result<()> {
+        match kind {
+            crate::dock::ItemKind::Pinned(idx) => {
+                if let Some(desc) = self.dock_pinned_desc(idx) {
+                    match crate::dock::launch_pinned(&desc) {
+                        Ok(()) => {
+                            // Bounce under the icon until the app's window shows
+                            // up on this workspace (or the timeout expires).
+                            self.monitors[mi].dock.loading = Some(crate::dock::LaunchAnim {
+                                idx,
+                                started: Instant::now(),
+                            });
+                        }
+                        Err(err) => eprintln!("rwm: dock launch failed: {err}"),
+                    }
+                }
+            }
+            crate::dock::ItemKind::Window(win) => {
+                let hidden = self
+                    .client_index_of(win)
+                    .is_some_and(|idx| self.clients[idx].hidden);
+                if hidden {
+                    self.restore_client(win)?;
+                } else {
+                    // Hide exactly this window, without selecting or focusing
+                    // it first: an unfocused icon is a direct hide target too.
+                    self.set_hidden(win, true)?;
+                    self.arrange()?;
+                }
+            }
+        }
+        self.dock_dirty = true;
+        Ok(())
+    }
+
+    /// End any dock icon press, and fire the click when the button is released
+    /// over the icon it was pressed on. Called for every button release,
+    /// including ones outside the dock, so a press cannot stay stuck when the
+    /// pointer moves off. Returns whether the event belonged to the dock.
+    fn dock_release(&mut self, e: &ButtonReleaseEvent) -> Result<bool> {
+        let on_dock = self.dock_monitor_win(e.event);
+        let now = Instant::now();
+        let mut changed = false;
+        let mut action = None;
+        for mi in 0..self.monitors.len() {
+            let Some(press) = self.monitors[mi].dock.press else {
+                continue;
+            };
+            if !press.down {
+                continue;
+            }
+            // Always animate back to normal, even if the pointer left.
+            self.monitors[mi].dock.press = Some(press.release(now));
+            self.monitors[mi].dock.dirty = true;
+            changed = true;
+            if e.detail == 1 && on_dock.is_some_and(|(m, _)| m == mi) {
+                let pane = &self.monitors[mi].dock;
+                let x = (e.root_x as i32 - pane.win_x) as f32;
+                let y = (e.root_y as i32 - pane.win_y) as f32;
+                if pane.item_at(x, y) == Some(press.kind) {
+                    action = Some((mi, press.kind));
+                }
+            }
+        }
+        if changed {
+            self.dock_dirty = true;
+        }
+        if let Some((mi, kind)) = action {
+            self.dock_activate(mi, kind)?;
+        }
+        Ok(on_dock.is_some())
+    }
+
     /// dwm's `drawbar()` for each shown monitor. Every section is drawn into
     /// the one Xlib `drw` drawable, copied into its window and flushed before
     /// the next section, exactly like the C version.
@@ -6451,6 +7497,9 @@ impl Wm {
         // leaves fullscreen still runs the full path. Steady-state timed ticks
         // while fullscreen take the cheap path below.
         self.sync_bar_suspended();
+        // The dock animates and repaints on its own schedule, before the bar's
+        // fullscreen early return below.
+        self.refresh_docks(Instant::now())?;
         let mut bars = std::mem::take(&mut self.bar_dirty) | clipboard_capture;
         if self.bar_suspended && !bars && !self.finder.is_active() && !self.clipboard.is_active() {
             // Keep draining notification events with fullscreen=true so they
@@ -7326,6 +8375,9 @@ impl Wm {
                 self.focus_in(&e)?;
             }
             Event::EnterNotify(e) => {
+                if self.dock_enter(&e)? {
+                    return Ok(());
+                }
                 // The Finder popup and its marker are separate override-redirect
                 // windows. Crossing between them must not dirty the bars: that
                 // made the final `stack_finder()` restack them on every crossing,
@@ -7421,10 +8473,14 @@ impl Wm {
                         self.monitors[mon].sel = Some(win);
                         self.focus()?;
                         self.bar_dirty = true;
+                        self.dock_dirty = true;
                     }
                 }
             }
             Event::LeaveNotify(e) => {
+                if self.dock_leave(&e)? {
+                    return Ok(());
+                }
                 let finder_crossing = (self.finder.is_active()
                     && self
                         .monitors
@@ -7471,6 +8527,9 @@ impl Wm {
                 }
             }
             Event::ButtonPress(e) => {
+                if self.dock_button(&e)? {
+                    return Ok(());
+                }
                 if self.notification_button(&e)? {
                     return Ok(());
                 }
@@ -7514,6 +8573,11 @@ impl Wm {
                 }
             }
             Event::ButtonRelease(e) => {
+                // Fires a click when released over the icon it was pressed on,
+                // and animates any held icon back to normal otherwise.
+                if self.dock_release(&e)? {
+                    return Ok(());
+                }
                 self.bar_dirty = true;
                 if self
                     .monitors
@@ -7525,6 +8589,9 @@ impl Wm {
                 }
             }
             Event::MotionNotify(e) => {
+                if self.dock_motion(&e)? {
+                    return Ok(());
+                }
                 if self.notification_motion(&e)? {
                     return Ok(());
                 }
@@ -7573,7 +8640,18 @@ impl Wm {
                 // A client changed its app icon; drop the decoded pixels so the
                 // next bar frame reads the new property (AnDWM's `updateicon`).
                 self.icon_cache.borrow_mut().remove(&e.window);
+                self.dock_icon_cache.borrow_mut().remove(&e.window);
+                self.dock_dirty = true;
                 self.bar_dirty = true;
+            }
+            Event::PropertyNotify(e) if e.atom == u32::from(AtomEnum::WM_CLASS) => {
+                if let Some(idx) = self.client_index_of(e.window) {
+                    let class = self.read_wm_class(e.window);
+                    if self.clients[idx].wm_class != class {
+                        self.clients[idx].wm_class = class;
+                        self.dock_dirty = true;
+                    }
+                }
             }
             Event::PropertyNotify(e)
                 if e.atom == u32::from(AtomEnum::WM_NAME) || e.atom == self.atoms.net_wm_name =>
@@ -10257,6 +11335,9 @@ impl Wm {
                 m.barrightwin,
                 m.mpris_markerwin,
                 m.finder_markerwin,
+                m.dock.trigger,
+                m.dock.bg,
+                m.dock.icons,
             ];
             for win in windows.into_iter().filter(|w| *w != 0) {
                 let _ = self.conn.unmap_window(win);

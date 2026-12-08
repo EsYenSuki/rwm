@@ -3,7 +3,7 @@
 //! copied into the bar window with `XCopyArea` and flushed. There is no CPU
 //! canvas, no glyph rasterization and no GPU readback in this path.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, c_char, c_int};
 use std::ptr;
 
@@ -162,6 +162,16 @@ struct CachedClientIcon {
     picture: Picture,
 }
 
+/// One dock icon's source picture. Dock icons are uploaded once at their
+/// decoded size and scaled by the XRender transform for every magnification
+/// step, so moving the pointer never re-uploads pixels.
+struct CachedDockIcon {
+    w: u32,
+    h: u32,
+    pixmap: Pixmap,
+    picture: Picture,
+}
+
 /// The battery raster only changes with its state, colors and bar height.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct BatteryKey {
@@ -216,6 +226,7 @@ pub struct Drw {
     colors: HashMap<u32, XftColor>,
     artwork: Option<CachedArtwork>,
     client_icon: Option<CachedClientIcon>,
+    dock_icons: HashMap<u64, CachedDockIcon>,
     battery: Option<CachedBattery>,
     clock_text: Option<CachedClockText>,
     battery_font: *mut XftFont,
@@ -302,6 +313,7 @@ impl Drw {
                 colors: HashMap::new(),
                 artwork: None,
                 client_icon: None,
+                dock_icons: HashMap::new(),
                 battery: None,
                 clock_text: None,
                 battery_font: ptr::null_mut(),
@@ -1807,6 +1819,129 @@ impl Drw {
         });
         Some(picture)
     }
+
+    /// Upload a dock icon once and return its source picture. The picture is
+    /// scaled at composite time, so a new magnification size does not create a
+    /// new pixmap.
+    pub fn dock_icon_picture(
+        &mut self,
+        id: u64,
+        pixels: &[u32],
+        w: u32,
+        h: u32,
+    ) -> Option<Picture> {
+        if let Some(cached) = self.dock_icons.get(&id)
+            && cached.w == w
+            && cached.h == h
+        {
+            return Some(cached.picture);
+        }
+        let (pixmap, picture) = self.argb_picture(pixels, w, h)?;
+        if let Some(old) = self.dock_icons.insert(
+            id,
+            CachedDockIcon {
+                w,
+                h,
+                pixmap,
+                picture,
+            },
+        ) {
+            unsafe {
+                if old.picture != 0 {
+                    xrender::XRenderFreePicture(self.dpy, old.picture);
+                }
+                xlib::XFreePixmap(self.dpy, old.pixmap);
+            }
+        }
+        Some(picture)
+    }
+
+    /// Composite a dock icon picture into the frame at an arbitrary size using
+    /// XRender's bilinear filter. `opacity` dims iconified windows.
+    pub fn draw_dock_icon(
+        &self,
+        source: Picture,
+        source_w: u32,
+        source_h: u32,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        opacity: f32,
+    ) {
+        if source == 0 || self.picture == 0 || w == 0 || h == 0 || source_w == 0 || source_h == 0 {
+            return;
+        }
+        unsafe {
+            let mut transform = xrender::XTransform {
+                matrix: [[0; 3]; 3],
+            };
+            // The transform maps destination coordinates back into the source,
+            // so a source sampled at its native size is scaled by src/dst.
+            transform.matrix[0][0] = (source_w as f64 / w as f64 * 65536.0).round() as i32;
+            transform.matrix[1][1] = (source_h as f64 / h as f64 * 65536.0).round() as i32;
+            transform.matrix[2][2] = 65536;
+            xrender::XRenderSetPictureTransform(self.dpy, source, &mut transform);
+            let filter = b"good\0";
+            xrender::XRenderSetPictureFilter(
+                self.dpy,
+                source,
+                filter.as_ptr() as *const c_char,
+                ptr::null_mut(),
+                0,
+            );
+            let mask = if opacity < 0.999 {
+                let color = XRenderColor {
+                    red: 0,
+                    green: 0,
+                    blue: 0,
+                    alpha: u16color(opacity),
+                };
+                xrender::XRenderCreateSolidFill(self.dpy, &color)
+            } else {
+                0
+            };
+            xrender::XRenderComposite(
+                self.dpy,
+                xrender::PictOpOver,
+                source,
+                mask,
+                self.picture,
+                0,
+                0,
+                0,
+                0,
+                x,
+                y,
+                w,
+                h,
+            );
+            if mask != 0 {
+                xrender::XRenderFreePicture(self.dpy, mask);
+            }
+        }
+    }
+
+    /// Drop source pictures no dock item references anymore. Without this,
+    /// every `_NET_WM_ICON` update would leak one pixmap per window.
+    pub fn retain_dock_icons(&mut self, keep: &HashSet<u64>) {
+        let stale: Vec<u64> = self
+            .dock_icons
+            .keys()
+            .copied()
+            .filter(|id| !keep.contains(id))
+            .collect();
+        for id in stale {
+            if let Some(old) = self.dock_icons.remove(&id) {
+                unsafe {
+                    if old.picture != 0 {
+                        xrender::XRenderFreePicture(self.dpy, old.picture);
+                    }
+                    xlib::XFreePixmap(self.dpy, old.pixmap);
+                }
+            }
+        }
+    }
 }
 
 /// Wrap an RGBA byte slice as an `image` buffer without copying the pixels.
@@ -1887,6 +2022,12 @@ impl Drop for Drw {
                     xrender::XRenderFreePicture(self.dpy, icon.picture);
                 }
                 xlib::XFreePixmap(self.dpy, icon.pixmap);
+            }
+            for icon in self.dock_icons.drain() {
+                if icon.1.picture != 0 {
+                    xrender::XRenderFreePicture(self.dpy, icon.1.picture);
+                }
+                xlib::XFreePixmap(self.dpy, icon.1.pixmap);
             }
             if let Some(clock) = self.clock_text.take() {
                 self.free_clock_text(clock);

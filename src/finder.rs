@@ -923,6 +923,17 @@ impl Finder {
         }
     }
 
+    /// Public bridge for the dock's pinned launchers: resolve an `Icon=` name
+    /// through the same theme cache Finder uses.
+    pub(crate) fn app_icon_path(name: &str) -> Option<PathBuf> {
+        Self::icon_path(name)
+    }
+
+    /// Public bridge for the dock: decode a themed icon to tight RGBA pixels.
+    pub(crate) fn app_icon_rgba(path: &Path, size: u32) -> Option<(Vec<u8>, u32, u32)> {
+        Self::load_icon_rgba(path, size)
+    }
+
     /// Decodes and uploads at most one visible icon per call, like dwm's
     /// `finder_load_next_icon()`. Theme lookup and image decoding are slow
     /// enough to delay a frame when done for every row at once; one icon per

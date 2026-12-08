@@ -2,6 +2,7 @@ mod bar;
 mod clipboard;
 mod clock;
 mod config;
+mod dock;
 mod drw;
 mod egl;
 mod finder;
