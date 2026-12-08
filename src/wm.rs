@@ -3248,12 +3248,13 @@ impl Wm {
             .check()?;
 
         // The dock has three X windows per monitor. The InputOnly trigger
-        // strip sits in the bottom screen gap and only reports crossings. Two
-        // ARGB windows are mapped when the trigger is entered: a translucent
-        // background window (flat fill, no border, no rounded corners, input-
-        // transparent) and a transparent icon window stacked above it that
-        // receives all pointer events. All are override-redirect, so the WM
-        // stacks them itself.
+        // strip sits in the bottom screen gap and only reports crossings; it is
+        // kept at the bottom of the root-child stack so a client covering the
+        // gap still gets its clicks. Two ARGB windows are mapped when the
+        // trigger is entered: a translucent background window (flat fill, no
+        // border, no rounded corners, input-transparent) and a transparent icon
+        // window stacked above it that receives all pointer events. All are
+        // override-redirect, so the WM stacks them itself.
         let dock_events = EventMask::EXPOSURE
             | EventMask::ENTER_WINDOW
             | EventMask::LEAVE_WINDOW
@@ -3909,7 +3910,6 @@ impl Wm {
             },
             m.mpris_markerwin,
             m.finder_markerwin,
-            m.dock.trigger,
             m.dock.bg,
             m.dock.icons,
         ] {
@@ -3919,6 +3919,19 @@ impl Wm {
                     &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
                 )?;
             }
+        }
+        // The dock trigger only exists to notice the pointer entering the
+        // bottom gap so the real dock can appear. It must not eat clicks meant
+        // for a client that happens to cover that gap (a floating window, for
+        // example), so keep it at the very bottom of the root-child stack:
+        // above the root, but below every client. X delivers a button press to
+        // the topmost sibling under the pointer, so with nothing above it the
+        // trigger still sees the crossing and the click reaches the client.
+        if m.dock.trigger != 0 {
+            self.conn.configure_window(
+                m.dock.trigger,
+                &ConfigureWindowAux::new().stack_mode(StackMode::BELOW),
+            )?;
         }
         // The bar layer is rebuilt on every map, focus change and `_NET_WM_STATE_ABOVE`
         // client. Put menus back on top in the same pass, otherwise a menu is
@@ -6667,17 +6680,19 @@ impl Wm {
     }
 
     /// Build one monitor's dock row: pinned apps in config order, then the
-    /// remaining running windows. A pinned app always contributes an item on
-    /// every workspace: its actual windows when it has any on this monitor's
-    /// current tag, otherwise its launcher. Clicking that launcher starts a new
-    /// instance in the current workspace instead of jumping to the tag that
-    /// already has one open. The launcher carries no running dot, so the
-    /// indicators stay scoped to the current workspace.
+    /// remaining running windows. A pinned app contributes its actual windows
+    /// when it has any on this monitor's current tag. Unless the app is marked
+    /// `launcher_only_when_closed` and has a window open anywhere, it otherwise
+    /// contributes a launcher, which starts a new instance in the current
+    /// workspace instead of jumping to the tag that already has one open.
+    /// Launchers carry no running dot, so indicators stay scoped to the current
+    /// workspace.
     fn dock_build_items(&self, mi: usize) -> Vec<crate::dock::DockItem> {
         use crate::dock::{DockItem, ItemKind};
         let tags = self.tags_of(mi);
         let app_count = config::DOCK_APPS.len();
         let mut pinned_windows: Vec<Vec<Window>> = vec![Vec::new(); app_count];
+        let mut pinned_anywhere = vec![false; app_count];
         let mut running: Vec<Window> = Vec::new();
         for c in &self.clients {
             if c.skip_taskbar
@@ -6697,6 +6712,7 @@ impl Wm {
             let current = c.mon == mi && c.tags & tags != 0;
             match self.dock_pinned_index(c.wm_class.as_ref()) {
                 Some(idx) => {
+                    pinned_anywhere[idx] = true;
                     if current {
                         pinned_windows[idx].push(c.win);
                     }
@@ -6717,23 +6733,27 @@ impl Wm {
                         items.push(item);
                     }
                 }
-            } else if let Some(icon) = self
-                .dock_pinned_icon(idx)
-                .or_else(|| Some(self.dock_placeholder_icon()))
+            } else if !config::DOCK_APPS[idx].launcher_only_when_closed
+                || !pinned_anywhere[idx]
             {
-                items.push(DockItem {
-                    kind: ItemKind::Pinned(idx),
-                    icon: Some(icon),
-                    hidden: false,
-                    // No dot: the app has no window on this workspace, so the
-                    // running indicators are per-workspace. Switching to a tag
-                    // without the app shows a plain launcher, not a grey dot.
-                    running: false,
-                    focused: false,
-                    urgent: false,
-                    size: 0.0,
-                    x: 0.0,
-                });
+                if let Some(icon) = self
+                    .dock_pinned_icon(idx)
+                    .or_else(|| Some(self.dock_placeholder_icon()))
+                {
+                    items.push(DockItem {
+                        kind: ItemKind::Pinned(idx),
+                        icon: Some(icon),
+                        hidden: false,
+                        // No dot: the app has no window on this workspace, so the
+                        // running indicators are per-workspace. Switching to a tag
+                        // without the app shows a plain launcher, not a grey dot.
+                        running: false,
+                        focused: false,
+                        urgent: false,
+                        size: 0.0,
+                        x: 0.0,
+                    });
+                }
             }
         }
         for win in running {
@@ -6765,8 +6785,44 @@ impl Wm {
             };
             let always_shown = active && empty_workspace;
             let monitor_rect = self.monitors[mi].rect;
+            // The larger keep-open zone around the dock has no input window,
+            // so a click there reaches the client underneath. While the dock
+            // is shown and the pointer is not over one of its windows, sample
+            // the pointer to keep the dock open (and the icons magnified) for
+            // as long as it stays in that zone. On an empty workspace the dock
+            // is pinned open and its icon window can take input over the full
+            // rectangle, so no sampling is needed there.
+            let poll_grace = self.monitors[mi].dock.shown
+                && !always_shown
+                && !self.monitors[mi].dock.hovered
+                && !self.monitors[mi].dock.trigger_hovered;
+            let pointer = if poll_grace {
+                self.conn
+                    .query_pointer(self.root)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+            } else {
+                None
+            };
             let mut magnify_animating = false;
             let pane = &mut self.monitors[mi].dock;
+            let keep_open = pointer.as_ref().is_some_and(|p| {
+                pane.keep_open_at(
+                    monitor_rect.x,
+                    monitor_rect.w as i32,
+                    monitor_rect.y + monitor_rect.h as i32,
+                    p.root_x as i32,
+                    p.root_y as i32,
+                )
+            });
+            if poll_grace && keep_open {
+                let px = pointer.as_ref().map(|p| p.root_x as f32).unwrap_or(0.0);
+                pane.hide_at = None;
+                pane.shown = true;
+                if pane.set_cursor(Some(px)) {
+                    pane.dirty = true;
+                }
+            }
             let content_changed = pane.set_items(items);
             // Reserve headroom above the tallest icon for the launch bounce so
             // a magnified, bouncing icon is never clipped by the icon window.
@@ -6781,7 +6837,7 @@ impl Wm {
             if pane.items.is_empty() {
                 pane.hide_at = None;
                 pane.shown = false;
-            } else if always_shown || pane.hovered || pane.trigger_hovered {
+            } else if always_shown || keep_open || pane.hovered || pane.trigger_hovered {
                 pane.hide_at = None;
                 pane.shown = true;
             } else if pane.shown && pane.hide_at.is_none() {
@@ -6794,33 +6850,41 @@ impl Wm {
             if let Some(at) = pane.hide_at {
                 if now >= at {
                     pane.hide_at = None;
-                    if !pane.hovered && !pane.trigger_hovered {
+                    if !pane.hovered && !pane.trigger_hovered && !keep_open {
                         pane.shown = false;
                     }
                 }
             }
+            let pointer_inside = pane.hovered || pane.trigger_hovered || keep_open;
             if !pane.shown {
                 pane.hovered = false;
                 pane.trigger_hovered = false;
                 pane.cursor_x = None;
                 pane.magnify = 0.0;
                 pane.magnify_anim = None;
+                pane.grace = false;
                 pane.press = None;
                 pane.loading = None;
             } else {
                 // Ramp the cursor-driven growth in and out instead of snapping
                 // between rest and magnified sizes on the first/last frame.
-                let pointer_inside = pane.hovered || pane.trigger_hovered;
                 pane.set_pointer_inside(pointer_inside, now);
                 let magnifying = pane.magnify_anim.is_some();
                 pane.step_magnify(now);
                 magnify_animating = magnifying || pane.magnify_anim.is_some();
-                if always_shown && !pointer_inside && pane.magnify_anim.is_none() {
-                    // No hide will reset the magnification here, so drop the
-                    // stale cursor once the ramp has settled back to rest.
-                    let _ = pane.set_cursor(None);
+                if !pointer_inside && pane.magnify_anim.is_none() {
+                    // Settle the icons once the ramp has returned to rest.
+                    if pane.set_cursor(None) {
+                        pane.dirty = true;
+                    }
                 }
             }
+            // Keep sampling while the pointer is away from the dock windows,
+            // including during the hide delay, so moving back into the
+            // click-through zone cancels the hide instead of requiring a trip
+            // to the trigger strip.
+            pane.grace = poll_grace && pane.shown;
+            pane.always_shown = always_shown;
             // End a launch bounce once the app has a window on this workspace
             // (its item is no longer the pinned launcher) or after a timeout.
             if let Some(launch) = pane.loading {
@@ -6877,6 +6941,7 @@ impl Wm {
             win_w,
             win_h,
             shown,
+            always_shown,
             panel,
             item_count,
             trigger_w,
@@ -6892,6 +6957,7 @@ impl Wm {
                 pane.win_w,
                 pane.win_h,
                 pane.shown,
+                pane.always_shown,
                 pane.panel,
                 pane.items.len(),
                 (pane.resting_width() + 2 * config::DOCK_TRIGGER_EXTRA_W)
@@ -6915,33 +6981,33 @@ impl Wm {
         // rejects any `border-width` in a ConfigureWindow with BadMatch, so
         // configure it with no border field at all.
         //
-        // When the dock is hidden the trigger is just the bottom gap strip,
-        // wide enough to catch a hover near the dock's resting footprint.
-        // When the dock is shown the trigger expands to cover the full dock
-        // area plus a margin on every side, so the pointer can wander off the
-        // icon window sideways or upward without the dock hiding.
+        // The trigger is only the bottom gap strip, wide enough to catch a
+        // hover near the dock's footprint. It stays there whether the dock is
+        // shown or hidden. It deliberately does not grow over the client area:
+        // the larger keep-open zone is sampled from the pointer instead, so a
+        // click beside or above the bar reaches the client underneath. It is
+        // also stacked below every client (see `raise_bar_layer`), so a click
+        // on the strip itself reaches a client covering the gap.
         if want_trigger {
-            let (tx, ty, tw, th) = if shown {
-                (
-                    (win_x - config::DOCK_TRIGGER_EXTRA_W).max(rect.x),
-                    win_y,
-                    (win_w + 2 * config::DOCK_TRIGGER_EXTRA_W).min(rect.w as i32),
-                    win_h + config::DOCK_BOTTOM_MARGIN,
-                )
-            } else {
-                let tw = trigger_w.min(rect.w as i32);
-                (
-                    rect.x + (rect.w as i32 - tw) / 2,
-                    bottom - config::DOCK_BOTTOM_MARGIN,
-                    tw,
-                    config::DOCK_BOTTOM_MARGIN,
-                )
-            };
+            let tw = trigger_w.min(rect.w as i32);
+            let (tx, ty, tw, th) = (
+                rect.x + (rect.w as i32 - tw) / 2,
+                bottom - config::DOCK_BOTTOM_MARGIN,
+                tw,
+                config::DOCK_BOTTOM_MARGIN,
+            );
             self.configure_cached(trigger, tx, ty, tw, th, None)?;
             if !trigger_mapped {
                 self.set_mapped(trigger, true)?;
                 trigger_mapped = true;
                 newly_mapped = true;
+                // MapWindow puts a new window on top. Drop it below every
+                // client right away (not only in `raise_bar_layer` further
+                // down) so it never holds a click even for one server pass.
+                self.conn.configure_window(
+                    trigger,
+                    &ConfigureWindowAux::new().stack_mode(StackMode::BELOW),
+                )?;
             }
         } else if trigger_mapped {
             self.set_mapped(trigger, false)?;
@@ -6977,9 +7043,20 @@ impl Wm {
 
         // The background window is input-transparent: an empty input shape
         // makes clicks pass through it to the icon window or clients below.
-        // The icon window is clickable across its full area — including the
-        // region above the background where magnified icons extend.
-        let want_shape = (0, 0, win_w, win_h);
+        //
+        // Normally the icon window only accepts input over the visible bar
+        // (the background rectangle). Its invisible headroom above the bar,
+        // where magnified icons and the launch bounce draw, stays
+        // click-through: the pointer is polled there instead (see
+        // `keep_open_at`). On an empty workspace the dock is pinned open and
+        // nothing sits underneath, so the icon window may take input across
+        // its full rectangle and hover-driven magnification starts as soon as
+        // the pointer enters the headroom.
+        let want_shape = if always_shown {
+            (0, 0, win_w, win_h)
+        } else {
+            (panel.0, panel.1, panel.2, panel.3)
+        };
         if item_count > 0 && shape != want_shape {
             // Empty input shape on bg so it never intercepts pointer events.
             if let Ok(cookie) =
@@ -6988,12 +7065,12 @@ impl Wm {
             {
                 let _ = cookie.check();
             }
-            // Full-window input shape on icons.
+            // Input shape only over the visible bar on the icon window.
             let rects = [Rectangle {
-                x: 0,
-                y: 0,
-                width: win_w.max(1) as u16,
-                height: win_h.max(1) as u16,
+                x: want_shape.0.max(0) as i16,
+                y: want_shape.1.max(0) as i16,
+                width: want_shape.2.max(1) as u16,
+                height: want_shape.3.max(1) as u16,
             }];
             if let Ok(cookie) = self.conn.shape_rectangles(
                 SO::SET,
@@ -7204,6 +7281,9 @@ impl Wm {
         } else {
             pane.hovered = false;
         }
+        // The pointer may still be in the larger keep-open zone around the
+        // dock; sample it from `refresh_docks` instead of catching it with an
+        // input window, so clicks there reach the client underneath.
         if !pane.hovered && !pane.trigger_hovered && pane.shown {
             pane.hide_at = Some(Instant::now() + Duration::from_millis(config::DOCK_HIDE_DELAY_MS));
         }
@@ -7260,39 +7340,92 @@ impl Wm {
     }
 
     /// Run a dock item's action. Called when the mouse button is released over
-    /// the same icon it was pressed on.
-    fn dock_activate(&mut self, mi: usize, kind: crate::dock::ItemKind) -> Result<()> {
+    /// the same icon it was pressed on. `shift` re-runs the app's `.desktop`
+    /// entry instead of toggling hide/unhide on a running-window icon.
+    fn dock_activate(
+        &mut self,
+        mi: usize,
+        kind: crate::dock::ItemKind,
+        shift: bool,
+    ) -> Result<()> {
         match kind {
-            crate::dock::ItemKind::Pinned(idx) => {
-                if let Some(desc) = self.dock_pinned_desc(idx) {
-                    match crate::dock::launch_pinned(&desc) {
-                        Ok(()) => {
-                            // Bounce under the icon until the app's window shows
-                            // up on this workspace (or the timeout expires).
-                            self.monitors[mi].dock.loading = Some(crate::dock::LaunchAnim {
-                                idx,
-                                started: Instant::now(),
-                            });
-                        }
-                        Err(err) => eprintln!("rwm: dock launch failed: {err}"),
-                    }
-                }
-            }
+            crate::dock::ItemKind::Pinned(idx) => self.dock_launch(mi, idx, true),
             crate::dock::ItemKind::Window(win) => {
-                let hidden = self
-                    .client_index_of(win)
-                    .is_some_and(|idx| self.clients[idx].hidden);
-                if hidden {
-                    self.restore_client(win)?;
+                if shift {
+                    // Shift+click re-opens the app from its `.desktop` file
+                    // rather than hiding or restoring the window. Apps that
+                    // are not pinned have no entry to run, so fall back to
+                    // bringing their window forward.
+                    match self.dock_pinned_index_of_window(win) {
+                        Some(idx) => self.dock_launch(mi, idx, false),
+                        None => self.dock_open_window(win)?,
+                    }
                 } else {
-                    // Hide exactly this window, without selecting or focusing
-                    // it first: an unfocused icon is a direct hide target too.
-                    self.set_hidden(win, true)?;
-                    self.arrange()?;
+                    let hidden = self
+                        .client_index_of(win)
+                        .is_some_and(|idx| self.clients[idx].hidden);
+                    if hidden {
+                        self.restore_client(win)?;
+                    } else {
+                        // Hide exactly this window, without selecting or focusing
+                        // it first: an unfocused icon is a direct hide target too.
+                        self.set_hidden(win, true)?;
+                        self.arrange()?;
+                    }
                 }
             }
         }
         self.dock_dirty = true;
+        Ok(())
+    }
+
+    /// Launch a pinned app's desktop entry. `bounce` starts the launcher
+    /// bounce until the app's window appears; it only applies to a launcher
+    /// icon (the window icon is already on screen).
+    fn dock_launch(&mut self, mi: usize, idx: usize, bounce: bool) {
+        let Some(desc) = self.dock_pinned_desc(idx) else {
+            return;
+        };
+        match crate::dock::launch_pinned(&desc) {
+            Ok(()) => {
+                if bounce {
+                    // Bounce under the icon until the app's window shows up on
+                    // this workspace (or the timeout expires).
+                    self.monitors[mi].dock.loading = Some(crate::dock::LaunchAnim {
+                        idx,
+                        started: Instant::now(),
+                    });
+                }
+            }
+            Err(err) => eprintln!("rwm: dock launch failed: {err}"),
+        }
+    }
+
+    /// The configured pinned-app index for a running client, if any. Used to
+    /// find the desktop entry when Shift+clicking a window icon.
+    fn dock_pinned_index_of_window(&self, win: Window) -> Option<usize> {
+        let idx = self.client_index_of(win)?;
+        self.dock_pinned_index(self.clients[idx].wm_class.as_ref())
+    }
+
+    /// Bring a running-window icon's window forward. A hidden window is
+    /// restored (including a tag/monitor switch when needed); a visible one is
+    /// selected and focused, and floating windows are raised above the tiling
+    /// just like a deliberate activation.
+    fn dock_open_window(&mut self, win: Window) -> Result<()> {
+        let Some(idx) = self.client_index_of(win) else {
+            return Ok(());
+        };
+        if self.clients[idx].hidden {
+            return self.restore_client(win);
+        }
+        let (mon, floating) = (self.clients[idx].mon, self.clients[idx].floating);
+        self.selmon = mon;
+        self.monitors[mon].sel = Some(win);
+        self.focus()?;
+        if floating {
+            self.raise_floating(win)?;
+        }
         Ok(())
     }
 
@@ -7302,6 +7435,7 @@ impl Wm {
     /// pointer moves off. Returns whether the event belonged to the dock.
     fn dock_release(&mut self, e: &ButtonReleaseEvent) -> Result<bool> {
         let on_dock = self.dock_monitor_win(e.event);
+        let shift = u16::from(e.state) & crate::keys::MOD_SHIFT != 0;
         let now = Instant::now();
         let mut changed = false;
         let mut action = None;
@@ -7321,15 +7455,15 @@ impl Wm {
                 let x = (e.root_x as i32 - pane.win_x) as f32;
                 let y = (e.root_y as i32 - pane.win_y) as f32;
                 if pane.item_at(x, y) == Some(press.kind) {
-                    action = Some((mi, press.kind));
+                    action = Some((mi, press.kind, shift));
                 }
             }
         }
         if changed {
             self.dock_dirty = true;
         }
-        if let Some((mi, kind)) = action {
-            self.dock_activate(mi, kind)?;
+        if let Some((mi, kind, shift)) = action {
+            self.dock_activate(mi, kind, shift)?;
         }
         Ok(on_dock.is_some())
     }

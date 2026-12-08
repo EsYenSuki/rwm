@@ -8,27 +8,55 @@
 pub struct DockApp {
     pub desktop: &'static str,
     pub classes: &'static [&'static str],
+    /// Optional command that replaces the desktop file's `Exec` line; the file
+    /// still supplies the launcher icon. Leading `NAME=VALUE` tokens set the
+    /// environment, e.g. `MOZ_X11_EGL=1 zen-browser` or `kitty -1`.
+    pub command: Option<&'static str>,
+    /// When true, the launcher is shown only while the app has no windows at
+    /// all. Once a window exists, only its window icons appear, on the
+    /// workspace(s) that own them, instead of a launcher everywhere else.
+    pub launcher_only_when_closed: bool,
 }
 
-/// config.h `dockapps`: pinned applications, left to right. A pinned app shows
-/// its launcher only while it has no windows anywhere. As soon as it has a
-/// window on the current workspace, one icon per window replaces the launcher.
+/// config.h `dockapps`: pinned applications, left to right. Each app
+/// contributes its windows on the current workspace, or a launcher when it has
+/// none there. `launcher_only_when_closed` apps skip that launcher while any of
+/// their windows is open, so they follow the workspace that owns them.
 pub const DOCK_APPS: &[DockApp] = &[
     DockApp {
         desktop: "zen.desktop",
         classes: &["zen", "navigator"],
+        // Match the Super+B bind, so dock launches share its Mozilla env.
+        command: Some("MOZ_X11_EGL=1 MOZ_USE_XINPUT2=1 zen-browser"),
+        launcher_only_when_closed: false,
     },
     DockApp {
         desktop: "nemo.desktop",
         classes: &["nemo"],
+        command: None,
+        launcher_only_when_closed: false,
     },
     DockApp {
         desktop: "kitty.desktop",
         classes: &["kitty"],
+        // `-1` starts a new instance instead of asking the kitty server.
+        command: Some("kitty -1"),
+        launcher_only_when_closed: false,
     },
     DockApp {
-        desktop: "discord.desktop",
-        classes: &["discord"],
+        desktop: "com.discord.libdiscord.desktop",
+        classes: &[
+            "com.discord.libdiscord",
+            "discord-phoenix",
+            "discord",
+            "discord development",
+            "discorddevelopment",
+        ],
+        command: None,
+        // Discord is a normal pinned launcher while it is closed. Once it has
+        // a window, the launcher disappears everywhere and only its window
+        // icon remains, on the workspace that owns it.
+        launcher_only_when_closed: true,
     },
 ];
 /// Base icon side in pixels at rest.
@@ -47,6 +75,10 @@ pub const DOCK_BOTTOM_MARGIN: i32 = 12;
 pub const DOCK_TRIGGER_EXTRA_W: i32 = 80;
 /// Grace period after the pointer leaves the dock before it hides.
 pub const DOCK_HIDE_DELAY_MS: u64 = 200;
+/// How often the pointer is sampled while it is in the larger trigger zone
+/// beside/above the visible bar. That zone has no input window (so clicks fall
+/// through to the client underneath), so the dock polls it instead.
+pub const DOCK_GRACE_POLL_MS: u64 = 32;
 /// Cursor distance over which icons reach their full size.
 pub const DOCK_MAGNIFY_RADIUS: f32 = 110.0;
 /// Duration of the eased ramp between rest and full magnification as the

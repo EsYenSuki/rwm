@@ -287,6 +287,16 @@ pub struct DockPane {
     pub magnify: f32,
     /// In-flight magnification ramp, if any.
     pub magnify_anim: Option<MagnifyAnim>,
+    /// Polling the pointer while the dock is shown and the pointer is near it
+    /// but not over any dock window. Keeps the dock open and the icons
+    /// magnifying without an input window in the larger trigger zone, so
+    /// clicks there reach the client underneath.
+    pub grace: bool,
+    /// The current workspace has no windows, so the dock is pinned visible.
+    /// In that case nothing sits under the dock and its icon window may take
+    /// input across the full rectangle (headroom included) for hover-driven
+    /// magnification.
+    pub always_shown: bool,
     pub win_x: i32,
     pub win_y: i32,
     pub win_w: i32,
@@ -330,6 +340,8 @@ impl Default for DockPane {
             cursor_x: None,
             magnify: 0.0,
             magnify_anim: None,
+            grace: false,
+            always_shown: false,
             win_x: 0,
             win_y: 0,
             win_w: 1,
@@ -360,6 +372,8 @@ impl DockPane {
         self.shown = false;
         self.magnify = 0.0;
         self.magnify_anim = None;
+        self.grace = false;
+        self.always_shown = false;
         self.items.clear();
         self.signature = PaneSig {
             items: Vec::new(),
@@ -378,11 +392,21 @@ impl DockPane {
             || self.press.as_ref().is_some_and(|p| !p.finished(now))
             || self.magnify_anim.is_some_and(|a| !a.finished(now));
         let anim = animating.then(|| now + Duration::from_millis(16));
-        match (self.hide_at, anim) {
-            (Some(hide), Some(frame)) => Some(hide.min(frame)),
-            (Some(hide), None) => Some(hide),
-            (None, Some(frame)) => Some(frame),
-            (None, None) => None,
+        // While the pointer is in the larger trigger zone (outside every dock
+        // window) keep sampling its position. This is what lets the dock stay
+        // open and the icons keep magnifying there without an input window
+        // swallowing clicks.
+        let grace = (self.grace && self.shown)
+            .then(|| now + Duration::from_millis(config::DOCK_GRACE_POLL_MS));
+        match (self.hide_at, anim, grace) {
+            (Some(hide), Some(frame), Some(poll)) => Some(hide.min(frame).min(poll)),
+            (Some(hide), Some(frame), None) => Some(hide.min(frame)),
+            (Some(hide), None, Some(poll)) => Some(hide.min(poll)),
+            (Some(hide), None, None) => Some(hide),
+            (None, Some(frame), Some(poll)) => Some(frame.min(poll)),
+            (None, Some(frame), None) => Some(frame),
+            (None, None, Some(poll)) => Some(poll),
+            (None, None, None) => None,
         }
     }
 
@@ -489,6 +513,18 @@ impl DockPane {
         self.signature = sig;
         self.items = items;
         changed
+    }
+
+    /// True when a root-space point is inside the larger trigger zone around
+    /// the dock: `DOCK_TRIGGER_EXTRA_W` to each side and from the top of the
+    /// icon window down to the bottom of the monitor. That zone deliberately
+    /// has no input window; the pointer is sampled here instead so clicks go
+    /// to whatever client is underneath.
+    pub fn keep_open_at(&self, rect_x: i32, rect_w: i32, bottom: i32, x: i32, y: i32) -> bool {
+        let x0 = (self.win_x - config::DOCK_TRIGGER_EXTRA_W).max(rect_x);
+        let x1 = (self.win_x + self.win_w + config::DOCK_TRIGGER_EXTRA_W)
+            .min(rect_x + rect_w.max(0));
+        x >= x0 && x < x1 && y >= self.win_y && y < bottom
     }
 
     /// Mark the pane dirty when only the cursor moved.
@@ -602,6 +638,85 @@ pub struct PinnedDesktop {
     pub path: PathBuf,
     pub icon_name: String,
     pub exec: String,
+    /// `exec` split into argv once, so launching does not pay for a shell.
+    pub argv: Vec<String>,
+    /// `Terminal=true` entries must be run through gio (or a terminal).
+    pub terminal: bool,
+    /// `DBusActivatable=true` entries rely on D-Bus activation, not `exec`.
+    pub dbus_activatable: bool,
+}
+
+impl PinnedDesktop {
+    /// Index of the program in `argv`, or `None` when gio must be used.
+    /// Leading `NAME=VALUE` tokens are environment assignments, not argv, so a
+    /// command like `MOZ_X11_EGL=1 zen-browser` still runs directly.
+    fn direct_program_index(&self) -> Option<usize> {
+        if self.terminal || self.dbus_activatable {
+            return None;
+        }
+        self.argv.iter().position(|arg| !is_env_assignment(arg))
+    }
+}
+
+/// Whether one `Exec` token is a leading `NAME=VALUE` environment assignment.
+fn is_env_assignment(arg: &str) -> bool {
+    let Some((name, _)) = arg.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Split a desktop `Exec` value into arguments without invoking a shell. The
+/// desktop-entry spec allows double quotes and backslash escapes; single quotes
+/// are accepted too because hand-written entries use them.
+fn split_exec(exec: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    let mut chars = exec.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => {
+                if c == '"' || c == '\'' {
+                    quote = Some(c);
+                    started = true;
+                } else if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                        started = true;
+                    }
+                } else if c.is_whitespace() {
+                    if started {
+                        args.push(std::mem::take(&mut cur));
+                        started = false;
+                    }
+                } else {
+                    cur.push(c);
+                    started = true;
+                }
+            }
+        }
+    }
+    if started {
+        args.push(cur);
+    }
+    args
 }
 
 fn expand_home(path: &Path) -> PathBuf {
@@ -638,6 +753,8 @@ pub fn resolve_pinned(app: &config::DockApp) -> Option<PinnedDesktop> {
         };
         let mut icon = String::new();
         let mut exec = String::new();
+        let mut terminal = false;
+        let mut dbus_activatable = false;
         for line in text.lines() {
             if let Some(value) = line.strip_prefix("Icon=")
                 && icon.is_empty()
@@ -647,7 +764,19 @@ pub fn resolve_pinned(app: &config::DockApp) -> Option<PinnedDesktop> {
                 && exec.is_empty()
             {
                 exec = strip_field_codes(value);
+            } else if let Some(value) = line.strip_prefix("Terminal=") {
+                terminal = value.trim().eq_ignore_ascii_case("true");
+            } else if let Some(value) = line.strip_prefix("DBusActivatable=") {
+                dbus_activatable = value.trim().eq_ignore_ascii_case("true");
             }
+        }
+        if let Some(command) = app.command {
+            // An explicit command replaces the file's Exec; the file is still
+            // used for the icon. It is run directly, so its own Terminal and
+            // D-Bus activation modes no longer apply.
+            exec = command.to_string();
+            terminal = false;
+            dbus_activatable = false;
         }
         if icon.is_empty() {
             icon = Path::new(app.desktop)
@@ -656,10 +785,14 @@ pub fn resolve_pinned(app: &config::DockApp) -> Option<PinnedDesktop> {
                 .unwrap_or_default()
                 .to_string();
         }
+        let argv = split_exec(&exec);
         return Some(PinnedDesktop {
             path,
             icon_name: icon,
             exec,
+            argv,
+            terminal,
+            dbus_activatable,
         });
     }
     None
@@ -675,9 +808,24 @@ pub fn load_pinned_icon(desc: &PinnedDesktop, id: u64) -> Option<DockIcon> {
     Some(DockIcon::new(id, width, height, argb))
 }
 
-/// Launch a pinned app through `gio`, which honors the desktop file's own
-/// terminal/working-directory fields, and falls back to its `Exec` line.
+/// Launch a pinned app. The parsed `Exec` line is already cached on the pinned
+/// runtime, so run its argv directly when possible; `gio launch` is only a
+/// fallback for terminal/D-Bus entries and missing `Exec` lines. This avoids
+/// both the gio helper and the `sh -c` wrapper, so the app process is forked
+/// almost immediately after the click.
 pub fn launch_pinned(desc: &PinnedDesktop) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if let Some(program) = desc.direct_program_index() {
+        let mut cmd = std::process::Command::new(&desc.argv[program]);
+        cmd.args(&desc.argv[program + 1..]);
+        // Leading NAME=VALUE tokens are the environment, as the Super+B bind
+        // writes `MOZ_X11_EGL=1 ... zen-browser`.
+        for assignment in &desc.argv[..program] {
+            if let Some((name, value)) = assignment.split_once('=') {
+                cmd.env(name, value);
+            }
+        }
+        return crate::wm::spawn_command(cmd);
+    }
     if desc.path.is_file() {
         let mut cmd = std::process::Command::new("gio");
         cmd.arg("launch").arg(&desc.path);
@@ -692,6 +840,78 @@ pub fn launch_pinned(desc: &PinnedDesktop) -> std::result::Result<(), Box<dyn st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_desktop(exec: &str) -> PinnedDesktop {
+        PinnedDesktop {
+            path: PathBuf::from("/nonexistent.desktop"),
+            icon_name: "sample".to_string(),
+            exec: exec.to_string(),
+            argv: split_exec(exec),
+            terminal: false,
+            dbus_activatable: false,
+        }
+    }
+
+    #[test]
+    fn cached_exec_is_spawned_directly_unless_the_entry_needs_gio() {
+        assert_eq!(sample_desktop("kitty").direct_program_index(), Some(0));
+        assert_eq!(sample_desktop("kitty -1").direct_program_index(), Some(0));
+        assert_eq!(
+            sample_desktop("MOZ_X11_EGL=1 MOZ_USE_XINPUT2=1 zen-browser")
+                .direct_program_index(),
+            Some(2)
+        );
+
+        let terminal = PinnedDesktop {
+            terminal: true,
+            ..sample_desktop("kitty")
+        };
+        assert_eq!(terminal.direct_program_index(), None);
+
+        let dbus = PinnedDesktop {
+            dbus_activatable: true,
+            ..sample_desktop("kitty")
+        };
+        assert_eq!(dbus.direct_program_index(), None);
+
+        assert_eq!(sample_desktop("").direct_program_index(), None);
+        assert_eq!(sample_desktop("FOO=1").direct_program_index(), None);
+    }
+
+    #[test]
+    fn leading_exec_tokens_are_environment_assignments() {
+        assert!(is_env_assignment("MOZ_X11_EGL=1"));
+        assert!(is_env_assignment("_A=1"));
+        assert!(!is_env_assignment("kitty"));
+        assert!(!is_env_assignment("=1"));
+        assert!(!is_env_assignment("1FOO=1"));
+        assert!(!is_env_assignment("--url="));
+    }
+
+    #[test]
+    fn field_codes_are_removed_from_the_exec_line() {
+        assert_eq!(strip_field_codes("zen-bin %u"), "zen-bin");
+        assert_eq!(strip_field_codes("nemo %U"), "nemo");
+        assert_eq!(strip_field_codes("discord --url -- %u"), "discord --url --");
+    }
+
+    #[test]
+    fn exec_is_split_into_argv_without_a_shell() {
+        assert_eq!(split_exec("kitty"), ["kitty"]);
+        assert_eq!(
+            split_exec("/opt/zen-browser-bin/zen-bin --new-window"),
+            ["/opt/zen-browser-bin/zen-bin", "--new-window"]
+        );
+        assert_eq!(
+            split_exec(r#"app --name "two words" 'one more'"#),
+            ["app", "--name", "two words", "one more"]
+        );
+        assert_eq!(
+            split_exec(r"app path\ with\ spaces"),
+            ["app", "path with spaces"]
+        );
+        assert!(split_exec("   ").is_empty());
+    }
 
     #[test]
     fn magnification_peaks_on_the_cursor_and_tapers_to_zero() {
@@ -858,6 +1078,27 @@ mod tests {
     }
 
     #[test]
+    fn keep_open_zone_covers_the_larger_trigger_and_clamps_to_the_monitor() {
+        let extra = config::DOCK_TRIGGER_EXTRA_W;
+        let mut pane = DockPane::default();
+        pane.win_x = 400;
+        pane.win_y = 900;
+        pane.win_w = 300;
+        // Monitor spans x = 0..1920 with its bottom edge at 1080.
+        assert!(pane.keep_open_at(0, 1920, 1080, 400, 950));
+        assert!(pane.keep_open_at(0, 1920, 1080, 400 - extra, 950));
+        assert!(!pane.keep_open_at(0, 1920, 1080, 400 - extra - 1, 950));
+        assert!(pane.keep_open_at(0, 1920, 1080, 700 + extra - 1, 950));
+        assert!(!pane.keep_open_at(0, 1920, 1080, 700 + extra, 950));
+        assert!(!pane.keep_open_at(0, 1920, 1080, 500, 899));
+        assert!(!pane.keep_open_at(0, 1920, 1080, 500, 1080));
+        // The zone never extends past the monitor's own edges.
+        pane.win_x = 10;
+        assert!(pane.keep_open_at(0, 400, 1080, 0, 950));
+        assert!(!pane.keep_open_at(0, 400, 1080, 400, 950));
+    }
+
+    #[test]
     fn magnify_ramps_up_then_down_without_snapping() {
         let t0 = Instant::now();
         let mut pane = DockPane::default();
@@ -885,10 +1126,42 @@ mod tests {
         let app = &config::DOCK_APPS[0];
         assert!(app.classes.iter().any(|c| *c == "navigator" || *c == "zen"));
         // The helper lives in wm; here only check the configured aliases.
+        let discord = config::DOCK_APPS
+            .iter()
+            .find(|a| a.desktop == "com.discord.libdiscord.desktop")
+            .expect("Discord Phoenix is pinned");
         assert!(
-            config::DOCK_APPS
+            discord
+                .classes
                 .iter()
-                .any(|a| a.classes.iter().any(|c| c.eq_ignore_ascii_case("discord")))
+                .any(|c| c.eq_ignore_ascii_case("com.discord.libdiscord"))
         );
+    }
+
+    #[test]
+    fn pinned_commands_match_the_dock_launch_choice() {
+        let zen = config::DOCK_APPS
+            .iter()
+            .find(|a| a.desktop == "zen.desktop")
+            .expect("Zen is pinned");
+        let zen_cmd = zen.command.expect("Zen has a command override");
+        assert!(zen_cmd.contains("MOZ_X11_EGL=1"));
+        assert!(zen_cmd.contains("MOZ_USE_XINPUT2=1"));
+        assert!(zen_cmd.ends_with("zen-browser"));
+        assert!(!zen.launcher_only_when_closed);
+
+        let kitty = config::DOCK_APPS
+            .iter()
+            .find(|a| a.desktop == "kitty.desktop")
+            .expect("kitty is pinned");
+        assert_eq!(kitty.command, Some("kitty -1"));
+        assert!(!kitty.launcher_only_when_closed);
+
+        // Discord hides its launcher once a window is open anywhere.
+        let discord = config::DOCK_APPS
+            .iter()
+            .find(|a| a.desktop == "com.discord.libdiscord.desktop")
+            .expect("Discord Phoenix is pinned");
+        assert!(discord.launcher_only_when_closed);
     }
 }
