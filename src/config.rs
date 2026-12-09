@@ -75,6 +75,26 @@ pub const DOCK_BOTTOM_MARGIN: i32 = 12;
 pub const DOCK_TRIGGER_EXTRA_W: i32 = 80;
 /// Grace period after the pointer leaves the dock before it hides.
 pub const DOCK_HIDE_DELAY_MS: u64 = 200;
+/// Delay before a newly empty workspace pins the dock open. Switching to a
+/// workspace with no windows waits a moment instead of popping the dock up in
+/// the same frame as the switch.
+pub const DOCK_EMPTY_SHOW_DELAY_MS: u64 = 400;
+/// How long the dock stays visible after window-management events such as
+/// workspace switches, window open/close, hide/restore, or moving a window.
+pub const DOCK_REVEAL_MS: u64 = 1000;
+/// Delay before a newly appeared dock icon starts rising. The bar has already
+/// taken its new width during this pause, so the size change is seen first.
+pub const DOCK_ENTER_DELAY_MS: u64 = 120;
+/// Duration of the rise animation for a newly appeared dock icon.
+pub const DOCK_ENTER_MS: u64 = 240;
+/// Duration of the pill resize / neighbour-slide animation that opens a slot
+/// for a newly appeared icon.
+pub const DOCK_SLIDE_MS: u64 = 240;
+/// Duration of the drop-out animation when a window's icon leaves the dock
+/// (the app was closed or its window moved away).
+pub const DOCK_EXIT_MS: u64 = 220;
+/// Downward travel of an icon that is leaving the dock, in pixels.
+pub const DOCK_EXIT_DROP: i32 = 28;
 /// How often the pointer is sampled while it is in the larger trigger zone
 /// beside/above the visible bar. That zone has no input window (so clicks fall
 /// through to the client underneath), so the dock polls it instead.

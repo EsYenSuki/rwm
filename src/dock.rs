@@ -54,9 +54,22 @@ pub enum ItemKind {
     Window(Window),
 }
 
+impl ItemKind {
+    /// Whether a slot that just appeared should rise in from the bottom.
+    /// Pinned launchers are part of the dock's resting row and simply occupy
+    /// their slot; only newly spawned window icons animate in.
+    pub fn enters(self) -> bool {
+        matches!(self, ItemKind::Window(_))
+    }
+}
+
 #[derive(Clone)]
 pub struct DockItem {
     pub kind: ItemKind,
+    /// For a window slot, the pinned app it belongs to (if any). A window that
+    /// replaces a pinned launcher keeps the icon in place, so it does not rise
+    /// in; a window replacing a spent launcher does not drop out.
+    pub pinned_index: Option<usize>,
     pub icon: Option<Arc<DockIcon>>,
     /// Iconified (unmapped) windows stay in the dock so a click can restore
     /// them; their indicator dot is drawn dim instead of the workspace color.
@@ -86,6 +99,23 @@ fn item_signature(item: &DockItem) -> ItemSig {
         item.urgent,
         item.icon.as_ref().map_or(0, |icon| icon.id),
     )
+}
+
+/// Whether a newly appeared window icon takes over the pinned launcher that
+/// was already in the old row. That slot never left the screen, so it should
+/// not rise in; an additional window of the same app appears beside the
+/// existing window icons and does animate.
+pub fn replaces_launcher(item: &DockItem, old: &[DockItem]) -> bool {
+    item.pinned_index
+        .is_some_and(|idx| old.iter().any(|it| it.kind == ItemKind::Pinned(idx)))
+}
+
+/// Whether a window icon that left the row is replaced by its app's pinned
+/// launcher. Closing the last window of a pinned app keeps the icon in place;
+/// when another window remains, the closed window's icon drops out instead.
+pub fn replaced_by_launcher(item: &DockItem, new_kinds: &[ItemKind]) -> bool {
+    item.pinned_index
+        .is_some_and(|idx| new_kinds.contains(&ItemKind::Pinned(idx)))
 }
 
 /// An in-flight launch animation for a pinned app. While the app has no window
@@ -129,6 +159,106 @@ pub struct PressAnim {
     pub down: bool,
     /// Scale at the start of this phase, so a release mid-press is smooth.
     pub from: f32,
+}
+
+/// Rise-in animation for a newly appeared dock icon.
+#[derive(Clone, Copy)]
+pub struct EnterAnim {
+    pub kind: ItemKind,
+    pub started: Instant,
+}
+
+impl EnterAnim {
+    fn delay() -> Duration {
+        Duration::from_millis(config::DOCK_ENTER_DELAY_MS)
+    }
+    fn duration() -> Duration {
+        Duration::from_millis(config::DOCK_ENTER_MS)
+    }
+    /// 0.0 at start (fully below) -> 1.0 when settled.
+    pub fn progress(&self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started);
+        let delay = Self::delay();
+        if elapsed <= delay {
+            return 0.0;
+        }
+        let t = (elapsed - delay).as_secs_f32() / Self::duration().as_secs_f32().max(0.001);
+        cubic_bezier(0.2, 0.9, 0.2, 1.0, t.clamp(0.0, 1.0))
+    }
+    pub fn finished(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started) >= Self::delay() + Self::duration()
+    }
+    /// Vertical offset in pixels (positive = below resting position).
+    pub fn offset(&self, now: Instant, max_h: i32) -> f32 {
+        let p = self.progress(now);
+        (1.0 - p) * (max_h as f32 + config::DOCK_PADDING as f32)
+    }
+}
+
+/// Drop-out animation for a dock slot that left the row because its window was
+/// closed (or moved to another workspace). The icon keeps its horizontal spot
+/// while the pill shrinks and the neighbours slide, then falls and fades until
+/// it is gone.
+#[derive(Clone)]
+pub struct ExitAnim {
+    /// Frozen copy of the removed slot, including its icon and last size.
+    pub item: DockItem,
+    /// Icon centre relative to the pill centre at the moment it left, so the
+    /// icon stays anchored on screen while the window resizes around it.
+    pub center_offset: f32,
+    pub started: Instant,
+}
+
+impl ExitAnim {
+    fn duration() -> Duration {
+        Duration::from_millis(config::DOCK_EXIT_MS)
+    }
+    /// 0.0 at the old resting position -> 1.0 when fully gone. Accelerates
+    /// downward like something falling out of the dock.
+    pub fn progress(&self, now: Instant) -> f32 {
+        let t = now.saturating_duration_since(self.started).as_secs_f32()
+            / Self::duration().as_secs_f32().max(0.001);
+        cubic_bezier(0.45, 0.05, 1.0, 0.7, t.clamp(0.0, 1.0))
+    }
+    pub fn finished(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started) >= Self::duration()
+    }
+    /// Vertical offset in pixels (positive = downward).
+    pub fn offset(&self, now: Instant) -> f32 {
+        self.progress(now) * config::DOCK_EXIT_DROP as f32
+    }
+    /// Opacity multiplier, fading to fully transparent as the icon drops.
+    pub fn alpha(&self, now: Instant) -> f32 {
+        1.0 - self.progress(now)
+    }
+}
+
+/// Smooth transition of the pill width and the neighbours' positions when the
+/// row gains or loses a slot. The pill grows/shrinks and the existing icons
+/// slide left and right to open a gap, while a newly added icon rises in.
+#[derive(Clone)]
+pub struct SlideAnim {
+    pub started: Instant,
+    /// Pill width when the row changed.
+    pub from_width: i32,
+    /// Old icon centres relative to the pill centre, per kind.
+    pub from_centers: Vec<(ItemKind, f32)>,
+}
+
+impl SlideAnim {
+    fn duration() -> Duration {
+        Duration::from_millis(config::DOCK_SLIDE_MS)
+    }
+    /// 0.0 at the old layout, 1.0 at the new one. Eases out so the space opens
+    /// quickly and settles gently.
+    pub fn progress(&self, now: Instant) -> f32 {
+        let t = now.saturating_duration_since(self.started).as_secs_f32()
+            / Self::duration().as_secs_f32().max(0.001);
+        cubic_bezier(0.2, 0.9, 0.2, 1.0, t.clamp(0.0, 1.0))
+    }
+    pub fn finished(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started) >= Self::duration()
+    }
 }
 
 impl PressAnim {
@@ -297,6 +427,21 @@ pub struct DockPane {
     /// input across the full rectangle (headroom included) for hover-driven
     /// magnification.
     pub always_shown: bool,
+    /// When the current workspace became empty while the dock was hidden. The
+    /// dock waits `DOCK_EMPTY_SHOW_DELAY_MS` from this instant before pinning
+    /// itself open, so a workspace switch does not pop the dock up at once.
+    pub empty_since: Option<Instant>,
+    /// Newly appeared item kinds animate in from the bottom.
+    pub enter: Vec<EnterAnim>,
+    /// Icons whose slot just left the row; they drop down and fade out.
+    pub exit: Vec<ExitAnim>,
+    /// Pill width / neighbour slide for a row that gained or lost a slot.
+    pub slide: Option<SlideAnim>,
+    /// Known kinds from the previous built row (used to detect new icons).
+    pub known_kinds: Vec<ItemKind>,
+    /// Workspace mask the previous row was built for. A workspace switch
+    /// replaces the whole row at once, and those icons must not rise in.
+    pub known_tags: u32,
     pub win_x: i32,
     pub win_y: i32,
     pub win_w: i32,
@@ -342,6 +487,12 @@ impl Default for DockPane {
             magnify_anim: None,
             grace: false,
             always_shown: false,
+            empty_since: None,
+            enter: Vec::new(),
+            exit: Vec::new(),
+            slide: None,
+            known_kinds: Vec::new(),
+            known_tags: 0,
             win_x: 0,
             win_y: 0,
             win_w: 1,
@@ -374,6 +525,12 @@ impl DockPane {
         self.magnify_anim = None;
         self.grace = false;
         self.always_shown = false;
+        self.empty_since = None;
+        self.enter.clear();
+        self.exit.clear();
+        self.slide = None;
+        self.known_kinds.clear();
+        self.known_tags = 0;
         self.items.clear();
         self.signature = PaneSig {
             items: Vec::new(),
@@ -385,29 +542,40 @@ impl DockPane {
     }
 
     /// Earliest instant this pane wants another refresh, if it is waiting on a
-    /// hide deadline, a launch bounce, or a press/magnify animation frame.
+    /// hide deadline, the empty-workspace show delay, or an
+    /// enter/exit/slide/press/magnify animation frame.
     pub fn next_deadline(&self) -> Option<Instant> {
         let now = Instant::now();
         let animating = self.loading.is_some()
             || self.press.as_ref().is_some_and(|p| !p.finished(now))
-            || self.magnify_anim.is_some_and(|a| !a.finished(now));
-        let anim = animating.then(|| now + Duration::from_millis(16));
+            || self.magnify_anim.is_some_and(|a| !a.finished(now))
+            || self.slide.as_ref().is_some_and(|s| !s.finished(now))
+            || self.enter.iter().any(|e| !e.finished(now))
+            || self.exit.iter().any(|e| !e.finished(now));
+        let mut next = self.hide_at;
+        let mut consider = |at: Instant| {
+            next = Some(next.map_or(at, |n| n.min(at)));
+        };
+        if animating {
+            consider(now + Duration::from_millis(16));
+        }
         // While the pointer is in the larger trigger zone (outside every dock
         // window) keep sampling its position. This is what lets the dock stay
         // open and the icons keep magnifying there without an input window
         // swallowing clicks.
-        let grace = (self.grace && self.shown)
-            .then(|| now + Duration::from_millis(config::DOCK_GRACE_POLL_MS));
-        match (self.hide_at, anim, grace) {
-            (Some(hide), Some(frame), Some(poll)) => Some(hide.min(frame).min(poll)),
-            (Some(hide), Some(frame), None) => Some(hide.min(frame)),
-            (Some(hide), None, Some(poll)) => Some(hide.min(poll)),
-            (Some(hide), None, None) => Some(hide),
-            (None, Some(frame), Some(poll)) => Some(frame.min(poll)),
-            (None, Some(frame), None) => Some(frame),
-            (None, None, Some(poll)) => Some(poll),
-            (None, None, None) => None,
+        if self.grace && self.shown {
+            consider(now + Duration::from_millis(config::DOCK_GRACE_POLL_MS));
         }
+        // A freshly empty workspace pins the dock open only after a short wait.
+        if !self.shown
+            && let Some(since) = self.empty_since
+        {
+            let show_at = since + Duration::from_millis(config::DOCK_EMPTY_SHOW_DELAY_MS);
+            if show_at > now {
+                consider(show_at);
+            }
+        }
+        next
     }
 
     /// Show or hide the dock. The window is mapped and unmapped at its final
@@ -431,6 +599,7 @@ impl DockPane {
             self.items.clear();
             self.win_w = 1;
             self.panel = (0, 0, 1, 1);
+            self.slide = None;
             return false;
         }
         let base = config::DOCK_ICON_SIZE as f32;
@@ -457,12 +626,41 @@ impl DockPane {
 
         let row_w: f32 = sizes.iter().sum::<f32>() + (n.saturating_sub(1)) as f32 * gap;
         let want_w = (row_w + 2.0 * pad).round().max(1.0) as i32;
-        self.win_w = want_w.clamp(1, monitor_w.max(1));
-        let row_left = ((self.win_w as f32 - row_w) / 2.0).round();
+        let target_w = want_w.clamp(1, monitor_w.max(1));
+        self.win_w = target_w;
+        let row_left = ((target_w as f32 - row_w) / 2.0).round();
         let mut x = row_left;
         for (item, size) in self.items.iter_mut().zip(sizes.iter().copied()) {
             item.x = x;
             x += size + gap;
+        }
+
+        // Animate the pill width and slide the existing neighbours to their new
+        // slots. Each icon eases from its old centre to the new one, so the gap
+        // for a newly added icon opens smoothly instead of jumping.
+        if let Some(slide) = self.slide.take() {
+            let now = Instant::now();
+            let p = slide.progress(now);
+            if !slide.finished(now) {
+                let anim_w = (slide.from_width as f32
+                    + (target_w as f32 - slide.from_width as f32) * p)
+                    .round()
+                    .max(1.0) as i32;
+                self.win_w = anim_w.clamp(1, monitor_w.max(1));
+                let target_half = target_w as f32 / 2.0;
+                let anim_half = self.win_w as f32 / 2.0;
+                for item in &mut self.items {
+                    let target_off = item.x + item.size / 2.0 - target_half;
+                    let off = slide
+                        .from_centers
+                        .iter()
+                        .find(|(kind, _)| *kind == item.kind)
+                        .map(|(_, from)| from + (target_off - *from) * p)
+                        .unwrap_or(target_off);
+                    item.x = (anim_half + off - item.size / 2.0).round();
+                }
+                self.slide = Some(slide);
+            }
         }
 
         // The background is shorter than the window and bottom-aligned, with
@@ -510,6 +708,27 @@ impl DockPane {
             cursor: self.cursor_x.map(|x| x.round() as i32),
         };
         let changed = sig != self.signature;
+        // Only a change in the row's actual slots starts the width/position
+        // slide; a window's dot/focus state or a cursor move does not.
+        let row_changed = self.items.len() != items.len()
+            || self
+                .items
+                .iter()
+                .map(|i| i.kind)
+                .ne(items.iter().map(|i| i.kind));
+        if row_changed && !self.items.is_empty() {
+            let center = self.win_w as f32 / 2.0;
+            let from_centers = self
+                .items
+                .iter()
+                .map(|i| (i.kind, i.x + i.size / 2.0 - center))
+                .collect();
+            self.slide = Some(SlideAnim {
+                started: Instant::now(),
+                from_width: self.win_w,
+                from_centers,
+            });
+        }
         self.signature = sig;
         self.items = items;
         changed
@@ -934,6 +1153,7 @@ mod tests {
         pane.items = (0..3)
             .map(|i| DockItem {
                 kind: ItemKind::Pinned(i),
+                pinned_index: None,
                 icon: None,
                 hidden: false,
                 running: false,
@@ -981,10 +1201,122 @@ mod tests {
     }
 
     #[test]
+    fn only_window_slots_animate_in_on_entry() {
+        // Pinned launchers are always part of the resting dock row; spawning a
+        // window (including a second window for an already pinned app) is what
+        // rises into place.
+        assert!(!ItemKind::Pinned(0).enters());
+        assert!(!ItemKind::Pinned(3).enters());
+        assert!(ItemKind::Window(7).enters());
+    }
+
+    #[test]
+    fn first_window_of_a_pinned_app_keeps_the_launcher_slot() {
+        let item = |kind, pinned_index| DockItem {
+            kind,
+            pinned_index,
+            icon: None,
+            hidden: false,
+            running: true,
+            focused: false,
+            urgent: false,
+            size: 0.0,
+            x: 0.0,
+        };
+        let launcher = item(ItemKind::Pinned(2), None);
+        let first = item(ItemKind::Window(10), Some(2));
+        assert!(replaces_launcher(&first, &[launcher.clone()]));
+        // A second window appears beside the existing window icon and rises.
+        let second = item(ItemKind::Window(11), Some(2));
+        let existing = item(ItemKind::Window(10), Some(2));
+        assert!(!replaces_launcher(&second, &[existing]));
+        // Non-pinned apps have no launcher slot to take over.
+        let other = item(ItemKind::Window(12), None);
+        assert!(!replaces_launcher(&other, &[launcher]));
+    }
+
+    #[test]
+    fn last_window_of_a_pinned_app_hands_back_to_the_launcher() {
+        let item = |kind, pinned_index| DockItem {
+            kind,
+            pinned_index,
+            icon: None,
+            hidden: false,
+            running: true,
+            focused: false,
+            urgent: false,
+            size: 0.0,
+            x: 0.0,
+        };
+        let last = item(ItemKind::Window(10), Some(2));
+        assert!(replaced_by_launcher(
+            &last,
+            &[ItemKind::Pinned(2), ItemKind::Pinned(0)]
+        ));
+        // With another window still open the icon really leaves the row.
+        assert!(!replaced_by_launcher(
+            &last,
+            &[ItemKind::Window(11), ItemKind::Pinned(0)]
+        ));
+        // Non-pinned windows have no launcher to hand back to.
+        let other = item(ItemKind::Window(12), None);
+        assert!(!replaced_by_launcher(&other, &[ItemKind::Pinned(0)]));
+    }
+
+    #[test]
+    fn adding_a_slot_slides_the_pill_and_neighbours_from_the_old_layout() {
+        let pad = config::DOCK_PADDING;
+        let icon = config::DOCK_ICON_SIZE;
+        let max = config::DOCK_ICON_MAX.max(config::DOCK_ICON_SIZE);
+        let mut pane = DockPane::default();
+        pane.win_h = max + 2 * pad + config::DOCK_LAUNCH_BOUNCE;
+        pane.bg_h = icon + 2 * pad;
+        let item = |kind, running| DockItem {
+            kind,
+            pinned_index: None,
+            icon: None,
+            hidden: false,
+            running,
+            focused: false,
+            urgent: false,
+            size: 0.0,
+            x: 0.0,
+        };
+        // Lay out a one-slot row first.
+        pane.set_items(vec![item(ItemKind::Pinned(0), false)]);
+        pane.layout(500, 1920);
+        let old_w = pane.win_w;
+        let old_center = pane.items[0].x + pane.items[0].size / 2.0 - old_w as f32 / 2.0;
+
+        // Adding a window icon starts a slide captured from that layout.
+        pane.set_items(vec![
+            item(ItemKind::Pinned(0), false),
+            item(ItemKind::Window(9), true),
+        ]);
+        let slide = pane.slide.as_ref().expect("row change starts a slide");
+        assert_eq!(slide.from_width, old_w);
+        assert!((slide.from_centers[0].1 - old_center).abs() < 0.001);
+        assert!(!slide.finished(Instant::now()));
+
+        // At the start of the slide the pill is still at its old width, then it
+        // reaches the new target once the animation is done.
+        pane.layout(500, 1920);
+        assert!(pane.slide.is_some());
+        assert!((pane.win_w - old_w).abs() <= 2);
+        if let Some(slide) = pane.slide.as_mut() {
+            slide.started -= Duration::from_millis(config::DOCK_SLIDE_MS + 5);
+        }
+        pane.layout(500, 1920);
+        assert!(pane.slide.is_none());
+        assert_eq!(pane.win_w, pane.resting_width());
+    }
+
+    #[test]
     fn signature_changes_on_icon_state_and_cursor_but_not_identity() {
         let mut pane = DockPane::default();
         let item = |hidden| DockItem {
             kind: ItemKind::Window(7),
+            pinned_index: None,
             icon: None,
             hidden,
             running: true,
@@ -1053,6 +1385,65 @@ mod tests {
             config::DOCK_LAUNCH_UP_MS + config::DOCK_LAUNCH_DOWN_MS,
         );
         assert!(anim.offset(started + cycle).abs() < 1.0);
+    }
+
+    #[test]
+    fn enter_animation_rises_from_below_and_finishes() {
+        let started = Instant::now();
+        let anim = EnterAnim {
+            kind: ItemKind::Pinned(0),
+            started,
+        };
+        let max_h = config::DOCK_ICON_SIZE + 2 * config::DOCK_PADDING;
+        let delay = Duration::from_millis(config::DOCK_ENTER_DELAY_MS);
+        // It starts fully below the dock, and stays there during the delay so
+        // the background is on screen first.
+        assert!(anim.offset(started, max_h) >= max_h as f32 - 0.01);
+        assert!(anim.offset(started + delay, max_h) >= max_h as f32 - 0.01);
+        assert!(!anim.finished(started));
+        let end = started + delay + Duration::from_millis(config::DOCK_ENTER_MS);
+        assert!(anim.offset(end, max_h).abs() < 1.0);
+        assert!(anim.finished(end));
+    }
+
+    #[test]
+    fn exit_animation_drops_down_and_fades_out() {
+        let started = Instant::now();
+        let anim = ExitAnim {
+            item: DockItem {
+                kind: ItemKind::Window(7),
+                pinned_index: None,
+                icon: None,
+                hidden: false,
+                running: true,
+                focused: false,
+                urgent: false,
+                size: config::DOCK_ICON_SIZE as f32,
+                x: 0.0,
+            },
+            center_offset: 0.0,
+            started,
+        };
+        assert!(anim.offset(started).abs() < 0.01);
+        assert!((anim.alpha(started) - 1.0).abs() < 0.01);
+        assert!(!anim.finished(started));
+        let end = started + Duration::from_millis(config::DOCK_EXIT_MS);
+        assert!((anim.offset(end) - config::DOCK_EXIT_DROP as f32).abs() < 1.0);
+        assert!(anim.alpha(end).abs() < 0.01);
+        assert!(anim.finished(end));
+
+        // Offset only ever moves down and the icon only ever gets fainter.
+        let mut prev_offset = 0.0;
+        let mut prev_alpha = 1.0;
+        for i in 0..=10 {
+            let at = started + Duration::from_millis(config::DOCK_EXIT_MS * i as u64 / 10);
+            let offset = anim.offset(at);
+            let alpha = anim.alpha(at);
+            assert!(offset >= prev_offset - 1e-3, "offset moved back up at {i}");
+            assert!(alpha <= prev_alpha + 1e-3, "alpha rose at {i}");
+            prev_offset = offset;
+            prev_alpha = alpha;
+        }
     }
 
     #[test]

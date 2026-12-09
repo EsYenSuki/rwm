@@ -4833,9 +4833,11 @@ impl Wm {
         if hidden {
             self.iconified_stack.push(win);
         }
+        let mi = self.clients[idx].mon;
         let c = &self.clients[idx];
         let _ = self.sync_client_wm_state(c);
         let _ = self.sync_map_state(win);
+        self.dock_reveal(mi);
         Ok(())
     }
 
@@ -5433,6 +5435,11 @@ impl Wm {
         } else {
             self.arrange()?;
         }
+        let mon = self
+            .client_index_of(win)
+            .map(|idx| self.clients[idx].mon)
+            .unwrap_or(self.selmon);
+        self.dock_reveal(mon);
         Ok(())
     }
 
@@ -5457,12 +5464,15 @@ impl Wm {
             self.geom_cache.borrow_mut().remove(&zone);
             self.mapped_zones.borrow_mut().remove(&zone);
         }
-        let m = &mut self.monitors[client.mon];
+        let mi = client.mon;
+        let m = &mut self.monitors[mi];
         m.tree = m.tree.take().and_then(|t| t.remove(win));
         if m.sel == Some(win) {
             m.sel = None;
         }
-        self.arrange()
+        self.arrange()?;
+        self.dock_reveal(mi);
+        Ok(())
     }
 
     fn client_name(&self, win: Window) -> String {
@@ -6558,17 +6568,19 @@ impl Wm {
         Ok(())
     }
 
-    /// Whether the dock may appear on `mi`. Finder and the clipboard strip own
-    /// the pointer and keyboard while modal, drags hold a pointer grab, and a
-    /// fullscreen client covers the whole monitor, so the dock stays hidden.
+    /// Whether the dock may appear on `mi`. A pointer grab hides it unless the
+    /// workspace is empty or the bottom band is free; a fullscreen client covers
+    /// the whole monitor, so the dock stays hidden. Finder and the clipboard
+    /// strip are top-center overlays that never cover the dock, so opening them
+    /// must not close it.
+    ///
     /// A dock pinned open by an empty workspace stays visible during a pointer
     /// grab: dragging a window on one monitor must not hide another monitor's
-    /// only launcher.
-    fn dock_active_for(&self, mi: usize, empty_workspace: bool) -> bool {
-        (empty_workspace || !self.pointer_grabbed)
-            && !self.finder.is_active()
-            && !self.clipboard.is_active()
-            && !self.monitor_fullscreen(mi)
+    /// only launcher. The same holds while moving a floating window that still
+    /// leaves the bottom band free: the dock only hides once the window
+    /// actually covers the space it needs.
+    fn dock_active_for(&self, mi: usize, empty_workspace: bool, bottom_free: bool) -> bool {
+        (empty_workspace || bottom_free || !self.pointer_grabbed) && !self.monitor_fullscreen(mi)
     }
 
     /// Whether the monitor's current workspace has any taskbar-eligible window.
@@ -6592,6 +6604,64 @@ impl Wm {
                         | WinType::Dnd
                 )
         })
+    }
+
+    /// True when no visible window covers the dock's bottom band on this
+    /// monitor, so the dock can show without sitting on top of a window.
+    fn dock_bottom_free(&self, mi: usize) -> bool {
+        let m = &self.monitors[mi];
+        let r = m.rect;
+        let band_h =
+            (config::DOCK_ICON_SIZE + 2 * config::DOCK_PADDING + config::DOCK_BOTTOM_MARGIN).max(1);
+        let band_top = r.y + r.h as i32 - band_h;
+        let band_bottom = r.y + r.h as i32;
+        let band_left = r.x;
+        let band_right = r.x + r.w as i32;
+        !self.clients.iter().any(|c| {
+            if c.mon != mi || c.hidden || c.fs_hidden || c.tags & self.tags_of(mi) == 0 {
+                return false;
+            }
+            if c.skip_taskbar
+                || is_popup_win_type(c.win_type)
+                || matches!(
+                    c.win_type,
+                    WinType::Desktop
+                        | WinType::Dock
+                        | WinType::Notification
+                        | WinType::Splash
+                        | WinType::Combo
+                        | WinType::Dnd
+                )
+            {
+                return false;
+            }
+            let g = c.geom;
+            let top = g.y;
+            let bottom = g.y + g.h as i32;
+            let left = g.x;
+            let right = g.x + g.w as i32;
+            // Intersects the bottom band?
+            top < band_bottom && bottom > band_top && left < band_right && right > band_left
+        })
+    }
+
+    /// Briefly reveal the dock on a monitor (used after window/workspace actions).
+    fn dock_reveal(&mut self, mi: usize) {
+        if mi >= self.monitors.len() {
+            return;
+        }
+        let now = Instant::now();
+        let empty_workspace = !self.dock_workspace_has_windows(mi);
+        let bottom_free = self.dock_bottom_free(mi);
+        let active = self.dock_active_for(mi, empty_workspace, bottom_free);
+        if !active {
+            return;
+        }
+        let pane = &mut self.monitors[mi].dock;
+        pane.shown = true;
+        pane.hide_at = Some(now + Duration::from_millis(config::DOCK_REVEAL_MS));
+        pane.dirty = true;
+        self.dock_dirty = true;
     }
 
     fn dock_pinned_index(&self, class: Option<&(String, String)>) -> Option<usize> {
@@ -6666,6 +6736,7 @@ impl Wm {
         let c = &self.clients[idx];
         Some(crate::dock::DockItem {
             kind: crate::dock::ItemKind::Window(win),
+            pinned_index: self.dock_pinned_index(c.wm_class.as_ref()),
             icon: Some(
                 self.dock_window_icon(win)
                     .unwrap_or_else(|| self.dock_placeholder_icon()),
@@ -6742,6 +6813,7 @@ impl Wm {
                 {
                     items.push(DockItem {
                         kind: ItemKind::Pinned(idx),
+                        pinned_index: None,
                         icon: Some(icon),
                         hidden: false,
                         // No dot: the app has no window on this workspace, so the
@@ -6777,13 +6849,39 @@ impl Wm {
             // interact with, so it stays visible without hovering or a pointer
             // trigger. Any open window brings back the usual auto-hide.
             let empty_workspace = !self.dock_workspace_has_windows(mi);
-            let active = self.dock_active_for(mi, empty_workspace);
+            let bottom_free = self.dock_bottom_free(mi);
+            // A workspace that just became empty should not pop the dock up in
+            // the same tick as the switch. Start a short grace timer instead and
+            // pin the dock open only once it elapses. If the dock is already on
+            // screen (hover, a reveal, another empty workspace) it stays put.
+            {
+                let pane = &mut self.monitors[mi].dock;
+                if !empty_workspace {
+                    pane.empty_since = None;
+                } else if pane.empty_since.is_none() && !pane.shown {
+                    pane.empty_since = Some(now);
+                }
+            }
+            let empty_ready = match self.monitors[mi].dock.empty_since {
+                Some(since) => {
+                    now.saturating_duration_since(since)
+                        >= Duration::from_millis(config::DOCK_EMPTY_SHOW_DELAY_MS)
+                }
+                None => true,
+            };
+            let active = self.dock_active_for(mi, empty_workspace, bottom_free);
             let items = if active {
                 self.dock_build_items(mi)
             } else {
                 Vec::new()
             };
-            let always_shown = active && empty_workspace;
+            let always_shown = active
+                && if empty_workspace {
+                    empty_ready
+                } else {
+                    bottom_free
+                };
+            let tags = self.tags_of(mi);
             let monitor_rect = self.monitors[mi].rect;
             // The larger keep-open zone around the dock has no input window,
             // so a click there reaches the client underneath. While the dock
@@ -6823,7 +6921,74 @@ impl Wm {
                     pane.dirty = true;
                 }
             }
+            // Detect newly appeared items before replacing the signature/list.
+            // A workspace switch normally swaps the whole row at once and the
+            // icons are already established, but when the dock is still on
+            // screen (a recent reveal, an empty workspace, or a switch made
+            // while it is visible) the difference between the two rows is
+            // animated: new icons rise, removed ones drop, and the pill width
+            // slides. A hidden dock changes rows silently.
+            let tags_changed = pane.known_tags != tags;
+            let animate_switch = tags_changed && pane.shown && !pane.items.is_empty();
+            pane.known_tags = tags;
+            let new_kinds: Vec<crate::dock::ItemKind> = items.iter().map(|i| i.kind).collect();
+            if (!tags_changed || animate_switch) && !pane.known_kinds.is_empty() {
+                for item in &items {
+                    // A pinned app's first window takes over the launcher's
+                    // slot, so that icon is already on screen and must not rise.
+                    // Additional windows of the same app appear beside the
+                    // existing window icons and do animate in.
+                    let replaces_launcher = crate::dock::replaces_launcher(item, &pane.items);
+                    if item.kind.enters()
+                        && !replaces_launcher
+                        && !pane.known_kinds.contains(&item.kind)
+                        && !pane.enter.iter().any(|e| e.kind == item.kind)
+                    {
+                        pane.enter.push(crate::dock::EnterAnim {
+                            kind: item.kind,
+                            started: now,
+                        });
+                    }
+                }
+            }
+            // A window icon that left the row (the app was closed or the window
+            // moved away) drops out of the dock. Pinned launchers swap without
+            // falling, and a hidden dock changes rows silently. The last icon
+            // of a dock that is about to disappear does not need an animation
+            // either.
+            if active && (!tags_changed || animate_switch) && !items.is_empty() {
+                for old in &pane.items {
+                    // Closing the last window of a pinned app brings its
+                    // launcher back in the same slot; that icon stays put. When
+                    // another window remains, the closed window's icon drops.
+                    let replaces_with_launcher = crate::dock::replaced_by_launcher(old, &new_kinds);
+                    if !matches!(old.kind, crate::dock::ItemKind::Window(_))
+                        || new_kinds.contains(&old.kind)
+                        || replaces_with_launcher
+                        || pane.exit.iter().any(|e| e.item.kind == old.kind)
+                    {
+                        continue;
+                    }
+                    pane.exit.push(crate::dock::ExitAnim {
+                        item: old.clone(),
+                        center_offset: old.x + old.size / 2.0 - pane.win_w as f32 / 2.0,
+                        started: now,
+                    });
+                }
+            }
+            // First time we see items (startup/monitor init) - don't animate
+            // everything in from the bottom.
+            pane.known_kinds = new_kinds;
             let content_changed = pane.set_items(items);
+            if tags_changed && !animate_switch {
+                // A hidden dock's row changed on a workspace switch; there is
+                // nothing on screen to animate.
+                pane.slide = None;
+                pane.exit.clear();
+            }
+            pane.enter
+                .retain(|e| !e.finished(now) && pane.items.iter().any(|it| it.kind == e.kind));
+            pane.exit.retain(|e| !e.finished(now));
             // Reserve headroom above the tallest icon for the launch bounce so
             // a magnified, bouncing icon is never clipped by the icon window.
             pane.win_h = (config::DOCK_ICON_MAX.max(config::DOCK_ICON_SIZE)
@@ -6837,6 +7002,7 @@ impl Wm {
             if pane.items.is_empty() {
                 pane.hide_at = None;
                 pane.shown = false;
+                pane.exit.clear();
             } else if always_shown || keep_open || pane.hovered || pane.trigger_hovered {
                 pane.hide_at = None;
                 pane.shown = true;
@@ -6909,14 +7075,23 @@ impl Wm {
             }
             let monitor_center = monitor_rect.x + monitor_rect.w as i32 / 2;
             pane.layout(monitor_center, monitor_rect.w as i32);
+            let enter_animating = pane.enter.iter().any(|e| !e.finished(now));
             let animating = pane.loading.is_some()
                 || pane
                     .press
                     .as_ref()
                     .is_some_and(|p| !p.finished(now))
-                || magnify_animating;
+                || magnify_animating
+                || enter_animating
+                || !pane.exit.is_empty()
+                || pane.slide.is_some();
             for item in &pane.items {
                 if let Some(icon) = &item.icon {
+                    keep.insert(icon.id);
+                }
+            }
+            for exit in &pane.exit {
+                if let Some(icon) = &exit.item.icon {
                     keep.insert(icon.id);
                 }
             }
@@ -7109,7 +7284,7 @@ impl Wm {
     }
 
     fn draw_dock(&mut self, mi: usize) -> Result<()> {
-        let (bg, icons, win_w, win_h, panel, items, press, loading) = {
+        let (bg, icons, win_w, win_h, panel, items, press, loading, enter, exit) = {
             let pane = &self.monitors[mi].dock;
             (
                 pane.bg,
@@ -7120,6 +7295,8 @@ impl Wm {
                 pane.items.clone(),
                 pane.press,
                 pane.loading,
+                pane.enter.clone(),
+                pane.exit.clone(),
             )
         };
         if bg == 0 || icons == 0 || win_w <= 0 || win_h <= 0 {
@@ -7173,6 +7350,53 @@ impl Wm {
         self.dock_drw.resize(w, h);
         self.dock_drw.clear();
         let now = Instant::now();
+        // Icons whose slot just left the row fall out of the dock. They keep
+        // their on-screen centre while the pill shrinks around them, then drop
+        // and fade before the source picture is released. Drawn before the
+        // remaining icons so the sliding neighbours pass over them.
+        for exit in &exit {
+            if exit.finished(now) {
+                continue;
+            }
+            let Some(icon) = exit.item.icon.as_ref() else {
+                continue;
+            };
+            let alpha = exit.alpha(now).clamp(0.0, 1.0);
+            if alpha <= 0.001 {
+                continue;
+            }
+            let draw_size = exit.item.size.max(1.0);
+            let iw = draw_size.round().max(1.0) as u32;
+            let ih = (draw_size.round() as i32).max(1).min(win_h);
+            // Keep the falling icon inside the shrinking window; otherwise an
+            // icon leaving a row that is closing from the end would be clipped
+            // by the moving window edge before it finishes dropping.
+            let max_left = win_w.saturating_sub(iw as i32);
+            let left = (win_w as f32 / 2.0 + exit.center_offset - draw_size / 2.0)
+                .round()
+                .max(0.0)
+                .min(max_left as f32) as i32;
+            let iy = icon_bottom - ih + exit.offset(now).round() as i32;
+            if iy >= win_h as i32 || iy + ih <= 0 || left >= win_w || left + iw as i32 <= 0 {
+                continue;
+            }
+            let Some(source) =
+                self.dock_drw
+                    .dock_icon_picture(icon.id, &icon.pixels, icon.width, icon.height)
+            else {
+                continue;
+            };
+            self.dock_drw.draw_dock_icon(
+                source,
+                icon.width,
+                icon.height,
+                left,
+                iy,
+                iw,
+                ih as u32,
+                alpha,
+            );
+        }
         for item in items {
             let Some(icon) = item.icon.as_ref() else {
                 continue;
@@ -7206,9 +7430,18 @@ impl Wm {
                 }
                 _ => 0,
             };
+            // Newly appeared icons rise in from below the dock background.
+            let enter_off = enter
+                .iter()
+                .find(|e| e.kind == item.kind)
+                .map(|e| {
+                    e.offset(now, config::DOCK_ICON_SIZE + 2 * config::DOCK_PADDING)
+                        .round() as i32
+                })
+                .unwrap_or(0);
             // Bottom-anchored: the icon grows upward from the background's
             // bottom edge.
-            let iy = icon_bottom - ih + bounce;
+            let iy = icon_bottom - ih + bounce + enter_off;
             let Some(source) =
                 self.dock_drw
                     .dock_icon_picture(icon.id, &icon.pixels, icon.width, icon.height)
@@ -11045,6 +11278,7 @@ impl Wm {
             }
             let _ = self.sync_client_wm_state(&self.clients[idx]);
         }
+        self.dock_reveal(mi);
         self.arrange()
     }
 
@@ -11070,6 +11304,8 @@ impl Wm {
         let showbar_changed = m.showbar != m.showbars[m.curtag];
         let tags = m.tagset[m.seltags];
         // dwm's view() publishes the new desktop before the windows are moved.
+        // Workspace switches must not force the dock on screen; the empty
+        // workspace still pins it open through the regular refresh path.
         self.update_current_desktop(tags)?;
         if showbar_changed {
             self.togglebar()?;
@@ -11079,23 +11315,27 @@ impl Wm {
 
     fn toggleview(&mut self, ui: u32) -> Result {
         let mi = self.selmon;
-        let m = &mut self.monitors[mi];
-        let newtagset = m.tagset[m.seltags] ^ (ui & TAGMASK);
-        if newtagset == 0 {
-            return Ok(());
-        }
-        m.tagset[m.seltags] = newtagset;
-        if newtagset == !0 {
-            m.prevtag = m.curtag;
-            m.curtag = 0;
-        }
-        // Same bit test as dwm's `1 << (curtag - 1)`, wrapping like x86 shifts.
-        let bit = 1u32.wrapping_shl((m.curtag as u32).wrapping_sub(1));
-        if newtagset & bit == 0 {
-            m.prevtag = m.curtag;
-            m.curtag = newtagset.trailing_zeros() as usize + 1;
-        }
-        if m.showbar != m.showbars[m.curtag] {
+        let (showbar_changed, newtagset) = {
+            let m = &mut self.monitors[mi];
+            let newtagset = m.tagset[m.seltags] ^ (ui & TAGMASK);
+            if newtagset == 0 {
+                return Ok(());
+            }
+            m.tagset[m.seltags] = newtagset;
+            if newtagset == !0 {
+                m.prevtag = m.curtag;
+                m.curtag = 0;
+            }
+            // Same bit test as dwm's `1 << (curtag - 1)`, wrapping like x86 shifts.
+            let bit = 1u32.wrapping_shl((m.curtag as u32).wrapping_sub(1));
+            if newtagset & bit == 0 {
+                m.prevtag = m.curtag;
+                m.curtag = newtagset.trailing_zeros() as usize + 1;
+            }
+            (m.showbar != m.showbars[m.curtag], newtagset)
+        };
+        let _ = newtagset;
+        if showbar_changed {
             self.togglebar()?;
         }
         self.arrange()
@@ -11110,6 +11350,7 @@ impl Wm {
             return Ok(());
         }
         let mut changed: Option<(Window, u32)> = None;
+        let mi = self.selmon;
         if let Some(idx) = self.client_index_of(sel) {
             let c = &mut self.clients[idx];
             c.tags = t;
@@ -11118,6 +11359,8 @@ impl Wm {
         if let Some((win, tags)) = changed {
             let _ = self.set_client_desktop(win, tags);
         }
+        // Reveal on the source workspace (window left) and current context.
+        self.dock_reveal(mi);
         self.arrange()
     }
 
@@ -11136,6 +11379,7 @@ impl Wm {
         }
         if let Some((win, tags)) = changed {
             let _ = self.set_client_desktop(win, tags);
+            self.dock_reveal(self.selmon);
             self.arrange()?;
         }
         Ok(())
@@ -11237,6 +11481,7 @@ impl Wm {
         if let Some(t) = self.monitors[mi].tree.as_mut() {
             t.swap(sel, c);
         }
+        self.dock_reveal(mi);
         self.arrange()
     }
 
@@ -11384,6 +11629,8 @@ impl Wm {
         self.clients[ci].tags = tags;
         let _ = self.set_client_desktop(win, tags);
         let _ = self.set_rwm_monitor(win, target);
+        self.dock_reveal(from);
+        self.dock_reveal(target);
         self.arrange()
     }
 
