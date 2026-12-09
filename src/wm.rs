@@ -7015,6 +7015,7 @@ impl Wm {
         }
 
         let show = item_count > 0 && shown;
+        let first_show = show && !mapped;
         if show {
             // The background window is only as tall as the translucent bar
             // (`bg_h`, bottom-aligned) rather than the full icon window. This
@@ -7026,11 +7027,18 @@ impl Wm {
             let bg_h = panel.3.max(1);
             self.configure_cached(bg, win_x, win_y + bg_y, win_w, bg_h, None)?;
             self.configure_cached(icons, win_x, win_y, win_w, win_h, None)?;
-            if !mapped {
+            // Paint whenever the dock is shown. The icon window is ARGB and
+            // transparent, so any lost/undrawn buffer looks like the icons
+            // vanished while the background stays visible. Repainting on every
+            // refresh keeps an always-shown empty-workspace dock intact.
+            self.draw_dock(mi)?;
+            if first_show {
                 self.set_mapped(bg, true)?;
                 self.set_mapped(icons, true)?;
                 mapped = true;
                 newly_mapped = true;
+                // Repaint after map in case the server discarded the pre-map draw.
+                self.draw_dock(mi)?;
             }
         } else if mapped {
             self.set_mapped(bg, false)?;
@@ -7096,10 +7104,6 @@ impl Wm {
             if show {
                 pane.dirty = false;
             }
-        }
-
-        if show && (redraw || mapped) {
-            self.draw_dock(mi)?;
         }
         Ok(())
     }
@@ -8982,6 +8986,17 @@ impl Wm {
                         self.notification_force.set(true);
                     }
                     self.bar_dirty = true;
+                }
+                // A dock window can lose its rendered pixels when X maps or
+                // resizes it. An expose is the reliable signal to repaint, so
+                // icons do not stay invisible until the next hover animation.
+                if e.count == 0 {
+                    if let Some(mi) = self.monitors.iter().position(|m| {
+                        m.dock.bg == e.window || m.dock.icons == e.window
+                    }) {
+                        self.monitors[mi].dock.dirty = true;
+                        self.dock_dirty = true;
+                    }
                 }
             }
             _ => {}
