@@ -3638,6 +3638,14 @@ impl Wm {
         if map {
             self.conn.map_window(win)?;
             mapped.insert(win);
+            // Mapping is not enough for the compositor to repaint the window:
+            // X discarded its contents on the unmap (no backing store), and
+            // after a fullscreen round-trip the frame data is identical to the
+            // last drawn one, so draw_bars() would skip every section and no
+            // damage ever reaches the compositor. Force a redraw of this
+            // section on the next draw pass; drw.map()'s XCopyArea is what
+            // generates the damage that makes the bar appear again.
+            self.force_windows.borrow_mut().insert(win);
         } else {
             self.conn.unmap_window(win)?;
             mapped.remove(&win);
@@ -9118,11 +9126,32 @@ impl Wm {
                     let win = e.window;
                     // Honor fullscreen requested by writing _NET_WM_STATE
                     // directly, without a _NET_WM_STATE ClientMessage.
-                    let wants_fullscreen = self
-                        .read_net_wm_state(win)
-                        .contains(&self.atoms.net_wm_state_fullscreen);
+                    let state = self.read_net_wm_state(win);
+                    let wants_fullscreen = state.contains(&self.atoms.net_wm_state_fullscreen);
                     if wants_fullscreen != self.clients[idx].fullscreen {
                         self.toggle_fullscreen_for(win)?;
+                    }
+                    // Honor maximized states written to the property directly
+                    // too. Dual maximize (HORZ + VERT) lifts the window into
+                    // true fullscreen via apply_maximize_request.
+                    for (atom, wants) in [
+                        (
+                            self.atoms.net_wm_state_maximized_horz,
+                            state.contains(&self.atoms.net_wm_state_maximized_horz),
+                        ),
+                        (
+                            self.atoms.net_wm_state_maximized_vert,
+                            state.contains(&self.atoms.net_wm_state_maximized_vert),
+                        ),
+                    ] {
+                        let cur = if atom == self.atoms.net_wm_state_maximized_horz {
+                            self.clients[idx].maximized_horz
+                        } else {
+                            self.clients[idx].maximized_vert
+                        };
+                        if wants != cur {
+                            self.apply_maximize_request(win, atom, if wants { 1 } else { 0 })?;
+                        }
                     }
                     let transient_for = self.read_transient_for(win);
                     let win_type = self.read_win_type(win);
@@ -9464,14 +9493,93 @@ impl Wm {
         if want == cur {
             return Ok(());
         }
+        // Save the pre-maximize geometry before any resizing so a later
+        // dual-maximize -> fullscreen exit can restore the original geometry.
         if self.clients[idx].saved_geom.is_none() && !self.clients[idx].fullscreen {
             self.clients[idx].saved_geom = Some(self.clients[idx].geom);
             self.clients[idx].saved_floating = self.clients[idx].floating;
         }
+        // Dual maximize (HORZ + VERT together) is treated as true fullscreen.
+        let was_both = self.clients[idx].maximized_horz && self.clients[idx].maximized_vert;
         if is_horz {
             self.clients[idx].maximized_horz = want;
         } else {
             self.clients[idx].maximized_vert = want;
+        }
+        let now_both = self.clients[idx].maximized_horz && self.clients[idx].maximized_vert;
+        let was_fs = self.clients[idx].fullscreen;
+        match (was_fs, was_both, now_both) {
+            // Entered dual-maximize: lift the window into true fullscreen
+            // instead of merely resizing it to the monitor.
+            (false, false, true) => {
+                let stack_seq = self.next_stack_seq();
+                self.clients[idx].fullscreen = true;
+                self.clients[idx].stack_seq = stack_seq;
+                let mrect = self.monitors[mi].rect;
+                self.clients[idx].geom = Rect {
+                    x: mrect.x,
+                    y: mrect.y,
+                    w: mrect.w,
+                    h: mrect.h,
+                };
+                // Keep the tiling/floating layout state; just cover the monitor,
+                // mirroring fullscreen. Stop auto-placing since we chose geometry.
+                self.clients[idx].auto_place = false;
+                // Hide floating windows visible on this monitor, mirroring
+                // fullscreen entry.
+                let to_hide: Vec<usize> = self
+                    .clients
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| {
+                        c.mon == mi && c.floating && !c.fullscreen && self.is_visible(c)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                for i in to_hide {
+                    self.clients[i].fs_hidden = true;
+                }
+                let _ = self.sync_client_wm_state(&self.clients[idx]);
+                self.dock_reveal(mi);
+                return self.arrange();
+            }
+            // Left dual-maximize while fullscreen: treat the whole dual-maximize
+            // as atomic. Exit fullscreen, restore geometry, clear both flags.
+            (true, true, false) => {
+                self.clients[idx].maximized_horz = false;
+                self.clients[idx].maximized_vert = false;
+                self.clients[idx].fullscreen = false;
+                self.clients[idx].stack_seq = self.next_stack_seq();
+                let saved_geom = self.clients[idx].saved_geom.take();
+                let saved_floating = self.clients[idx].saved_floating;
+                self.clients[idx].floating = saved_floating;
+                self.clients[idx].saved_floating = false;
+                if let Some(g) = saved_geom {
+                    self.clients[idx].geom = g;
+                }
+                // If it was tiled before, ensure it's back in the tree.
+                if !saved_floating {
+                    if !self.monitors[mi]
+                        .tree
+                        .as_ref()
+                        .is_some_and(|t| t.has_leaf(win))
+                    {
+                        let area = self.tile_area(mi);
+                        let tree = &mut self.monitors[mi].tree;
+                        *tree = Some(tree::append(tree.take(), win, area));
+                    }
+                }
+                // Un-hide every floating window hidden by fullscreen.
+                for c in self.clients.iter_mut() {
+                    if c.mon == mi && c.fs_hidden {
+                        c.fs_hidden = false;
+                    }
+                }
+                let _ = self.sync_client_wm_state(&self.clients[idx]);
+                self.dock_reveal(mi);
+                return self.arrange();
+            }
+            _ => {}
         }
         let mrect = self.monitors[mi].rect;
         let any_max = self.clients[idx].maximized_horz || self.clients[idx].maximized_vert;
