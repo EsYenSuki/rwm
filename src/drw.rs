@@ -1636,7 +1636,11 @@ impl Drw {
             y,
             sbh - VERTPADBAR,
             scroll,
-            player.progress,
+            // Position is interpolated locally between MPRIS signals. The
+            // snapshot's `progress` is only the value from the last D-Bus
+            // read, so using it here leaves the expanded panel's background
+            // stuck until the player emits another property change.
+            player.current_progress(),
             has_art,
         );
     }

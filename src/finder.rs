@@ -730,6 +730,46 @@ impl Finder {
         )
     }
 
+    /// The user's configured icon theme, read from the GTK settings files
+    /// (`gtk-icon-theme-name=` in `~/.config/gtk-3.0/settings.ini`,
+    /// `gtk-4.0/settings.ini` and `~/.gtkrc-2.0`). `None` when unset, in which
+    /// case the hardcoded hicolor / Adwaita / alphabetical fallback order is
+    /// kept. Resolved once per process, matching the `icon_path` cache.
+    fn configured_icon_theme() -> Option<String> {
+        static CACHE: OnceLock<Option<String>> = OnceLock::new();
+        CACHE
+            .get_or_init(|| {
+                let mut files = Vec::new();
+                if let Some(config) = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
+                    .or_else(|| env::var_os("HOME").map(|h| Path::new(&h).join(".config")))
+                {
+                    files.push(config.join("gtk-3.0/settings.ini"));
+                    files.push(config.join("gtk-4.0/settings.ini"));
+                }
+                if let Some(home) = env::var_os("HOME") {
+                    files.push(Path::new(&home).join(".gtkrc-2.0"));
+                }
+                for file in files {
+                    let Ok(text) = fs::read_to_string(file) else {
+                        continue;
+                    };
+                    for line in text.lines() {
+                        let line = line.trim();
+                        if let Some((key, value)) = line.split_once('=')
+                            && key.trim() == "gtk-icon-theme-name"
+                        {
+                            let value = value.trim().trim_matches(['"', '\'']);
+                            if !value.is_empty() {
+                                return Some(value.to_string());
+                            }
+                        }
+                    }
+                }
+                None
+            })
+            .clone()
+    }
+
     /// Theme/pixmap roots, in priority order. `FINDER_APP_DIRS` knows about
     /// flatpak applications, so their exported icon directories belong here too.
     fn icon_roots() -> Vec<PathBuf> {
@@ -812,15 +852,16 @@ impl Finder {
                 .map(|entry| entry.path())
                 .filter(|path| path.is_dir())
                 .collect();
-            // Prefer hicolor (the fallback theme most app icons live in), then
-            // Adwaita, then a stable alphabetical order instead of read_dir's
-            // arbitrary directory order.
-            let rank = |path: &Path| match path.file_name().and_then(|part| part.to_str()) {
-                Some("hicolor") => 0,
-                Some("Adwaita") => 1,
-                _ => 2,
-            };
-            themes.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
+            // Prefer the user's configured icon theme, then hicolor (the
+            // fallback theme most app icons live in), then Adwaita, then a
+            // stable alphabetical order instead of read_dir's arbitrary
+            // directory order.
+            let configured = Self::configured_icon_theme();
+            themes.sort_by(|a, b| {
+                Self::theme_rank(a, configured.as_deref())
+                    .cmp(&Self::theme_rank(b, configured.as_deref()))
+                    .then_with(|| a.cmp(b))
+            });
             for theme in themes {
                 if theme
                     .file_name()
@@ -861,6 +902,20 @@ impl Finder {
             }
         }
         None
+    }
+
+    /// Sort key for icon themes: the user's configured theme first, then
+    /// hicolor (the fallback theme most app icons live in), then Adwaita, then
+    /// everything else in the stable alphabetical order. A configured theme
+    /// that is absent from a root simply never matches, and lookup falls back
+    /// through the rest of the order.
+    fn theme_rank(path: &Path, configured: Option<&str>) -> u8 {
+        match path.file_name().and_then(|part| part.to_str()) {
+            Some(name) if configured == Some(name) => 0,
+            Some("hicolor") => 1,
+            Some("Adwaita") => 2,
+            _ => 3,
+        }
     }
 
     /// Cached wrapper: a name is resolved at most once per process, so the
@@ -3949,6 +4004,21 @@ mod tests {
     }
 
     #[test]
+    fn theme_rank_prefers_configured_then_hicolor_then_adwaita() {
+        let path = |name: &str| PathBuf::from(name);
+        assert_eq!(Finder::theme_rank(&path("Papirus"), Some("Papirus")), 0);
+        assert_eq!(Finder::theme_rank(&path("hicolor"), Some("Papirus")), 1);
+        assert_eq!(Finder::theme_rank(&path("Adwaita"), Some("Papirus")), 2);
+        assert_eq!(Finder::theme_rank(&path("breeze"), Some("Papirus")), 3);
+        // A configured theme that is not in the root keeps hicolor first.
+        assert_eq!(Finder::theme_rank(&path("hicolor"), Some("Nope")), 1);
+        assert_eq!(Finder::theme_rank(&path("Adwaita"), Some("Nope")), 2);
+        // With no configured theme, hicolor stays the preferred fallback.
+        assert_eq!(Finder::theme_rank(&path("hicolor"), None), 1);
+        assert_eq!(Finder::theme_rank(&path("Adwaita"), None), 2);
+    }
+
+    #[test]
     fn icon_path_prefers_raster_over_svg() {
         let root = icon_test_root("raster");
         let svg = root.join("hicolor/scalable/apps/sample.svg");
@@ -3984,6 +4054,29 @@ mod tests {
         assert_eq!(
             Finder::resolve_icon_path("named-app", &[root.clone()]).unwrap(),
             legacy
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn configured_theme_wins_over_hicolor_when_both_provide_the_icon() {
+        // Depends on the real GTK config in the test environment: when the
+        // user has a configured icon theme, an icon present in both that theme
+        // and hicolor must resolve to the configured theme first.
+        let Some(theme) = Finder::configured_icon_theme() else {
+            return; // No configured theme: nothing to distinguish.
+        };
+        let root = icon_test_root("configured");
+        let configured_path = root.join(format!("{theme}/48x48/apps/sample.png"));
+        let hicolor_path = root.join("hicolor/48x48/apps/sample.png");
+        for path in [&configured_path, &hicolor_path] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "png").unwrap();
+        }
+        assert_eq!(
+            Finder::resolve_icon_path("sample", &[root.clone()]).unwrap(),
+            configured_path,
+            "configured theme {theme} must win over hicolor"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

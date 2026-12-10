@@ -333,9 +333,14 @@ fn dict_array_string(fields: &HashMap<String, OwnedValue>, key: &str) -> Option<
 
 fn dict_number(fields: &HashMap<String, OwnedValue>, key: &str) -> Option<f64> {
     let value = fields.get(key)?;
-    u64::try_from(value)
+    // MPRIS length is commonly `x` (int64); some players use `t` (uint64).
+    // Be tolerant of other numeric variants some browsers/players expose.
+    i64::try_from(value)
         .ok()
-        .map(|number| number as f64)
+        .map(|number| number.max(0) as f64)
+        .or_else(|| u64::try_from(value).ok().map(|number| number as f64))
+        .or_else(|| i32::try_from(value).ok().map(|number| number.max(0) as f64))
+        .or_else(|| u32::try_from(value).ok().map(|number| number as f64))
         .or_else(|| f64::try_from(value).ok())
 }
 
