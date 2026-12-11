@@ -21,6 +21,7 @@ mod text;
 mod tray;
 mod tree;
 mod wm;
+mod rwm_bridge;
 
 use std::env;
 use std::error::Error;

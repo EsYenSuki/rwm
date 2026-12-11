@@ -30,6 +30,7 @@ pub struct Snapshot {
     pub artist: String,
     pub title: String,
     pub art_url: String,
+    pub url: String,
     pub artwork: Option<Arc<Artwork>>,
     /// Progress at the moment the properties were read over D-Bus.
     pub progress: Option<f32>,
@@ -72,6 +73,7 @@ impl Default for Snapshot {
             artist: String::new(),
             title: String::new(),
             art_url: String::new(),
+            url: String::new(),
             artwork: None,
             progress: None,
             volume: 1.0,
@@ -295,6 +297,7 @@ fn read_player(caller: &Connection) -> Snapshot {
             if value >= 0.995 { 1.0 } else { value }
         });
 
+        let media_url = dict_string(&metadata, "xesam:url").unwrap_or_default();
         let snapshot = Snapshot {
             present: true,
             playing: status == "Playing",
@@ -302,6 +305,7 @@ fn read_player(caller: &Connection) -> Snapshot {
             artist,
             title,
             art_url,
+            url: media_url,
             artwork: None,
             progress,
             volume,

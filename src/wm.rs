@@ -408,9 +408,10 @@ fn floating_geometry(hints: &SizeHints, area: Rect, parent: Option<Rect>, border
 }
 
 /// The outer frame is the X border around a client. Fullscreen clients cover
-/// the whole monitor, so they get no frame at all.
+/// the whole monitor, so they get no frame at all. PiP-as-wallpaper windows
+/// also get no border since they act as the desktop background.
 fn client_border(c: &Client) -> i32 {
-    if c.fullscreen { 0 } else { BORDERPX }
+    if c.fullscreen || (c.below && c.sticky) { 0 } else { BORDERPX }
 }
 
 /// dwm's `applysizehints()`: clamp a floating client's outer box to the hints
@@ -628,6 +629,10 @@ pub struct Client {
     pub edge_wins: [Window; 8],
     pub transient_for: Option<Window>,
     pub win_type: WinType,
+    /// Firefox/Chromium Picture-in-Picture windows are browser-owned overlays,
+    /// not browser workspaces. They are sticky and must not affect workspace
+    /// browser transition detection.
+    pub pip_wallpaper: bool,
     pub is_modal: bool,
     pub fullscreen: bool,
     pub maximized_horz: bool,
@@ -893,6 +898,7 @@ struct Atoms {
     motif_wm_hints: u32,
     no_animation: u32,
     rwm_monitor: u32,
+    wm_role: u32,
     manager: u32,
     net_system_tray_opcode: u32,
     net_system_tray_orientation: u32,
@@ -1060,6 +1066,9 @@ pub struct Wm {
     status: crate::status::StatusSampler,
     mpris_rx: Receiver<crate::mpris::Snapshot>,
     mpris: crate::mpris::Snapshot,
+    yt_rx: Receiver<crate::rwm_bridge::YoutubeState>,
+    yt: crate::rwm_bridge::YoutubeState,
+    yt_last_seen: Option<Instant>,
     mpris_scroll_text: String,
     /// Last progress value sent to the bar, for change detection without an
     /// MPRIS Position poll.
@@ -1071,6 +1080,8 @@ pub struct Wm {
     mpris_hovered: bool,
     mpris_marker_hovered: bool,
     mpris_volume_drag: bool,
+    mpris_volume_pending: Option<(f32, Instant)>,
+    mpris_volume_last_sent_at: Option<Instant>,
     mpris_marker_rect: Option<(i32, i32, i32, i32)>,
     /// Whether each monitor's top-right bar was raised above client windows for
     /// the expanded MPRIS panel, so it can be lowered again when the panel
@@ -1368,6 +1379,7 @@ impl Wm {
             motif_wm_hints: intern(b"_MOTIF_WM_HINTS")?,
             no_animation: intern(b"_NO_ANIMATION")?,
             rwm_monitor: intern(b"_RWM_MONITOR")?,
+            wm_role: intern(b"WM_WINDOW_ROLE")?,
             manager: intern(b"MANAGER")?,
             net_system_tray_opcode: intern(b"_NET_SYSTEM_TRAY_OPCODE")?,
             net_system_tray_orientation: intern(b"_NET_SYSTEM_TRAY_ORIENTATION")?,
@@ -1428,6 +1440,8 @@ impl Wm {
 
         let mpris_rx = crate::mpris::start_monitor();
         let mpris = crate::mpris::Snapshot::default();
+        let yt_rx = crate::rwm_bridge::start_monitor();
+        let yt = crate::rwm_bridge::YoutubeState::default();
         let notification_handle = match crate::notification::start_service() {
             Ok(handle) => handle,
             Err(err) => {
@@ -1627,6 +1641,9 @@ impl Wm {
             status,
             mpris_rx,
             mpris,
+            yt_rx,
+            yt,
+            yt_last_seen: None,
             mpris_scroll_text: String::new(),
             last_progress: None,
             mpris_scroll_px: 0,
@@ -1634,6 +1651,8 @@ impl Wm {
             mpris_hovered: false,
             mpris_marker_hovered: false,
             mpris_volume_drag: false,
+            mpris_volume_pending: None,
+            mpris_volume_last_sent_at: None,
             mpris_marker_rect: None,
             mpris_bar_raised: RefCell::new(vec![false; monitor_count]),
             xkb_event_base: 0,
@@ -2125,8 +2144,9 @@ impl Wm {
     /// A client counts as visible only when its tags are selected and it is not
     /// iconified. Iconified clients keep their tree leaf, client-list entry and
     /// geometry, but take no tile, cannot be focused and stay unmapped.
+    /// Sticky windows are visible on all tags (like live wallpaper).
     fn is_visible(&self, c: &Client) -> bool {
-        c.tags & self.tags_of(c.mon) != 0 && !c.hidden
+        (c.sticky || c.tags & self.tags_of(c.mon) != 0) && !c.hidden
     }
 
     /// Visible windows on `mi` in stack order, like dwm's `ISVISIBLE` walk.
@@ -2683,6 +2703,47 @@ impl Wm {
         let instance = parts.next()?;
         let class = parts.next().unwrap_or_default();
         Some((instance, class))
+    }
+
+    fn read_wm_role(&self, win: Window) -> Option<String> {
+        let reply = self
+            .conn
+            .get_property(false, win, self.atoms.wm_role, AtomEnum::STRING, 0, 64)
+            .ok()?
+            .reply()
+            .ok()?;
+        if reply.value.is_empty() {
+            return None;
+        }
+        // Remove trailing null byte if present
+        let s = reply.value;
+        let s = if s.last() == Some(&0) {
+            &s[..s.len() - 1]
+        } else {
+            &s[..]
+        };
+        Some(String::from_utf8_lossy(s).into_owned())
+    }
+
+    /// Detect if window is a Picture-in-Picture window (e.g., Firefox/Chrome PiP)
+    /// These have WM_WINDOW_ROLE="PictureInPicture" and _NET_WM_WINDOW_TYPE_UTILITY
+    fn is_pip_window(&self, win: Window, win_type: WinType) -> bool {
+        // Check for the specific PiP role
+        if let Some(role) = self.read_wm_role(win) {
+            if role == "PictureInPicture" {
+                return true;
+            }
+        }
+        // Also check for utility type windows with PiP in name
+        if win_type == WinType::Utility {
+            let name = self.read_window_name(win);
+            if name.to_lowercase().contains("picture-in-picture")
+                || name.to_lowercase().contains("picture in picture")
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn read_window_name(&self, win: Window) -> String {
@@ -3940,6 +4001,21 @@ impl Wm {
                 m.dock.trigger,
                 &ConfigureWindowAux::new().stack_mode(StackMode::BELOW),
             )?;
+            // A PiP-as-wallpaper client fills the monitor and is itself a
+            // normal root child.  A bare BELOW would put the trigger under
+            // that client, so the dock could never receive hover events from
+            // the bottom strip.  Put the trigger immediately above wallpaper
+            // windows, while leaving it below ordinary application windows.
+            for c in self.clients.iter().filter(|c| {
+                c.mon == mi && c.below && c.sticky && self.is_visible(c)
+            }) {
+                self.conn.configure_window(
+                    m.dock.trigger,
+                    &ConfigureWindowAux::new()
+                        .sibling(c.win)
+                        .stack_mode(StackMode::ABOVE),
+                )?;
+            }
         }
         // The bar layer is rebuilt on every map, focus change and `_NET_WM_STATE_ABOVE`
         // client. Put menus back on top in the same pass, otherwise a menu is
@@ -5018,10 +5094,11 @@ impl Wm {
         // fullscreen request covers the dialog again. Older fullscreen clients
         // stay mapped underneath at monitor size, so no client is unmapped just
         // because another one went fullscreen.
+        // Exclude below-flagged windows (e.g., PiP-as-wallpaper) from being raised.
         let mut raised: Vec<(u64, Window)> = self
             .clients
             .iter()
-            .filter(|c| (c.floating || c.fullscreen) && self.is_visible(c))
+            .filter(|c| (c.floating || c.fullscreen) && !c.below && self.is_visible(c))
             .map(|c| (c.stack_seq, c.win))
             .collect();
         raised.sort_unstable_by_key(|(seq, _)| *seq);
@@ -5031,10 +5108,11 @@ impl Wm {
         }
         // The pass above puts floating clients above their own resize zones,
         // so put the zones back directly over them.
+        // Skip below-flagged windows (PiP-as-wallpaper has no resize zones anyway).
         for c in self
             .clients
             .iter()
-            .filter(|c| c.floating && self.is_visible(c))
+            .filter(|c| c.floating && !c.below && self.is_visible(c))
         {
             if let Some(&(r, _)) = placed.get(&c.win) {
                 self.place_edge_zones(c.edge_wins, c.win, r, true)?;
@@ -5286,6 +5364,10 @@ impl Wm {
         // Dock/Desktop: for now, do not tile normally in a heavy way; float them out of the way
         let is_dock_or_desktop = matches!(win_type, WinType::Dock | WinType::Desktop);
 
+        // PiP-as-wallpaper: detect Picture-in-Picture windows and treat them as live wallpaper
+        // These have WM_WINDOW_ROLE="PictureInPicture" and _NET_WM_WINDOW_TYPE_UTILITY
+        let is_pip_wallpaper = self.is_pip_window(win, win_type);
+
         if !should_float && !is_dock_or_desktop {
             let work = self.tile_area(mi);
             let restore = initial_mon.is_some();
@@ -5321,7 +5403,16 @@ impl Wm {
             w: 0,
             h: 0,
         };
-        if should_float || is_dock_or_desktop {
+        // PiP-as-wallpaper: scale to monitor size, act like a live wallpaper
+        if is_pip_wallpaper {
+            let mrect = self.monitors[mi].rect;
+            geom = Rect {
+                x: mrect.x,
+                y: mrect.y,
+                w: mrect.w,
+                h: mrect.h,
+            };
+        } else if should_float || is_dock_or_desktop {
             // Dialogs and other requested-floating windows get their size from
             // WM_NORMAL_HINTS when available, then center below the bar or on
             // the transient parent. An explicit hint position wins over both.
@@ -5368,28 +5459,29 @@ impl Wm {
                 tags,
                 mon: mi,
                 pid,
-                floating: should_float || is_dock_or_desktop,
+                floating: should_float || is_dock_or_desktop || is_pip_wallpaper,
                 float_override: None,
                 stack_seq,
                 dragging: false,
                 geom,
-                auto_place: win_type != WinType::PopupMenu,
+                auto_place: win_type != WinType::PopupMenu && !is_pip_wallpaper,
                 hints,
                 edge_wins,
                 transient_for,
                 win_type,
+                pip_wallpaper: is_pip_wallpaper,
                 is_modal,
                 fullscreen: false,
                 maximized_horz: false,
                 maximized_vert: false,
                 above: false,
-                below: false,
+                below: is_pip_wallpaper,
                 demands_attention: false,
                 hidden: false,
                 fs_hidden: false,
-                sticky: false,
-                skip_taskbar: false,
-                skip_pager: false,
+                sticky: is_pip_wallpaper,
+                skip_taskbar: is_pip_wallpaper,
+                skip_pager: is_pip_wallpaper,
                 saved_geom: None,
                 saved_floating: false,
                 take_focus,
@@ -5405,8 +5497,9 @@ impl Wm {
         // selection/focus. It will be unmapped by arrange(); keeping the
         // fullscreen (or current) selection means actions like Super+F target
         // the visible window, not the hidden one.
+        // PiP-as-wallpaper windows stay visible even under fullscreen.
         let hidden_by_fullscreen = self.monitor_fullscreen(mi)
-            && !(should_float || is_dock_or_desktop)
+            && !(should_float || is_dock_or_desktop || is_pip_wallpaper)
             && !initial_fullscreen;
         if !hidden_by_fullscreen {
             self.selmon = mi;
@@ -5681,9 +5774,139 @@ impl Wm {
         while let Ok(snapshot) = self.mpris_rx.try_recv() {
             latest = Some(snapshot);
         }
-        let Some(snapshot) = latest else {
-            return false;
+        let mut yt_latest = None;
+        while let Ok(state) = self.yt_rx.try_recv() {
+            yt_latest = Some(state);
+        }
+        let yt_changed = yt_latest.is_some();
+        if let Some(state) = yt_latest {
+            if state.present {
+                self.yt_last_seen = Some(Instant::now());
+            } else {
+                self.yt_last_seen = None;
+            }
+            self.yt = state;
+        }
+        // If the bridge stops reporting, fall back to native MPRIS automatically.
+        if self.yt.present {
+            let stale = self
+                .yt_last_seen
+                .is_some_and(|t| t.elapsed() > Duration::from_secs(5));
+            if stale {
+                self.yt = crate::rwm_bridge::YoutubeState::default();
+                self.yt_last_seen = None;
+            }
+        }
+
+        if latest.is_none() && !yt_changed {
+            // Still refresh periodically while yt is active so progress advances smoothly.
+            if !self.yt.present {
+                return false;
+            }
+        }
+
+        let yt_active = self.yt.present;
+        let native_for_match = latest.clone().unwrap_or_else(|| self.mpris.clone());
+        let is_youtube_player = yt_active
+            || crate::rwm_bridge::is_bridge_service(&native_for_match.service)
+            || crate::rwm_bridge::is_bridge_service(&self.mpris.service)
+            || crate::rwm_bridge::is_youtube_mpris(
+                &native_for_match.service,
+                &native_for_match.url,
+                &native_for_match.title,
+            );
+
+        // Base snapshot:
+        // - YouTube: start from current snapshot so native MPRIS can't snap
+        //   position/volume back. Merge metadata only.
+        // - Otherwise: use latest native MPRIS snapshot.
+        let mut snapshot = if is_youtube_player {
+            self.mpris.clone()
+        } else {
+            latest.clone().unwrap_or_else(|| self.mpris.clone())
         };
+
+        // Merge native MPRIS metadata, but never take position/length/volume for YouTube.
+        if let Some(native) = latest.clone() {
+            if is_youtube_player {
+                snapshot.present = native.present || yt_active || snapshot.present;
+                snapshot.playing = native.playing;
+                snapshot.service = native.service;
+                snapshot.artist = native.artist;
+                snapshot.title = native.title;
+                snapshot.art_url = native.art_url;
+                snapshot.artwork = native.artwork;
+                snapshot.url = native.url;
+                // Do NOT copy native.position/length/volume/progress.
+            } else {
+                // Non-YouTube: apply normal native snapshot, but keep local optimistic
+                // volume while dragging to avoid slider jump-back.
+                snapshot = native;
+            }
+        }
+
+        if yt_active {
+            if yt_changed || !crate::rwm_bridge::is_bridge_service(&self.mpris.service) {
+                snapshot = crate::rwm_bridge::overlay_snapshot(snapshot, &self.yt);
+            } else {
+                snapshot.present = true;
+                snapshot.playing = self.yt.playing;
+                snapshot.volume = self.yt.volume.clamp(0.0, 1.0);
+                if (snapshot.length - self.yt.duration.max(0.0)).abs() > 0.5 {
+                    snapshot.length = self.yt.duration.max(0.0);
+                }
+                if snapshot.artist.is_empty() {
+                    snapshot.artist = "YOUTUBE".to_string();
+                }
+            }
+        } else if is_youtube_player {
+            // YouTube detected (native MPRIS) but extension bridge state not present.
+            // Disable MPRIS volume/position/length as requested: keep bridge values if known.
+            if self.yt_last_seen.is_some() {
+                snapshot.volume = self.yt.volume.clamp(0.0, 1.0);
+                snapshot.length = self.yt.duration.max(0.0);
+            } else {
+                snapshot.volume = self.mpris.volume.clamp(0.0, 1.0);
+            }
+            snapshot.progress = if snapshot.length > 0.0 {
+                Some(((snapshot.position / snapshot.length).clamp(0.0, 1.0)) as f32)
+            } else {
+                snapshot.progress
+            };
+        }
+
+        // Transport controls must target a real MPRIS player service.
+        // Never keep the synthetic bridge placeholder as the control target.
+        if let Some(native) = latest.as_ref() {
+            if !native.service.is_empty() && !crate::rwm_bridge::is_bridge_service(&native.service) {
+                snapshot.service = native.service.clone();
+            }
+        } else if (snapshot.service.is_empty() || crate::rwm_bridge::is_bridge_service(&snapshot.service))
+            && !self.mpris.service.is_empty()
+            && !crate::rwm_bridge::is_bridge_service(&self.mpris.service)
+        {
+            snapshot.service = self.mpris.service.clone();
+        }
+        if crate::rwm_bridge::is_bridge_service(&snapshot.service) {
+            snapshot.service.clear();
+        }
+
+        // Prevent drag "jump back" while user is actively changing volume.
+        // Keep local optimistic volume until bridge/native catches up or timeout.
+        if self.mpris_volume_drag {
+            if let Some((pending, _)) = self.mpris_volume_pending {
+                snapshot.volume = pending;
+            }
+        } else if let Some((pending, sent_at)) = self.mpris_volume_pending {
+            let close = (snapshot.volume - pending).abs() <= 0.02;
+            let timed_out = sent_at.elapsed() > Duration::from_millis(1500);
+            if close || timed_out {
+                self.mpris_volume_pending = None;
+            } else {
+                // Keep optimistic value briefly to avoid visible bounce.
+                snapshot.volume = pending;
+            }
+        }
 
         let scroll_text = if snapshot.present && snapshot.playing {
             snapshot.scroll_text()
@@ -5708,12 +5931,16 @@ impl Wm {
             || self.mpris.art_url != snapshot.art_url
             || artwork_changed
             || self.mpris.progress != snapshot.progress
-            || (self.mpris.volume - snapshot.volume).abs() > 0.001;
+            || (self.mpris.volume - snapshot.volume).abs() > 0.001
+            || (self.mpris.position - snapshot.position).abs() > 0.25
+            || (self.mpris.length - snapshot.length).abs() > 0.25;
         self.mpris = snapshot;
         if !self.mpris.present {
             self.mpris_hovered = false;
             self.mpris_marker_hovered = false;
             self.mpris_volume_drag = false;
+            self.mpris_volume_pending = None;
+            self.mpris_volume_last_sent_at = None;
         }
         let status_changed = self.update_status();
         changed || status_changed
@@ -6678,6 +6905,41 @@ impl Wm {
             app.classes.iter().any(|alias| {
                 alias.eq_ignore_ascii_case(instance) || alias.eq_ignore_ascii_case(class)
             })
+        })
+    }
+
+    fn is_browser_class(class: Option<&(String, String)>) -> bool {
+        let Some((instance, class)) = class else {
+            return false;
+        };
+        let i = instance.to_ascii_lowercase();
+        let c = class.to_ascii_lowercase();
+        let is = |s: &str| {
+            s.contains("firefox")
+                || s.contains("librewolf")
+                || s.contains("floorp")
+                || s.contains("zen")
+                || s.contains("waterfox")
+                || s == "navigator"
+                || s.contains("chromium")
+                || s.contains("google-chrome")
+                || s.contains("brave-browser")
+                || s.contains("vivaldi")
+                || s.contains("microsoft-edge")
+                || s.contains("epiphany")
+                || s.contains("qutebrowser")
+        };
+        is(&i) || is(&c)
+    }
+
+    fn monitor_has_visible_browser(&self, mi: usize, tags: u32) -> bool {
+        self.clients.iter().any(|c| {
+            c.mon == mi
+                && !c.hidden
+                && !c.fs_hidden
+                && (c.tags & tags) != 0
+                && !c.pip_wallpaper
+                && Self::is_browser_class(c.wm_class.as_ref())
         })
     }
 
@@ -8081,18 +8343,58 @@ impl Wm {
         let position = (x - slider_x - 12) as f32 / slider_w as f32;
         let volume = crate::mpris::slider_volume(position);
         self.mpris.volume = volume;
-        crate::mpris::set_volume(&self.mpris.service, volume);
+        self.mpris_volume_pending = Some((volume, Instant::now()));
+
+        // Throttle actual sends during drag to avoid extension/player races.
+        // (Small interval keeps YouTube responsive without flooding native messaging.)
+        let should_send = match self.mpris_volume_last_sent_at {
+            Some(last) => last.elapsed() >= Duration::from_millis(40),
+            None => true,
+        };
+        if !should_send {
+            return;
+        }
+        self.mpris_volume_last_sent_at = Some(Instant::now());
+        if self.yt.present || crate::rwm_bridge::is_bridge_service(&self.mpris.service) {
+            crate::rwm_bridge::send_set_volume(volume);
+        } else {
+            crate::mpris::set_volume(&self.mpris.service, volume);
+        }
+    }
+
+    fn flush_pending_mpris_volume(&mut self) {
+        let Some((volume, _sent_at)) = self.mpris_volume_pending else {
+            return;
+        };
+        // Always send the final dragged value on release; drag updates are throttled.
+        self.mpris.volume = volume;
+        self.mpris_volume_last_sent_at = Some(Instant::now());
+        if self.yt.present || crate::rwm_bridge::is_bridge_service(&self.mpris.service) {
+            crate::rwm_bridge::send_set_volume(volume);
+        } else {
+            crate::mpris::set_volume(&self.mpris.service, volume);
+        }
     }
 
     fn mpris_panel_button(&mut self, mi: usize, x: i32, y: i32, button: u8) {
         let bh = self.bar_h();
-        if !self.mpris.present || !self.mpris_hovered || y < bh || y >= bh * 2 {
+        // The expanded right-bar window is the source of the click event. Do
+        // not also require the separately tracked hover flag here: resizing
+        // the bar can generate a crossing event immediately before the click,
+        // which otherwise makes valid panel clicks get discarded silently.
+        if !self.mpris.present || y < bh || y >= bh * 2 {
             return;
         }
         if button == 4 || button == 5 {
             let delta = if button == 4 { 0.05 } else { -0.05 };
             self.mpris.volume = (self.mpris.volume + delta).clamp(0.0, 1.0);
-            crate::mpris::set_volume(&self.mpris.service, self.mpris.volume);
+            self.mpris_volume_pending = Some((self.mpris.volume, Instant::now()));
+            self.mpris_volume_last_sent_at = Some(Instant::now());
+            if self.yt.present || crate::rwm_bridge::is_bridge_service(&self.mpris.service) {
+                crate::rwm_bridge::send_set_volume(self.mpris.volume);
+            } else {
+                crate::mpris::set_volume(&self.mpris.service, self.mpris.volume);
+            }
             return;
         }
         if button != 1 {
@@ -8107,15 +8409,31 @@ impl Wm {
         let next_x = previous_x + control_w;
         let marker_half = if self.mpris_marker_hovered { 16 } else { 12 };
         if x < control_w {
+            // Transport controls always target the actual native MPRIS
+            // service. The browser bridge is only used for YouTube state and
+            // volume, not for play/pause or track navigation.
             crate::mpris::play_pause(&self.mpris.service);
         } else if x >= slider_x - marker_half && x <= slider_x + slider_w + marker_half {
             self.mpris_volume_drag = true;
+            self.mpris_volume_pending = None;
             self.set_mpris_volume_from_x(mi, x);
         } else if x >= previous_x && x < next_x {
             crate::mpris::previous(&self.mpris.service);
         } else if x >= next_x && x < next_x + control_w {
             crate::mpris::next(&self.mpris.service);
         }
+    }
+
+    fn mpris_transport_hit(&self, mi: usize, x: i32) -> bool {
+        let control_w = 34;
+        let slider_x = control_w + 12;
+        let slider_w = (self.barwidths(mi).rw - slider_x - 120).max(1);
+        let volume_x = slider_x + slider_w + 6;
+        let previous_x = volume_x + 46;
+        let next_x = previous_x + control_w;
+        x < control_w
+            || (x >= previous_x && x < next_x)
+            || (x >= next_x && x < next_x + control_w)
     }
 
     /// A left click on a workspace cell switches to that workspace on the
@@ -8815,7 +9133,12 @@ impl Wm {
                             // bar drag/scroll may have left a local optimistic
                             // value in the snapshot.
                             let _ = self.update_mpris();
-                            if let Some(volume) = crate::mpris::volume_now(&self.mpris.service) {
+                            if self.yt.present || crate::rwm_bridge::is_bridge_service(&self.mpris.service) {
+                                // Use the volume reported by YouTube (bridge).
+                                if self.yt.present {
+                                    self.mpris.volume = self.yt.volume;
+                                }
+                            } else if let Some(volume) = crate::mpris::volume_now(&self.mpris.service) {
                                 self.mpris.volume = volume;
                             }
                             self.mpris_hovered = true;
@@ -8945,7 +9268,15 @@ impl Wm {
                         self.mpris_panel_button(mi, x, y, e.detail);
                         return Ok(());
                     }
-                    if self.mpris_hovered {
+                    // Transport buttons remain clickable even when a crossing
+                    // event cleared the hover flag during bar resizing. Also
+                    // accept clicks in the expanded panel's bottom row, which
+                    // is only reachable when the panel window is already tall.
+                    let bh = self.bar_h();
+                    if self.mpris_hovered
+                        || e.event_y as i32 >= bh
+                        || self.mpris_transport_hit(mi, e.event_x as i32)
+                    {
                         self.mpris_panel_button(mi, e.event_x as i32, e.event_y as i32, e.detail);
                         return Ok(());
                     }
@@ -8963,7 +9294,14 @@ impl Wm {
                     .iter()
                     .any(|m| m.barrightwin == e.event || m.mpris_markerwin == e.event)
                 {
-                    self.mpris_volume_drag = false;
+                    if self.mpris_volume_drag {
+                        self.mpris_volume_drag = false;
+                        // Send final dragged value (drag sends are throttled).
+                        self.flush_pending_mpris_volume();
+                    }
+                    // Keep pending volume briefly; update_mpris() will clear it once
+                    // bridge/native state catches up, preventing jump-back on release.
+                    self.bar_dirty = true;
                     return Ok(());
                 }
             }
@@ -10583,10 +10921,15 @@ impl Wm {
     /// Puts the floating window `win` on top, with its hover zones right above
     /// it. Raising takes a new stacking token so the next layout pass keeps it
     /// above the other floating windows instead of restoring the old order.
+    /// Does nothing for below-flagged windows (e.g., PiP-as-wallpaper).
     fn raise_floating(&mut self, win: Window) -> Result {
         let Some(i) = self.client_index_of(win) else {
             return Ok(());
         };
+        // Don't raise below-flagged windows (PiP-as-wallpaper)
+        if self.clients[i].below {
+            return Ok(());
+        }
         let stack_seq = self.next_stack_seq();
         let mut client = self.clients.remove(i);
         client.stack_seq = stack_seq;
@@ -10789,6 +11132,15 @@ impl Wm {
             // repeated stack requests per frame delay the client's redraw.
             self.conn
                 .configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
+            // Ensure below-flagged windows (PiP-as-wallpaper) stay below the dragged window
+            for c in self.clients.iter().rev() {
+                if c.below && !c.above && self.is_visible(c) {
+                    let _ = self.conn.configure_window(
+                        c.win,
+                        &ConfigureWindowAux::new().stack_mode(StackMode::BELOW),
+                    );
+                }
+            }
             self.apply_layout()?;
         }
         let (ox, oy) = (px - start.x, py - start.y);
@@ -11393,10 +11745,22 @@ impl Wm {
     fn view(&mut self, ui: u32) -> Result {
         self.cancel_swipe_for_layout()?;
         let mi = self.selmon;
-        let m = &mut self.monitors[mi];
-        if ui & TAGMASK == m.tagset[m.seltags] {
+        let old_tags = self.monitors[mi].tagset[self.monitors[mi].seltags];
+        let old_has_browser = self.monitor_has_visible_browser(mi, old_tags);
+        if ui & TAGMASK == old_tags {
             return Ok(());
         }
+        let new_tags = if ui & TAGMASK != 0 {
+            ui & TAGMASK
+        } else {
+            self.monitors[mi].tagset[self.monitors[mi].seltags ^ 1]
+        };
+        let new_has_browser = self.monitor_has_visible_browser(mi, new_tags);
+        // Queue the bridge transition before publishing or arranging the new
+        // desktop, so the helper-tab operation starts before the normal WM
+        // workspace transition runs.
+        crate::rwm_bridge::send_workspace_browser_transition(old_has_browser, new_has_browser);
+        let m = &mut self.monitors[mi];
         m.seltags ^= 1;
         if ui & TAGMASK != 0 {
             m.prevtag = m.curtag;
@@ -11423,12 +11787,19 @@ impl Wm {
 
     fn toggleview(&mut self, ui: u32) -> Result {
         let mi = self.selmon;
-        let (showbar_changed, newtagset) = {
+        let old_tags = self.monitors[mi].tagset[self.monitors[mi].seltags];
+        let old_has_browser = self.monitor_has_visible_browser(mi, old_tags);
+        let prospective_tags = old_tags ^ (ui & TAGMASK);
+        if prospective_tags == 0 {
+            return Ok(());
+        }
+        let new_has_browser = self.monitor_has_visible_browser(mi, prospective_tags);
+        // Send before changing the visible desktop; the extension can begin
+        // its helper-tab operation while rwm performs the normal transition.
+        crate::rwm_bridge::send_workspace_browser_transition(old_has_browser, new_has_browser);
+        let showbar_changed = {
             let m = &mut self.monitors[mi];
             let newtagset = m.tagset[m.seltags] ^ (ui & TAGMASK);
-            if newtagset == 0 {
-                return Ok(());
-            }
             m.tagset[m.seltags] = newtagset;
             if newtagset == !0 {
                 m.prevtag = m.curtag;
@@ -11440,9 +11811,8 @@ impl Wm {
                 m.prevtag = m.curtag;
                 m.curtag = newtagset.trailing_zeros() as usize + 1;
             }
-            (m.showbar != m.showbars[m.curtag], newtagset)
+            m.showbar != m.showbars[m.curtag]
         };
-        let _ = newtagset;
         if showbar_changed {
             self.togglebar()?;
         }
@@ -11459,6 +11829,7 @@ impl Wm {
         }
         let mut changed: Option<(Window, u32)> = None;
         let mi = self.selmon;
+        let old_has_browser = self.monitor_has_visible_browser(mi, self.tags_of(mi));
         if let Some(idx) = self.client_index_of(sel) {
             let c = &mut self.clients[idx];
             c.tags = t;
@@ -11467,6 +11838,8 @@ impl Wm {
         if let Some((win, tags)) = changed {
             let _ = self.set_client_desktop(win, tags);
         }
+        let new_has_browser = self.monitor_has_visible_browser(mi, self.tags_of(mi));
+        crate::rwm_bridge::send_workspace_browser_transition(old_has_browser, new_has_browser);
         // Reveal on the source workspace (window left) and current context.
         self.dock_reveal(mi);
         self.arrange()
@@ -11476,6 +11849,8 @@ impl Wm {
         let Some(sel) = self.monitors[self.selmon].sel else {
             return Ok(());
         };
+        let mi = self.selmon;
+        let old_has_browser = self.monitor_has_visible_browser(mi, self.tags_of(mi));
         let mut changed: Option<(Window, u32)> = None;
         if let Some(idx) = self.client_index_of(sel) {
             let c = &mut self.clients[idx];
@@ -11490,6 +11865,8 @@ impl Wm {
             self.dock_reveal(self.selmon);
             self.arrange()?;
         }
+        let new_has_browser = self.monitor_has_visible_browser(mi, self.tags_of(mi));
+        crate::rwm_bridge::send_workspace_browser_transition(old_has_browser, new_has_browser);
         Ok(())
     }
 
