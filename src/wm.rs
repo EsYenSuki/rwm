@@ -1088,6 +1088,10 @@ pub struct Wm {
     /// Monitors waiting for that in-flight PiP window to be mapped before the
     /// close chord can be sent. Waiting on the MapNotify avoids a timer.
     pip_close_on_map: HashSet<usize>,
+    /// The browser window that most recently received the open chord. The PiP
+    /// overlay has no `WM_TRANSIENT_FOR`, so this is what lets the close go
+    /// back to the same window when several browsers share a monitor.
+    pip_owner: HashMap<usize, Window>,
     mpris_scroll_text: String,
     /// Last progress value sent to the bar, for change detection without an
     /// MPRIS Position poll.
@@ -1665,6 +1669,7 @@ impl Wm {
             yt_last_seen: None,
             pip_open_requested: HashSet::new(),
             pip_close_on_map: HashSet::new(),
+            pip_owner: HashMap::new(),
             mpris_scroll_text: String::new(),
             last_progress: None,
             mpris_scroll_px: 0,
@@ -5569,13 +5574,13 @@ impl Wm {
         self.dock_reveal(mon);
         // A fast return can request the close before Zen has mapped the PiP
         // window. The map event is the synchronization point: close it now if
-        // the browser workspace is the one on screen.
-        if is_pip_wallpaper
-            && self.pip_close_on_map.remove(&mon)
-            && self.monitor_has_visible_browser(mon, self.tags_of(mon))
-        {
-            yt_log!("[rwm][yt] in-flight PiP mapped; sending deferred close monitor={mon}");
-            self.send_browser_pip_toggle(mon, None, false)?;
+        // the browser that owns it is the one on screen.
+        if is_pip_wallpaper && self.pip_close_on_map.remove(&mon) {
+            let target = self.pip_browser_target(mon);
+            if self.pip_target_visible(mon, target) {
+                yt_log!("[rwm][yt] in-flight PiP mapped; sending deferred close monitor={mon}");
+                self.send_browser_pip_toggle(mon, None, false, target)?;
+            }
         }
         Ok(())
     }
@@ -5606,6 +5611,7 @@ impl Wm {
             // The PiP window is gone; the next return has nothing to close.
             self.pip_open_requested.remove(&mi);
             self.pip_close_on_map.remove(&mi);
+            self.pip_owner.remove(&mi);
         }
         let m = &mut self.monitors[mi];
         m.tree = m.tree.take().and_then(|t| t.remove(win));
@@ -7004,6 +7010,55 @@ impl Wm {
             .any(|c| c.mon == mi && c.pip_wallpaper && !c.hidden)
     }
 
+    /// The browser window the current YouTube state belongs to. Prefer the
+    /// window that already opened this monitor's PiP, then the window whose OS
+    /// title contains the selected YouTube tab title. Firefox appends its own
+    /// suffix to that title, so a substring match identifies the right window
+    /// even when several Zen windows share a monitor.
+    fn pip_browser_target(&self, mi: usize) -> Option<Window> {
+        let is_browser = |c: &Client| {
+            c.mon == mi && !c.pip_wallpaper && Self::is_browser_class(c.wm_class.as_ref())
+        };
+        if let Some(&win) = self.pip_owner.get(&mi) {
+            if self
+                .client_index_of(win)
+                .is_some_and(|idx| is_browser(&self.clients[idx]))
+            {
+                return Some(win);
+            }
+        }
+        if !self.yt.present || !self.yt.active {
+            return None;
+        }
+        let title = self.yt.title.trim();
+        if title.is_empty() {
+            return None;
+        }
+        self.clients
+            .iter()
+            .filter(|c| is_browser(c))
+            .map(|c| c.win)
+            .find(|&win| self.client_name(win).contains(title))
+    }
+
+    /// Whether the PiP browser is on screen with the given tag set. When no
+    /// window can be identified, fall back to "any visible browser" so a PiP
+    /// opened outside rwm is still reconciled.
+    fn pip_target_visible_on(&self, mi: usize, target: Option<Window>, tags: u32) -> bool {
+        match target {
+            Some(win) => self.client_index_of(win).is_some_and(|idx| {
+                let c = &self.clients[idx];
+                !c.hidden && !c.fs_hidden && (c.sticky || (c.tags & tags) != 0)
+            }),
+            None => self.monitor_has_visible_browser(mi, tags),
+        }
+    }
+
+    /// Same as [`Self::pip_target_visible_on`] for the monitor's current view.
+    fn pip_target_visible(&self, mi: usize, target: Option<Window>) -> bool {
+        self.pip_target_visible_on(mi, target, self.tags_of(mi))
+    }
+
     /// Send Ctrl+Shift+] through XTest to the browser playing YouTube. The
     /// workspace edge decision remains monitor-local. If the browser is not
     /// focused yet, temporarily focus it so the shortcut is not delivered to a
@@ -7018,6 +7073,7 @@ impl Wm {
         mi: usize,
         extra: Option<Window>,
         open: bool,
+        target_hint: Option<Window>,
     ) -> Result {
         let pip_open = self.monitor_has_pip(mi);
         // A leave edge can send `open` before the PiP window is mapped. Treat
@@ -7025,11 +7081,13 @@ impl Wm {
         let expected_open = pip_open || self.pip_open_requested.contains(&mi);
         yt_log!(
             "[rwm][yt] shortcut check monitor={mi} open={open} pip_open={pip_open} \
-             requested={} present={} active={} playing={} url={}",
+             requested={} present={} active={} playing={} title={:?} hint={:?} url={}",
             self.pip_open_requested.contains(&mi),
             self.yt.present,
             self.yt.active,
             self.yt.playing,
+            self.yt.title,
+            target_hint.map(|w| format!("0x{w:x}")),
             self.yt.url
         );
         if open {
@@ -7111,7 +7169,7 @@ impl Wm {
         // tag()/toggletag() have already moved the browser to another tag when
         // they signal the leave edge, so keep that just-moved window as a
         // focus target even though it no longer intersects the old tagset.
-        if let Some(win) = extra {
+        for win in [extra, target_hint].into_iter().flatten() {
             let is_browser = self.client_index_of(win).is_some_and(|idx| {
                 let c = &self.clients[idx];
                 !c.pip_wallpaper && Self::is_browser_class(c.wm_class.as_ref())
@@ -7133,15 +7191,28 @@ impl Wm {
                 NONE
             }
         };
-        let mut target = None;
-        for &win in &browsers {
-            if self.focus_within(focused, win).unwrap_or(false) {
-                target = Some(win);
-                break;
+        // The caller has already identified the window the YouTube state
+        // belongs to; never override that with whichever browser happens to
+        // own X focus. Fall back to focus, a title match, then the monitor's
+        // selected window.
+        let mut target = target_hint.filter(|win| browsers.contains(win));
+        if target.is_none() {
+            for &win in &browsers {
+                if self.focus_within(focused, win).unwrap_or(false) {
+                    target = Some(win);
+                    break;
+                }
             }
         }
-        // No browser holds X focus (e.g. a terminal was focused). Prefer the
-        // monitor's selected window when it is a browser, then the first.
+        if target.is_none() {
+            let title = self.yt.title.trim();
+            if !title.is_empty() {
+                target = browsers
+                    .iter()
+                    .copied()
+                    .find(|&win| self.client_name(win).contains(title));
+            }
+        }
         let selected = self.monitors.get(mi).and_then(|m| m.sel);
         let target = target
             .or_else(|| selected.filter(|win| browsers.contains(win)))
@@ -7160,20 +7231,46 @@ impl Wm {
             target.map(|w| format!("0x{w:x}")).unwrap_or_else(|| "none".into()),
             browsers.len()
         );
-        let restore = match target {
-            Some(win) if !self.focus_within(focused, win).unwrap_or(false) => {
-                if let Err(err) = self.set_focus_window(win, InputFocus::PARENT) {
-                    yt_log!("[rwm][yt] focus browser failed: {err}");
-                    return Ok(());
-                }
-                // Round-trip so the focus change is in effect before XTest.
-                if let Ok(cookie) = self.conn.get_input_focus() {
-                    let _ = cookie.reply();
-                }
-                Some(focused)
+        let focused_pip = self
+            .clients
+            .iter()
+            .any(|c| c.pip_wallpaper && self.focus_within(focused, c.win).unwrap_or(false));
+        let prev_selmon = self.selmon;
+        // Selection to put back after a close.
+        let mut restore_focus: Option<(usize, Option<Window>)> = None;
+        // Always run the activation, even when the browser already owns X
+        // focus. Firefox tracks "active window" from WM_TAKE_FOCUS /
+        // _NET_ACTIVE_WINDOW, and drops the PiP shortcut unless it recently
+        // saw that transition (an X focus change alone is not enough).
+        if let Some(win) = target {
+            let mon = self
+                .client_index_of(win)
+                .map(|idx| self.clients[idx].mon)
+                .unwrap_or(mi);
+            let prev_sel = self.monitors.get(mon).and_then(|m| m.sel);
+            self.selmon = mon;
+            self.monitors[mon].sel = Some(win);
+            if let Err(err) = self.focus() {
+                self.monitors[mon].sel = prev_sel;
+                self.selmon = prev_selmon;
+                yt_log!("[rwm][yt] focus browser failed: {err}");
+                return Ok(());
             }
-            _ => None,
-        };
+            self.focus_hold_until = Instant::now() + Duration::from_millis(120);
+            if let Ok(cookie) = self.conn.get_input_focus() {
+                let after = cookie.reply().map(|r| r.focus).unwrap_or(NONE);
+                yt_log!("[rwm][yt] focus after activation=0x{after:x}");
+            }
+            // Firefox processes the activation asynchronously. Injecting in
+            // the same server round-trip can deliver the keys before it has
+            // marked the window active, which silently drops the shortcut.
+            std::thread::sleep(Duration::from_millis(40));
+            restore_focus = Some((mon, prev_sel));
+        }
+        // On the open edge the workspace transition is about to move focus to
+        // the new workspace anyway. Leaving it on the browser also gives the
+        // browser time to start PiP before its old workspace is unmapped;
+        // restoring the previous window immediately can cancel the open.
 
         // The workspace switch is invoked with Super/Alt (and possibly the
         // number key) still held, and that passive key grab is still active.
@@ -7271,31 +7368,25 @@ impl Wm {
         if sent {
             if open {
                 self.pip_open_requested.insert(mi);
+                if let Some(win) = target {
+                    self.pip_owner.insert(mi, win);
+                }
             } else {
                 self.pip_open_requested.remove(&mi);
             }
         }
 
-        if let Some(prev) = restore {
+        if let Some((mon, prev_sel)) = restore_focus {
             // On a close, focus went to the browser on purpose. Returning it
             // to the PiP overlay would only hand focus to a window that is
             // being destroyed by the chord.
-            let prev_is_pip = self
-                .client_index_of(prev)
-                .is_some_and(|idx| self.clients[idx].pip_wallpaper);
-            let alive = prev != NONE
-                && !(prev_is_pip && !open)
-                && self
-                    .conn
-                    .get_window_attributes(prev)
-                    .ok()
-                    .and_then(|cookie| cookie.reply().ok())
-                    .is_some();
-            if alive {
-                let _ = self.set_focus_window(prev, InputFocus::PARENT);
-                let _ = self.conn.flush();
+            if !open && !focused_pip {
+                self.selmon = mon;
+                self.monitors[mon].sel = prev_sel;
+                let _ = self.focus();
             }
         }
+        self.selmon = prev_selmon;
         Ok(())
     }
 
@@ -12112,15 +12203,27 @@ impl Wm {
             self.monitors[mi].tagset[self.monitors[mi].seltags ^ 1]
         };
         let new_has_browser = self.monitor_has_visible_browser(mi, new_tags);
+        // Follow the window that owns the YouTube video so the chord goes to
+        // the playing Zen window, not a non-playing browser that happens to
+        // own the focus or the destination workspace. PiP is opened whenever
+        // the playing browser itself leaves the screen (w1 -> w2 included),
+        // and closed when it comes back into view.
+        let pip_target = self.pip_browser_target(mi);
+        let pip_was_visible = self.pip_target_visible_on(mi, pip_target, old_tags);
+        let pip_will_be_visible = self.pip_target_visible_on(mi, pip_target, new_tags);
         yt_log!(
             "[rwm][yt] view monitor={mi} old_tags={old_tags:#x} new_tags={new_tags:#x} \
-             old_has_browser={old_has_browser} new_has_browser={new_has_browser}"
+             old_has_browser={old_has_browser} new_has_browser={new_has_browser} \
+             pip_target={} pip_was_visible={pip_was_visible} pip_will_be_visible={pip_will_be_visible}",
+            pip_target
+                .map(|w| format!("0x{w:x}"))
+                .unwrap_or_else(|| "none".into())
         );
-        // Browser -> non-browser must be signaled before the old workspace is
-        // unmapped. The corresponding `in` signal is sent only after arrange
-        // has mapped the incoming browser and cleared its iconic state.
-        if old_has_browser && !new_has_browser {
-            self.send_browser_pip_toggle(mi, None, true)?;
+        // Leaving must be signaled before the old workspace is unmapped. The
+        // close is sent only after arrange has mapped the incoming browser and
+        // cleared its iconic state.
+        if pip_was_visible && !pip_will_be_visible {
+            self.send_browser_pip_toggle(mi, None, true, pip_target)?;
         }
         let m = &mut self.monitors[mi];
         m.seltags ^= 1;
@@ -12145,8 +12248,8 @@ impl Wm {
             self.togglebar()?;
         }
         self.arrange()?;
-        if !old_has_browser && new_has_browser {
-            self.send_browser_pip_toggle(mi, None, false)?;
+        if !pip_was_visible && pip_will_be_visible {
+            self.send_browser_pip_toggle(mi, None, false, pip_target)?;
         }
         Ok(())
     }
@@ -12160,14 +12263,21 @@ impl Wm {
             return Ok(());
         }
         let new_has_browser = self.monitor_has_visible_browser(mi, prospective_tags);
+        let pip_target = self.pip_browser_target(mi);
+        let pip_was_visible = self.pip_target_visible_on(mi, pip_target, old_tags);
+        let pip_will_be_visible = self.pip_target_visible_on(mi, pip_target, prospective_tags);
         yt_log!(
             "[rwm][yt] toggleview monitor={mi} old_tags={old_tags:#x} prospective_tags={prospective_tags:#x} \
-             old_has_browser={old_has_browser} new_has_browser={new_has_browser}"
+             old_has_browser={old_has_browser} new_has_browser={new_has_browser} \
+             pip_target={} pip_was_visible={pip_was_visible} pip_will_be_visible={pip_will_be_visible}",
+            pip_target
+                .map(|w| format!("0x{w:x}"))
+                .unwrap_or_else(|| "none".into())
         );
         // Send `out` before the old workspace is unmapped. `in` is deferred
         // until arrange has mapped the incoming browser and cleared iconic.
-        if old_has_browser && !new_has_browser {
-            self.send_browser_pip_toggle(mi, None, true)?;
+        if pip_was_visible && !pip_will_be_visible {
+            self.send_browser_pip_toggle(mi, None, true, pip_target)?;
         }
         let showbar_changed = {
             let m = &mut self.monitors[mi];
@@ -12189,8 +12299,8 @@ impl Wm {
             self.togglebar()?;
         }
         self.arrange()?;
-        if !old_has_browser && new_has_browser {
-            self.send_browser_pip_toggle(mi, None, false)?;
+        if !pip_was_visible && pip_will_be_visible {
+            self.send_browser_pip_toggle(mi, None, false, pip_target)?;
         }
         Ok(())
     }
@@ -12206,6 +12316,8 @@ impl Wm {
         let mut changed: Option<(Window, u32)> = None;
         let mi = self.selmon;
         let old_has_browser = self.monitor_has_visible_browser(mi, self.tags_of(mi));
+        let pip_target = self.pip_browser_target(mi);
+        let pip_was_visible = self.pip_target_visible(mi, pip_target);
         if let Some(idx) = self.client_index_of(sel) {
             let c = &mut self.clients[idx];
             c.tags = t;
@@ -12215,19 +12327,24 @@ impl Wm {
             let _ = self.set_client_desktop(win, tags);
         }
         let new_has_browser = self.monitor_has_visible_browser(mi, self.tags_of(mi));
+        let pip_is_visible = self.pip_target_visible(mi, pip_target);
         yt_log!(
             "[rwm][yt] tag monitor={mi} tags={:#x} old_has_browser={old_has_browser} \
-             new_has_browser={new_has_browser}",
-            self.tags_of(mi)
+             new_has_browser={new_has_browser} pip_target={} pip_was_visible={pip_was_visible} \
+             pip_is_visible={pip_is_visible}",
+            self.tags_of(mi),
+            pip_target
+                .map(|w| format!("0x{w:x}"))
+                .unwrap_or_else(|| "none".into())
         );
-        if old_has_browser && !new_has_browser {
-            self.send_browser_pip_toggle(mi, Some(sel), true)?;
+        if pip_was_visible && !pip_is_visible {
+            self.send_browser_pip_toggle(mi, Some(sel), true, pip_target)?;
         }
         // Reveal on the source workspace (window left) and current context.
         self.dock_reveal(mi);
         self.arrange()?;
-        if !old_has_browser && new_has_browser {
-            self.send_browser_pip_toggle(mi, Some(sel), false)?;
+        if !pip_was_visible && pip_is_visible {
+            self.send_browser_pip_toggle(mi, Some(sel), false, pip_target)?;
         }
         Ok(())
     }
@@ -12238,6 +12355,8 @@ impl Wm {
         };
         let mi = self.selmon;
         let old_has_browser = self.monitor_has_visible_browser(mi, self.tags_of(mi));
+        let pip_target = self.pip_browser_target(mi);
+        let pip_was_visible = self.pip_target_visible(mi, pip_target);
         let mut changed: Option<(Window, u32)> = None;
         if let Some(idx) = self.client_index_of(sel) {
             let c = &mut self.clients[idx];
@@ -12248,21 +12367,26 @@ impl Wm {
             }
         }
         let new_has_browser = self.monitor_has_visible_browser(mi, self.tags_of(mi));
+        let pip_is_visible = self.pip_target_visible(mi, pip_target);
         yt_log!(
             "[rwm][yt] toggletag monitor={mi} tags={:#x} old_has_browser={old_has_browser} \
-             new_has_browser={new_has_browser}",
-            self.tags_of(mi)
+             new_has_browser={new_has_browser} pip_target={} pip_was_visible={pip_was_visible} \
+             pip_is_visible={pip_is_visible}",
+            self.tags_of(mi),
+            pip_target
+                .map(|w| format!("0x{w:x}"))
+                .unwrap_or_else(|| "none".into())
         );
-        if old_has_browser && !new_has_browser {
-            self.send_browser_pip_toggle(mi, Some(sel), true)?;
+        if pip_was_visible && !pip_is_visible {
+            self.send_browser_pip_toggle(mi, Some(sel), true, pip_target)?;
         }
         if let Some((win, tags)) = changed {
             let _ = self.set_client_desktop(win, tags);
             self.dock_reveal(self.selmon);
             self.arrange()?;
         }
-        if !old_has_browser && new_has_browser {
-            self.send_browser_pip_toggle(mi, Some(sel), false)?;
+        if !pip_was_visible && pip_is_visible {
+            self.send_browser_pip_toggle(mi, Some(sel), false, pip_target)?;
         }
         Ok(())
     }
