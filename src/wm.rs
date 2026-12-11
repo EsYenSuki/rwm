@@ -19,7 +19,11 @@ use input::event::gesture::{
 use input::event::{DeviceEvent, Event as InputEvent, EventTrait as InputEventTrait, GestureEvent};
 use input::{Device, DeviceCapability, Libinput, LibinputInterface, SendEventsMode};
 
-use x11::keysym::XK_Escape;
+use x11::keysym::{
+    XK_Alt_L, XK_Alt_R, XK_Control_L, XK_Control_R, XK_Escape, XK_Hyper_L, XK_Hyper_R,
+    XK_ISO_Level3_Shift, XK_ISO_Level5_Shift, XK_Meta_L, XK_Meta_R, XK_Shift_L, XK_Shift_R,
+    XK_Super_L, XK_Super_R, XK_bracketright,
+};
 use x11::xlib;
 use x11::xrender;
 use x11rb::connection::Connection;
@@ -37,9 +41,16 @@ use x11rb::protocol::xproto::{
     GrabMode, GrabStatus, Gravity, InputFocus, KeyPressEvent, LeaveNotifyEvent, ModMask,
     MotionNotifyEvent, PropMode, Rectangle, StackMode, Window, WindowClass,
 };
+use x11rb::protocol::xtest::ConnectionExt as XTestConnectionExt;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{CURRENT_TIME, NONE};
+
+macro_rules! yt_log {
+    ($($arg:tt)*) => {
+        crate::rwm_bridge::write_yt_log(format_args!($($arg)*))
+    };
+}
 
 use crate::bar::{
     BAR_BACKGROUND_PIXEL, BAR_TRANSPARENT_PIXEL, BARGAP, CLIENT_ICON_LEFT_PAD, CLIENT_ICON_SIZE,
@@ -1069,6 +1080,14 @@ pub struct Wm {
     yt_rx: Receiver<crate::rwm_bridge::YoutubeState>,
     yt: crate::rwm_bridge::YoutubeState,
     yt_last_seen: Option<Instant>,
+    /// Monitors where the leave edge has sent the open-PiP chord. The PiP
+    /// window may still be in flight when a fast return arrives, so the edge
+    /// decision treats it as open until the close chord is sent or the window
+    /// goes away.
+    pip_open_requested: HashSet<usize>,
+    /// Monitors waiting for that in-flight PiP window to be mapped before the
+    /// close chord can be sent. Waiting on the MapNotify avoids a timer.
+    pip_close_on_map: HashSet<usize>,
     mpris_scroll_text: String,
     /// Last progress value sent to the bar, for change detection without an
     /// MPRIS Position poll.
@@ -1644,6 +1663,8 @@ impl Wm {
             yt_rx,
             yt,
             yt_last_seen: None,
+            pip_open_requested: HashSet::new(),
+            pip_close_on_map: HashSet::new(),
             mpris_scroll_text: String::new(),
             last_progress: None,
             mpris_scroll_px: 0,
@@ -4806,12 +4827,17 @@ impl Wm {
                 None => true,
             }
         };
+        // Publish NormalState and clear _NET_WM_STATE_HIDDEN before MapWindow.
+        // This keeps clients from receiving a map request while they are still
+        // marked iconic by the WM.
+        self.sync_map_state(win)?;
+
         // X already has the window mapped; a second MapWindow would only be a
         // redundant round-trip on every layout pass.
         if send {
             self.conn.map_window(win)?;
         }
-        self.sync_map_state(win)
+        Ok(())
     }
 
     /// Consume one UnmapNotify. Returns true when it was caused by the client
@@ -5541,6 +5567,16 @@ impl Wm {
             .map(|idx| self.clients[idx].mon)
             .unwrap_or(self.selmon);
         self.dock_reveal(mon);
+        // A fast return can request the close before Zen has mapped the PiP
+        // window. The map event is the synchronization point: close it now if
+        // the browser workspace is the one on screen.
+        if is_pip_wallpaper
+            && self.pip_close_on_map.remove(&mon)
+            && self.monitor_has_visible_browser(mon, self.tags_of(mon))
+        {
+            yt_log!("[rwm][yt] in-flight PiP mapped; sending deferred close monitor={mon}");
+            self.send_browser_pip_toggle(mon, None, false)?;
+        }
         Ok(())
     }
 
@@ -5566,6 +5602,11 @@ impl Wm {
             self.mapped_zones.borrow_mut().remove(&zone);
         }
         let mi = client.mon;
+        if client.pip_wallpaper {
+            // The PiP window is gone; the next return has nothing to close.
+            self.pip_open_requested.remove(&mi);
+            self.pip_close_on_map.remove(&mi);
+        }
         let m = &mut self.monitors[mi];
         m.tree = m.tree.take().and_then(|t| t.remove(win));
         if m.sel == Some(win) {
@@ -5780,6 +5821,16 @@ impl Wm {
         }
         let yt_changed = yt_latest.is_some();
         if let Some(state) = yt_latest {
+            let significant = state.present != self.yt.present
+                || state.active != self.yt.active
+                || state.playing != self.yt.playing
+                || state.url != self.yt.url;
+            if significant {
+                yt_log!(
+                    "[rwm][yt] bridge state present={} active={} playing={} url={}",
+                    state.present, state.active, state.playing, state.url
+                );
+            }
             if state.present {
                 self.yt_last_seen = Some(Instant::now());
             } else {
@@ -6941,6 +6992,311 @@ impl Wm {
                 && !c.pip_wallpaper
                 && Self::is_browser_class(c.wm_class.as_ref())
         })
+    }
+
+    /// True while this monitor still has an open Picture-in-Picture overlay.
+    /// PiP windows are sticky, so they stay visible on every workspace; that is
+    /// exactly the state we need to reconcile when the browser workspace comes
+    /// back.
+    fn monitor_has_pip(&self, mi: usize) -> bool {
+        self.clients
+            .iter()
+            .any(|c| c.mon == mi && c.pip_wallpaper && !c.hidden)
+    }
+
+    /// Send Ctrl+Shift+] through XTest to the browser playing YouTube. The
+    /// workspace edge decision remains monitor-local. If the browser is not
+    /// focused yet, temporarily focus it so the shortcut is not delivered to a
+    /// terminal or dock on the same workspace.
+    ///
+    /// `open` selects the direction: leaving a browser opens PiP, returning to
+    /// it closes PiP. The last successful chord is tracked as an in-flight
+    /// request because the PiP window can still be opening when a fast return
+    /// arrives. Opening also waits for playback, while closing does not.
+    fn send_browser_pip_toggle(
+        &mut self,
+        mi: usize,
+        extra: Option<Window>,
+        open: bool,
+    ) -> Result {
+        let pip_open = self.monitor_has_pip(mi);
+        // A leave edge can send `open` before the PiP window is mapped. Treat
+        // that in-flight request as open so a fast return still sends `close`.
+        let expected_open = pip_open || self.pip_open_requested.contains(&mi);
+        yt_log!(
+            "[rwm][yt] shortcut check monitor={mi} open={open} pip_open={pip_open} \
+             requested={} present={} active={} playing={} url={}",
+            self.pip_open_requested.contains(&mi),
+            self.yt.present,
+            self.yt.active,
+            self.yt.playing,
+            self.yt.url
+        );
+        if open {
+            // Leaving supersedes a pending close.
+            self.pip_close_on_map.remove(&mi);
+            if expected_open {
+                yt_log!("[rwm][yt] shortcut skipped: PiP is already open/in flight");
+                return Ok(());
+            }
+            if !self.yt.present || !self.yt.active || !self.yt.playing {
+                yt_log!(
+                    "[rwm][yt] shortcut skipped: need an active playing YouTube tab \
+                     (present={} active={} playing={})",
+                    self.yt.present, self.yt.active, self.yt.playing
+                );
+                return Ok(());
+            }
+        } else {
+            if !expected_open {
+                yt_log!("[rwm][yt] shortcut skipped: no open PiP to close");
+                return Ok(());
+            }
+            if !pip_open {
+                // The leave chord has been sent but Zen has not mapped the PiP
+                // window yet. Sending close now would race the open; wait for
+                // the MapNotify and close from `manage_on` instead.
+                self.pip_close_on_map.insert(mi);
+                yt_log!("[rwm][yt] close deferred until the in-flight PiP maps");
+                return Ok(());
+            }
+        }
+        let keysyms = self.keysyms.clone();
+        let min_keycode = self.min_keycode;
+        let keycode = |keysym: u32| {
+            keysyms
+                .iter()
+                .position(|&sym| sym == keysym)
+                .map(|i| min_keycode.saturating_add(i as u8))
+        };
+        let (Some(control), Some(shift), Some(bracket_right)) = (
+            keycode(XK_Control_L),
+            keycode(XK_Shift_L),
+            keycode(XK_bracketright),
+        ) else {
+            yt_log!("[rwm][yt] shortcut skipped: Ctrl/Shift/bracket keysym not in keymap");
+            return Ok(());
+        };
+        match self.conn.xtest_get_version(2, 2) {
+            Ok(cookie) => match cookie.reply() {
+                Ok(reply) => yt_log!(
+                    "[rwm][yt] XTEST present version={}.{}",
+                    reply.major_version, reply.minor_version
+                ),
+                Err(err) => {
+                    yt_log!("[rwm][yt] XTEST version reply failed: {err}");
+                    return Ok(());
+                }
+            },
+            Err(err) => {
+                yt_log!("[rwm][yt] XTEST extension unavailable: {err}");
+                return Ok(());
+            }
+        }
+
+        let tags = self.tags_of(mi);
+        let mut browsers: Vec<Window> = self
+            .clients
+            .iter()
+            .filter(|c| {
+                c.mon == mi
+                    && !c.hidden
+                    && !c.fs_hidden
+                    && (c.tags & tags) != 0
+                    && !c.pip_wallpaper
+                    && Self::is_browser_class(c.wm_class.as_ref())
+            })
+            .map(|c| c.win)
+            .collect();
+        // tag()/toggletag() have already moved the browser to another tag when
+        // they signal the leave edge, so keep that just-moved window as a
+        // focus target even though it no longer intersects the old tagset.
+        if let Some(win) = extra {
+            let is_browser = self.client_index_of(win).is_some_and(|idx| {
+                let c = &self.clients[idx];
+                !c.pip_wallpaper && Self::is_browser_class(c.wm_class.as_ref())
+            });
+            if is_browser && !browsers.contains(&win) {
+                browsers.push(win);
+            }
+        }
+        if browsers.is_empty() {
+            yt_log!(
+                "[rwm][yt] shortcut skipped: no visible browser on monitor={mi} tags={tags:#x}"
+            );
+            return Ok(());
+        }
+        let focused = match self.conn.get_input_focus() {
+            Ok(cookie) => cookie.reply().map(|r| r.focus).unwrap_or(NONE),
+            Err(err) => {
+                yt_log!("[rwm][yt] get_input_focus failed: {err}");
+                NONE
+            }
+        };
+        let mut target = None;
+        for &win in &browsers {
+            if self.focus_within(focused, win).unwrap_or(false) {
+                target = Some(win);
+                break;
+            }
+        }
+        // No browser holds X focus (e.g. a terminal was focused). Prefer the
+        // monitor's selected window when it is a browser, then the first.
+        let selected = self.monitors.get(mi).and_then(|m| m.sel);
+        let target = target
+            .or_else(|| selected.filter(|win| browsers.contains(win)))
+            .or_else(|| browsers.first().copied());
+        // On the `in` edge this must already be Viewable: the close chord is
+        // only injected after the browser has been de-iconified and mapped.
+        let target_map = target.and_then(|win| {
+            self.conn
+                .get_window_attributes(win)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .map(|attrs| attrs.map_state)
+        });
+        yt_log!(
+            "[rwm][yt] focused=0x{focused:x} target={} map_state={target_map:?} browser_windows={}",
+            target.map(|w| format!("0x{w:x}")).unwrap_or_else(|| "none".into()),
+            browsers.len()
+        );
+        let restore = match target {
+            Some(win) if !self.focus_within(focused, win).unwrap_or(false) => {
+                if let Err(err) = self.set_focus_window(win, InputFocus::PARENT) {
+                    yt_log!("[rwm][yt] focus browser failed: {err}");
+                    return Ok(());
+                }
+                // Round-trip so the focus change is in effect before XTest.
+                if let Ok(cookie) = self.conn.get_input_focus() {
+                    let _ = cookie.reply();
+                }
+                Some(focused)
+            }
+            _ => None,
+        };
+
+        // The workspace switch is invoked with Super/Alt (and possibly the
+        // number key) still held, and that passive key grab is still active.
+        // An active keyboard grab routes every key event to rwm, so the fake
+        // chord would never reach the browser. Query the real key state and
+        // release everything that is down; the grab ends and the browser sees
+        // a clean Ctrl+Shift+] chord. The matching physical releases arrive
+        // later and are harmless because the keys are already logically up.
+        let keys_down = match self.conn.query_keymap() {
+            Ok(cookie) => cookie.reply().map(|r| r.keys).unwrap_or([0u8; 32]),
+            Err(err) => {
+                yt_log!("[rwm][yt] query_keymap failed: {err}");
+                [0u8; 32]
+            }
+        };
+        let is_down = |kc: u8| {
+            let byte = keys_down.get(usize::from(kc / 8)).copied().unwrap_or(0);
+            byte & (1u8 << (kc % 8)) != 0
+        };
+        let down_keys: Vec<u8> = (0..=u8::MAX).filter(|&kc| is_down(kc)).collect();
+        // Restore held modifiers after the chord so the user can keep Super
+        // down and press the next workspace key without releasing it. Lock
+        // keys are deliberately excluded: faking a Caps Lock press would
+        // toggle the lock. Non-modifier keys (the number that triggered this
+        // switch) stay released; the physical release is a no-op.
+        let mut held_mods: Vec<u8> = [
+            XK_Shift_L,
+            XK_Shift_R,
+            XK_Control_L,
+            XK_Control_R,
+            XK_Meta_L,
+            XK_Meta_R,
+            XK_Alt_L,
+            XK_Alt_R,
+            XK_Super_L,
+            XK_Super_R,
+            XK_Hyper_L,
+            XK_Hyper_R,
+            XK_ISO_Level3_Shift,
+            XK_ISO_Level5_Shift,
+        ]
+        .iter()
+        .filter_map(|&sym| keycode(sym))
+        .filter(|&kc| is_down(kc))
+        .collect();
+        held_mods.sort_unstable();
+        held_mods.dedup();
+        yt_log!("[rwm][yt] held keycodes: {down_keys:?} modifiers={held_mods:?}");
+
+        const KEY_PRESS: u8 = 2;
+        const KEY_RELEASE: u8 = 3;
+        // Release, chord and modifier restore go out as one batch. Doing them
+        // back-to-back (instead of round-tripping after each event) keeps the
+        // window in which a physical key release could race our restore down
+        // to microseconds.
+        let mut events: Vec<(u8, u8)> = Vec::with_capacity(down_keys.len() + 6 + held_mods.len());
+        for &kc in &down_keys {
+            events.push((KEY_RELEASE, kc));
+        }
+        events.extend_from_slice(&[
+            (KEY_PRESS, control),
+            (KEY_PRESS, shift),
+            (KEY_PRESS, bracket_right),
+            (KEY_RELEASE, bracket_right),
+            (KEY_RELEASE, shift),
+            (KEY_RELEASE, control),
+        ]);
+        for &kc in &held_mods {
+            events.push((KEY_PRESS, kc));
+        }
+
+        let mut sent = true;
+        for (event_type, detail) in events {
+            if let Err(err) =
+                self.conn
+                    .xtest_fake_input(event_type, detail, 0, self.root, 0, 0, 0)
+            {
+                yt_log!("[rwm][yt] xtest_fake_input failed (type={event_type} keycode={detail}): {err}");
+                sent = false;
+                break;
+            }
+        }
+        if let Err(err) = self.conn.flush() {
+            yt_log!("[rwm][yt] flush after shortcut failed: {err}");
+            sent = false;
+        }
+        // Make sure the batch is processed before the caller continues to
+        // unmap/rearrange the workspace.
+        if let Ok(cookie) = self.conn.get_input_focus() {
+            let _ = cookie.reply();
+        }
+        yt_log!(
+            "[rwm][yt] sent={sent} Ctrl+Shift+] keycodes control={control} shift={shift} bracket={bracket_right}"
+        );
+        if sent {
+            if open {
+                self.pip_open_requested.insert(mi);
+            } else {
+                self.pip_open_requested.remove(&mi);
+            }
+        }
+
+        if let Some(prev) = restore {
+            // On a close, focus went to the browser on purpose. Returning it
+            // to the PiP overlay would only hand focus to a window that is
+            // being destroyed by the chord.
+            let prev_is_pip = self
+                .client_index_of(prev)
+                .is_some_and(|idx| self.clients[idx].pip_wallpaper);
+            let alive = prev != NONE
+                && !(prev_is_pip && !open)
+                && self
+                    .conn
+                    .get_window_attributes(prev)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .is_some();
+            if alive {
+                let _ = self.set_focus_window(prev, InputFocus::PARENT);
+                let _ = self.conn.flush();
+            }
+        }
+        Ok(())
     }
 
     /// Resolve a pinned app's desktop entry once. A missing file is remembered
@@ -11756,10 +12112,16 @@ impl Wm {
             self.monitors[mi].tagset[self.monitors[mi].seltags ^ 1]
         };
         let new_has_browser = self.monitor_has_visible_browser(mi, new_tags);
-        // Queue the bridge transition before publishing or arranging the new
-        // desktop, so the helper-tab operation starts before the normal WM
-        // workspace transition runs.
-        crate::rwm_bridge::send_workspace_browser_transition(old_has_browser, new_has_browser);
+        yt_log!(
+            "[rwm][yt] view monitor={mi} old_tags={old_tags:#x} new_tags={new_tags:#x} \
+             old_has_browser={old_has_browser} new_has_browser={new_has_browser}"
+        );
+        // Browser -> non-browser must be signaled before the old workspace is
+        // unmapped. The corresponding `in` signal is sent only after arrange
+        // has mapped the incoming browser and cleared its iconic state.
+        if old_has_browser && !new_has_browser {
+            self.send_browser_pip_toggle(mi, None, true)?;
+        }
         let m = &mut self.monitors[mi];
         m.seltags ^= 1;
         if ui & TAGMASK != 0 {
@@ -11782,7 +12144,11 @@ impl Wm {
         if showbar_changed {
             self.togglebar()?;
         }
-        self.arrange()
+        self.arrange()?;
+        if !old_has_browser && new_has_browser {
+            self.send_browser_pip_toggle(mi, None, false)?;
+        }
+        Ok(())
     }
 
     fn toggleview(&mut self, ui: u32) -> Result {
@@ -11794,9 +12160,15 @@ impl Wm {
             return Ok(());
         }
         let new_has_browser = self.monitor_has_visible_browser(mi, prospective_tags);
-        // Send before changing the visible desktop; the extension can begin
-        // its helper-tab operation while rwm performs the normal transition.
-        crate::rwm_bridge::send_workspace_browser_transition(old_has_browser, new_has_browser);
+        yt_log!(
+            "[rwm][yt] toggleview monitor={mi} old_tags={old_tags:#x} prospective_tags={prospective_tags:#x} \
+             old_has_browser={old_has_browser} new_has_browser={new_has_browser}"
+        );
+        // Send `out` before the old workspace is unmapped. `in` is deferred
+        // until arrange has mapped the incoming browser and cleared iconic.
+        if old_has_browser && !new_has_browser {
+            self.send_browser_pip_toggle(mi, None, true)?;
+        }
         let showbar_changed = {
             let m = &mut self.monitors[mi];
             let newtagset = m.tagset[m.seltags] ^ (ui & TAGMASK);
@@ -11816,7 +12188,11 @@ impl Wm {
         if showbar_changed {
             self.togglebar()?;
         }
-        self.arrange()
+        self.arrange()?;
+        if !old_has_browser && new_has_browser {
+            self.send_browser_pip_toggle(mi, None, false)?;
+        }
+        Ok(())
     }
 
     fn tag(&mut self, ui: u32) -> Result {
@@ -11839,10 +12215,21 @@ impl Wm {
             let _ = self.set_client_desktop(win, tags);
         }
         let new_has_browser = self.monitor_has_visible_browser(mi, self.tags_of(mi));
-        crate::rwm_bridge::send_workspace_browser_transition(old_has_browser, new_has_browser);
+        yt_log!(
+            "[rwm][yt] tag monitor={mi} tags={:#x} old_has_browser={old_has_browser} \
+             new_has_browser={new_has_browser}",
+            self.tags_of(mi)
+        );
+        if old_has_browser && !new_has_browser {
+            self.send_browser_pip_toggle(mi, Some(sel), true)?;
+        }
         // Reveal on the source workspace (window left) and current context.
         self.dock_reveal(mi);
-        self.arrange()
+        self.arrange()?;
+        if !old_has_browser && new_has_browser {
+            self.send_browser_pip_toggle(mi, Some(sel), false)?;
+        }
+        Ok(())
     }
 
     fn toggletag(&mut self, ui: u32) -> Result {
@@ -11860,13 +12247,23 @@ impl Wm {
                 changed = Some((c.win, newtags));
             }
         }
+        let new_has_browser = self.monitor_has_visible_browser(mi, self.tags_of(mi));
+        yt_log!(
+            "[rwm][yt] toggletag monitor={mi} tags={:#x} old_has_browser={old_has_browser} \
+             new_has_browser={new_has_browser}",
+            self.tags_of(mi)
+        );
+        if old_has_browser && !new_has_browser {
+            self.send_browser_pip_toggle(mi, Some(sel), true)?;
+        }
         if let Some((win, tags)) = changed {
             let _ = self.set_client_desktop(win, tags);
             self.dock_reveal(self.selmon);
             self.arrange()?;
         }
-        let new_has_browser = self.monitor_has_visible_browser(mi, self.tags_of(mi));
-        crate::rwm_bridge::send_workspace_browser_transition(old_has_browser, new_has_browser);
+        if !old_has_browser && new_has_browser {
+            self.send_browser_pip_toggle(mi, Some(sel), false)?;
+        }
         Ok(())
     }
 

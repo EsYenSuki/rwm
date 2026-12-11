@@ -10,6 +10,32 @@ use serde::Deserialize;
 
 use crate::mpris::Snapshot;
 
+/// Shortcut/bridge diagnostics go to stderr and to a small append-only file so
+/// they are still available when rwm is launched by a session manager.
+pub fn write_yt_log(args: std::fmt::Arguments<'_>) {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| format!("{}.{:03}", d.as_secs(), d.subsec_millis()))
+        .unwrap_or_else(|_| "?".to_string());
+    eprintln!("[{stamp}] {args}");
+    let path = std::env::var_os("RWM_YT_LOG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/rwm-yt.log"));
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "[{stamp}] {args}");
+    }
+}
+
+macro_rules! yt_log {
+    ($($arg:tt)*) => {
+        write_yt_log(format_args!($($arg)*))
+    };
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 struct Msg {
     #[serde(default)]
@@ -34,11 +60,14 @@ struct Msg {
     tab_id: i64,
     #[serde(default)]
     window_id: i64,
+    #[serde(default)]
+    active: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct YoutubeState {
     pub present: bool,
+    pub active: bool,
     pub playing: bool,
     pub position: f64,
     pub duration: f64,
@@ -66,8 +95,8 @@ pub fn start_monitor() -> Receiver<YoutubeState> {
         .name("rwm-bridge".into())
         .spawn(move || loop {
             match connect_and_run(&state_tx, &cmd_rx) {
-                Ok(()) => {}
-                Err(_) => {}
+                Ok(()) => yt_log!("[rwm][yt] bridge disconnected"),
+                Err(err) => yt_log!("[rwm][yt] bridge unavailable: {err}"),
             }
             // Signal absent on disconnect so rwm can fall back to native mpris.
             let _ = state_tx.send(YoutubeState::default());
@@ -83,7 +112,8 @@ fn connect_and_run(
     cmd_rx: &Receiver<serde_json::Value>,
 ) -> std::io::Result<()> {
     let path = socket_path();
-    let stream = UnixStream::connect(path)?;
+    let stream = UnixStream::connect(&path)?;
+    yt_log!("[rwm][yt] bridge connected: {}", path.display());
     stream.set_read_timeout(Some(Duration::from_millis(200)))?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
@@ -118,6 +148,7 @@ fn connect_and_run(
                     if msg.r#type == "youtube_state" {
                         let st = YoutubeState {
                             present: msg.present,
+                            active: msg.active,
                             playing: msg.playing,
                             position: msg.position.max(0.0),
                             duration: msg.duration.max(0.0),
@@ -147,52 +178,6 @@ pub fn send_set_volume(volume: f32) {
             "type": "set_volume",
             "volume": volume.clamp(0.0, 1.0)
         }));
-    }
-}
-
-pub fn send_workspace_switched(has_youtube_browser: bool) {
-    if let Some(tx) = CMD_TX.get() {
-        let _ = tx.send(serde_json::json!({
-            "type": "workspace_switched",
-            "has_youtube_browser": has_youtube_browser
-        }));
-    }
-}
-
-pub fn send_workspace_switch(action: &str) {
-    eprintln!("[rwm_bridge] send_workspace_switch: {}", action);
-    if let Some(tx) = CMD_TX.get() {
-        let _ = tx.send(serde_json::json!({
-            "type": "workspace_switch",
-            "action": action
-        }));
-    }
-}
-
-/// Send PiP helper-tab transitions for a workspace edge:
-/// - browser workspace (selected monitor) -> non-browser workspace: send `out`
-/// - non-browser workspace -> browser workspace: send `in`
-/// - non-browser -> non-browser: nothing
-/// - browser -> browser: nothing
-pub fn send_workspace_browser_transition(old_has_browser: bool, new_has_browser: bool) {
-    eprintln!(
-        "[rwm_bridge] workspace transition old_has_browser={} new_has_browser={}",
-        old_has_browser, new_has_browser
-    );
-
-    // The workspace edge is the source of truth. Do not keep a second global
-    // state flag here: it can become stale after a missed/disconnected bridge
-    // command and suppress the next legitimate transition.
-    if old_has_browser && !new_has_browser {
-        send_workspace_switch("out");
-        return;
-    }
-
-    // Entering a browser workspace closes the helper tab. This is deliberately
-    // sent on every non-browser -> browser edge; the extension handles it
-    // idempotently even if the helper tab was already gone.
-    if !old_has_browser && new_has_browser {
-        send_workspace_switch("in");
     }
 }
 
