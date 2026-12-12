@@ -986,6 +986,9 @@ pub struct Wm {
     /// Set whenever the dock content or window membership may have changed, so
     /// the main loop schedules a refresh even when the bar itself is idle.
     dock_dirty: bool,
+    /// Last drawing key committed to each dock window. An unchanged dock sends
+    /// no X requests, matching the bar-section caching in `bar_drawn`.
+    dock_drawn: RefCell<HashMap<Window, String>>,
     /// OpenGL glyph renderer for the transparent clock text window, reusing the
     /// same FreeType/HarfBuzz path as Finder and the clipboard. Glyph textures
     /// and shaper results stay cached between animation frames.
@@ -1627,6 +1630,7 @@ impl Wm {
             ),
             dock_placeholder: RefCell::new(None),
             dock_dirty: true,
+            dock_drawn: RefCell::new(HashMap::new()),
             clock_gl,
             clock_drawn: RefCell::new(HashMap::new()),
             visual_id,
@@ -3554,6 +3558,7 @@ impl Wm {
             self.bar_mapped.borrow_mut().remove(&win);
             self.bar_drawn.borrow_mut().remove(&win);
             self.clock_drawn.borrow_mut().remove(&win);
+            self.dock_drawn.borrow_mut().remove(&win);
             self.force_windows.borrow_mut().remove(&win);
             self.geom_cache.borrow_mut().remove(&win);
         }
@@ -4415,6 +4420,7 @@ impl Wm {
         // Force a full bar redraw/reposition after geometry changes.
         self.bar_drawn.borrow_mut().clear();
         self.clock_drawn.borrow_mut().clear();
+        self.dock_drawn.borrow_mut().clear();
         self.geom_cache.borrow_mut().clear();
         self.bar_dirty = true;
         for c in &self.clients {
@@ -8061,6 +8067,7 @@ impl Wm {
         let w = win_w as u32;
         let h = win_h as u32;
         let (_px, py, pw, ph) = panel;
+        let now = Instant::now();
 
         // Running-indicator dots: the active color is the workspace (tag)
         // indicator color; a window that is not mapped on this workspace gets
@@ -8072,18 +8079,55 @@ impl Wm {
         } else {
             (tags.trailing_zeros() as usize).min(crate::bar::TAGS.saturating_sub(1))
         };
-        let fg = crate::bar::scheme_tag(tag_index).fg;
-        let to_u8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let active_color = [to_u8(fg[0]), to_u8(fg[1]), to_u8(fg[2]), 255];
-        let active_dot = crate::dock::indicator_pixels(dot_size, active_color);
-        let idle_dot = crate::dock::indicator_pixels(dot_size, config::DOCK_DOT_IDLE);
-        let icon_bottom = py + ph - config::DOCK_PADDING;
-        let dot_y = icon_bottom + (config::DOCK_PADDING - config::DOCK_DOT_SIZE).max(0) / 2;
 
-        // Pass 1: flat translucent background on the ARGB bg window. The bg
-        // window is only `bg_h` tall and bottom aligned, so this pass renders
-        // into a `bg_h`-sized drawable and the whole thing is the
-        // quarter-opaque black fill. No rounded corners, no border.
+        // Build cache key for the icons window. The key captures all visual state
+        // so unchanged docks skip the full repaint.
+        let mut key = String::with_capacity(256);
+        let _ = write!(&mut key, "win:{w}:{h}:{pw}:{ph}:{tag_index}");
+        for item in &items {
+            let icon_id = item.icon.as_ref().map_or(0, |i| i.id);
+            let _ = write!(
+                &mut key,
+                "|i:{:?}:{:.1}:{:.1}:{}:{}:{}",
+                item.kind, item.x, item.size, item.running, item.hidden, icon_id
+            );
+        }
+        if let Some(p) = press {
+            let _ = write!(&mut key, "|press:{:?}:{:.3}", p.kind, p.scale(now));
+        }
+        if let Some(l) = loading {
+            let _ = write!(&mut key, "|load:{}:{:.0}", l.idx, l.offset(now));
+        }
+        for e in &enter {
+            let _ = write!(
+                &mut key,
+                "|enter:{:?}:{:.0}",
+                e.kind,
+                e.offset(now, config::DOCK_ICON_SIZE + 2 * config::DOCK_PADDING)
+            );
+        }
+        for e in &exit {
+            if !e.finished(now) {
+                let _ = write!(
+                    &mut key,
+                    "|exit:{:?}:{:.1}:{:.1}:{:.0}",
+                    e.item.kind,
+                    e.center_offset,
+                    e.alpha(now),
+                    e.offset(now)
+                );
+            }
+        }
+
+        // Check if icons window needs redraw. Background is cheap (solid fill)
+        // so always draw it; icons are the expensive path.
+        let forced = self.force_windows.borrow().contains(&icons);
+        let icons_changed = self.dock_drawn.borrow().get(&icons).map(String::as_str) != Some(&key);
+        if !forced && !icons_changed {
+            return Ok(());
+        }
+
+        // Background pass: flat translucent fill on the ARGB bg window.
         let bg_w = pw.max(1) as u32;
         let bg_h = ph.max(1) as u32;
         self.dock_drw.resize(bg_w, bg_h);
@@ -8099,67 +8143,61 @@ impl Wm {
             self.dock_drw.map(bg as x11::xlib::Window, bg_w, bg_h);
         }
 
-        // Pass 2: icons only on the transparent icon window (full height).
-        // Icons sit at the bottom of the background with DOCK_PADDING below
-        // them, and grow upward, so a magnified icon extends above the shorter
-        // background.
+        // Icons pass: transparent window, draws only icons and indicators.
         self.dock_drw.resize(w, h);
         self.dock_drw.clear();
-        let now = Instant::now();
-        // Icons whose slot just left the row fall out of the dock. They keep
-        // their on-screen centre while the pill shrinks around them, then drop
-        // and fade before the source picture is released. Drawn before the
-        // remaining icons so the sliding neighbours pass over them.
-        for exit in &exit {
-            if exit.finished(now) {
+
+        // Compute indicator colors once.
+        let fg = crate::bar::scheme_tag(tag_index).fg;
+        let to_u8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let active_color = [to_u8(fg[0]), to_u8(fg[1]), to_u8(fg[2]), 255];
+        let active_dot = crate::dock::indicator_pixels(dot_size, active_color);
+        let idle_dot = crate::dock::indicator_pixels(dot_size, config::DOCK_DOT_IDLE);
+        let icon_bottom = py + ph - config::DOCK_PADDING;
+        let dot_y = icon_bottom + (config::DOCK_PADDING - config::DOCK_DOT_SIZE).max(0) / 2;
+
+        // Draw exiting icons first (they fall behind the sliding row).
+        for e in &exit {
+            if e.finished(now) {
                 continue;
             }
-            let Some(icon) = exit.item.icon.as_ref() else {
+            let Some(icon) = e.item.icon.as_ref() else {
                 continue;
             };
-            let alpha = exit.alpha(now).clamp(0.0, 1.0);
+            let alpha = e.alpha(now).clamp(0.0, 1.0);
             if alpha <= 0.001 {
                 continue;
             }
-            let draw_size = exit.item.size.max(1.0);
+            let draw_size = e.item.size.max(1.0);
             let iw = draw_size.round().max(1.0) as u32;
             let ih = (draw_size.round() as i32).max(1).min(win_h);
-            // Keep the falling icon inside the shrinking window; otherwise an
-            // icon leaving a row that is closing from the end would be clipped
-            // by the moving window edge before it finishes dropping.
             let max_left = win_w.saturating_sub(iw as i32);
-            let left = (win_w as f32 / 2.0 + exit.center_offset - draw_size / 2.0)
+            let left = (win_w as f32 / 2.0 + e.center_offset - draw_size / 2.0)
                 .round()
                 .max(0.0)
                 .min(max_left as f32) as i32;
-            let iy = icon_bottom - ih + exit.offset(now).round() as i32;
+            let iy = icon_bottom - ih + e.offset(now).round() as i32;
             if iy >= win_h as i32 || iy + ih <= 0 || left >= win_w || left + iw as i32 <= 0 {
                 continue;
             }
-            let Some(source) =
-                self.dock_drw
-                    .dock_icon_picture(icon.id, &icon.pixels, icon.width, icon.height)
-            else {
+            let Some(source) = self.dock_drw.dock_icon_picture(
+                icon.id,
+                &icon.pixels,
+                icon.width,
+                icon.height,
+            ) else {
                 continue;
             };
             self.dock_drw.draw_dock_icon(
-                source,
-                icon.width,
-                icon.height,
-                left,
-                iy,
-                iw,
-                ih as u32,
-                alpha,
+                source, icon.width, icon.height, left, iy, iw, ih as u32, alpha,
             );
         }
+
+        // Draw normal items.
         for item in items {
             let Some(icon) = item.icon.as_ref() else {
                 continue;
             };
-            // Pressed icons shrink around their horizontal centre while their
-            // bottom stays anchored, and fade until release. Both are driven by
-            // the animated press scale.
             let scale = match press {
                 Some(p) if p.kind == item.kind => p.scale(now),
                 _ => 1.0,
@@ -8178,15 +8216,12 @@ impl Wm {
             let right = (left as f32 + draw_size).round() as i32;
             let iw = (right - left).max(1);
             let ih = (draw_size.round() as i32).max(1).min(win_h);
-            // Launching pinned apps bounce up and down until their window
-            // appears. Negative offsets move the icon upward.
             let bounce = match loading {
-                Some(launch) if item.kind == crate::dock::ItemKind::Pinned(launch.idx) => {
-                    launch.offset(now).round() as i32
+                Some(l) if item.kind == crate::dock::ItemKind::Pinned(l.idx) => {
+                    l.offset(now).round() as i32
                 }
                 _ => 0,
             };
-            // Newly appeared icons rise in from below the dock background.
             let enter_off = enter
                 .iter()
                 .find(|e| e.kind == item.kind)
@@ -8195,44 +8230,37 @@ impl Wm {
                         .round() as i32
                 })
                 .unwrap_or(0);
-            // Bottom-anchored: the icon grows upward from the background's
-            // bottom edge.
             let iy = icon_bottom - ih + bounce + enter_off;
-            let Some(source) =
-                self.dock_drw
-                    .dock_icon_picture(icon.id, &icon.pixels, icon.width, icon.height)
-            else {
+            let Some(source) = self.dock_drw.dock_icon_picture(
+                icon.id,
+                &icon.pixels,
+                icon.width,
+                icon.height,
+            ) else {
                 continue;
             };
             self.dock_drw.draw_dock_icon(
-                source,
-                icon.width,
-                icon.height,
-                left,
-                iy,
-                iw as u32,
-                ih as u32,
-                fade,
+                source, icon.width, icon.height, left, iy, iw as u32, ih as u32, fade,
             );
 
-            // Running indicator: a dot under the icon, scoped to this
-            // workspace. A mapped window here gets the workspace color; a
-            // hidden (unmapped) one gets the idle grey. Pinned launchers for
-            // apps that are not open on this workspace have no dot.
             if item.running {
                 let dot = if item.hidden { &idle_dot } else { &active_dot };
                 let cx = item.x + item.size / 2.0;
                 let dot_x = (cx - dot_size as f32 / 2.0).round() as i32;
-                self.dock_drw
-                    .composite_argb(dot, dot_size, dot_size, dot_x, dot_y);
+                self.dock_drw.composite_argb(dot, dot_size, dot_size, dot_x, dot_y);
             }
         }
+
         if self.dock_argb {
             self.dock_drw
                 .map_argb(icons as x11::xlib::Window, self.finder_argb_visual_ptr, w, h);
         } else {
             self.dock_drw.map(icons as x11::xlib::Window, w, h);
         }
+
+        // Record what was drawn and clear the force flag if set.
+        self.dock_drawn.borrow_mut().insert(icons, key);
+        self.force_windows.borrow_mut().remove(&icons);
         Ok(())
     }
 
@@ -10176,6 +10204,7 @@ impl Wm {
                     }) {
                         self.monitors[mi].dock.dirty = true;
                         self.dock_dirty = true;
+                        self.force_windows.borrow_mut().insert(e.window);
                     }
                 }
             }
