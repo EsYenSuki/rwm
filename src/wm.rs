@@ -2136,6 +2136,37 @@ impl Wm {
         Ok(())
     }
 
+    /// Keep Escape from reaching the browser's built-in PiP close handler.
+    /// The WM intentionally consumes the key without taking any action.
+    fn grab_pip_escape(&self, win: Window) -> Result {
+        if !self
+            .client_index_of(win)
+            .is_some_and(|idx| self.clients[idx].pip_wallpaper)
+        {
+            return Ok(());
+        }
+        for kc in self.min_keycode..=self.max_keycode {
+            if self
+                .keysyms
+                .get((kc - self.min_keycode) as usize)
+                .copied()
+                == Some(XK_Escape)
+            {
+                for extra in [0, LOCK_MASK, MOD2_MASK, LOCK_MASK | MOD2_MASK] {
+                    self.conn.grab_key(
+                        false,
+                        win,
+                        ModMask::from(extra),
+                        kc,
+                        GrabMode::ASYNC,
+                        GrabMode::ASYNC,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn resize_cursor(&self, edges: Option<(bool, bool, bool, bool)>) -> u32 {
         let rc = self.resize_cursors;
         match edges {
@@ -2179,7 +2210,7 @@ impl Wm {
     fn stack_order(&self, mi: usize) -> Vec<Window> {
         self.clients
             .iter()
-            .filter(|c| c.mon == mi && self.is_visible(c))
+            .filter(|c| c.mon == mi && !c.pip_wallpaper && self.is_visible(c))
             .map(|c| c.win)
             .collect()
     }
@@ -2207,19 +2238,17 @@ impl Wm {
 
     /// Whether `win` may be mapped while `fs_owner` owns its monitor. Every
     /// fullscreen client stays mapped (they form a stack, newest on top).
-    /// Floating overlays spawned after fullscreen also stay mapped, but
-    /// floating windows that were visible when fullscreen was entered are
-    /// hidden (`fs_hidden`) until Alt+Tab brings them back. Tiled windows
-    /// always stay hidden behind the stack.
+    /// All other clients, including floating overlays and PiP wallpaper, stay
+    /// unmapped until fullscreen ends.
     fn map_allowed(
         win: Window,
-        floating: bool,
+        _floating: bool,
         fullscreen: bool,
-        fs_hidden: bool,
+        _fs_hidden: bool,
         fs_owner: Option<Window>,
     ) -> bool {
         fs_owner.is_none_or(|owner| {
-            owner == win || fullscreen || (floating && !fs_hidden)
+            owner == win || fullscreen
         })
     }
 
@@ -4399,7 +4428,9 @@ impl Wm {
         let keep = self.monitors[mi].sel.is_some_and(|w| {
             self.clients
                 .iter()
-                .any(|c| c.win == w && c.mon == mi && self.is_visible(c))
+                .any(|c| {
+                    c.win == w && c.mon == mi && !c.pip_wallpaper && self.is_visible(c)
+                })
         });
         if !keep {
             self.monitors[mi].sel = self.stack_order(mi).first().copied();
@@ -4629,6 +4660,10 @@ impl Wm {
     /// dwm's `focus()`: gives the selected window of the selected monitor the
     /// focus border colour and every other window the normal one.
     fn focus(&mut self) -> Result {
+        // PiP is a visible wallpaper client, not an interactive WM client.
+        // Normalize stale selection here as well as in arrange(), since focus
+        // can be called directly after a client or workspace event.
+        self.ensure_sel(self.selmon);
         let sel = self.monitors[self.selmon].sel;
         // Only the window that loses the selection and the one that gains it
         // need a new border. Sending one request per client made every
@@ -5059,7 +5094,7 @@ impl Wm {
             .iter()
             .enumerate()
             .rev()
-            .filter(|(_, c)| c.floating && self.is_visible(c))
+            .filter(|(_, c)| c.floating && !fs_on(c.mon) && self.is_visible(c))
             .map(|(i, c)| (i, c.geom))
             .collect();
         for (idx, geom) in floating {
@@ -5078,8 +5113,9 @@ impl Wm {
             boxes.push((c.win, c.geom, false));
         }
 
-        // On a fullscreen monitor every fullscreen client and every floating
-        // window is mapped; tiled windows stay hidden behind the stack.
+        // On a fullscreen monitor only fullscreen clients are mapped. PiP,
+        // floating overlays, and tiled windows all stay hidden behind the
+        // fullscreen stack until fullscreen ends.
         // `view()` changes the tag set before `arrange()` runs, so windows from
         // the tag we just switched away from are no longer "visible" here and
         // must not be left mapped on top of the fullscreen stack.
@@ -5087,7 +5123,8 @@ impl Wm {
             let owner = fullscreen
                 .get(c.mon)
                 .and_then(|stack| stack.first().map(|(_, w)| *w));
-            self.is_visible(c) && Self::map_allowed(c.win, c.floating, c.fullscreen, c.fs_hidden, owner)
+            self.is_visible(c)
+                && Self::map_allowed(c.win, c.floating, c.fullscreen, c.fs_hidden, owner)
         };
         // Map the newly visible windows before unmapping the old ones, so a
         // workspace switch never leaves an empty frame in between.
@@ -5165,7 +5202,7 @@ impl Wm {
         let mut mapped = self.mapped_zones.borrow_mut();
         if self
             .client_index_of(win)
-            .is_some_and(|idx| self.clients[idx].fullscreen)
+            .is_some_and(|idx| self.clients[idx].fullscreen || self.clients[idx].pip_wallpaper)
         {
             for zone in zones {
                 if mapped.remove(&zone) {
@@ -5532,7 +5569,7 @@ impl Wm {
         let hidden_by_fullscreen = self.monitor_fullscreen(mi)
             && !(should_float || is_dock_or_desktop || is_pip_wallpaper)
             && !initial_fullscreen;
-        if !hidden_by_fullscreen {
+        if !hidden_by_fullscreen && !is_pip_wallpaper {
             self.selmon = mi;
             self.monitors[mi].sel = Some(win);
         }
@@ -5555,6 +5592,7 @@ impl Wm {
         self.conn
             .change_window_attributes(win, &ChangeWindowAttributesAux::new().event_mask(mask))?;
         self.grab_buttons(win)?;
+        self.grab_pip_escape(win)?;
         // Some clients set _NET_WM_STATE_FULLSCREEN on the window before
         // mapping instead of sending a _NET_WM_STATE message. Honor that
         // initial state so they do not need a manual keybind toggle.
@@ -6277,7 +6315,9 @@ impl Wm {
             self.clients
                 .iter()
                 .find(|c| c.win == w)
-                .is_some_and(|c| c.geom.w >= mon.rect.w && c.geom.h >= mon.rect.h)
+                .is_some_and(|c| {
+                    !c.pip_wallpaper && c.geom.w >= mon.rect.w && c.geom.h >= mon.rect.h
+                })
         });
         if fullscreen {
             return Ok(());
@@ -6548,7 +6588,9 @@ impl Wm {
             self.clients
                 .iter()
                 .find(|c| c.win == w)
-                .is_some_and(|c| c.geom.w >= mon.rect.w && c.geom.h >= mon.rect.h)
+                .is_some_and(|c| {
+                    !c.pip_wallpaper && c.geom.w >= mon.rect.w && c.geom.h >= mon.rect.h
+                })
         });
         if fullscreen {
             return Ok(());
@@ -7267,11 +7309,6 @@ impl Wm {
             std::thread::sleep(Duration::from_millis(40));
             restore_focus = Some((mon, prev_sel));
         }
-        // On the open edge the workspace transition is about to move focus to
-        // the new workspace anyway. Leaving it on the browser also gives the
-        // browser time to start PiP before its old workspace is unmapped;
-        // restoring the previous window immediately can cancel the open.
-
         // The workspace switch is invoked with Super/Alt (and possibly the
         // number key) still held, and that passive key grab is still active.
         // An active keyboard grab routes every key event to rwm, so the fake
@@ -7379,7 +7416,9 @@ impl Wm {
         if let Some((mon, prev_sel)) = restore_focus {
             // On a close, focus went to the browser on purpose. Returning it
             // to the PiP overlay would only hand focus to a window that is
-            // being destroyed by the chord.
+            // being destroyed by the chord. On an open the workspace
+            // transition moves focus anyway, and leaving it on the browser
+            // gives Zen time to start PiP before the old workspace unmaps.
             if !open && !focused_pip {
                 self.selmon = mon;
                 self.monitors[mon].sel = prev_sel;
@@ -9083,6 +9122,16 @@ impl Wm {
             }
             _ => {}
         }
+        // PiP's Escape grab is intentionally a no-op: do not let the key
+        // reach the browser, where its default behavior closes the overlay.
+        if let Event::KeyPress(e) = &event
+            && self.event_keysym(e) == XK_Escape
+            && self
+                .client_index_of(e.event)
+                .is_some_and(|idx| self.clients[idx].pip_wallpaper)
+        {
+            return Ok(());
+        }
         // While the finder is modal it owns keyboard and button input before
         // any of the ordinary WM bindings, as in dwm's buttonpress/keypress.
         if self.finder.is_active() {
@@ -9277,11 +9326,26 @@ impl Wm {
                     // iconified flag first, though: a client restoring from the
                     // tray withdrew itself, so without this arrange() would
                     // unmap it again on the same pass.
-                    self.set_hidden(e.window, false)?;
-                    // apply_layout() sets the real map state when it maps the
-                    // window; if the client belongs to another tag it stays
-                    // unmapped and must not be counted as mapped here.
-                    self.arrange()?;
+                    //
+                    // If the client is not iconified but its monitor is in
+                    // fullscreen and it is not a fullscreen client, the layout
+                    // unmapped it. A browser that detects the unmap (PiP in
+                    // particular) and tries to remap would otherwise cause a
+                    // map/unmap feedback loop with arrange().
+                    let skip = self.client_index_of(e.window).is_some_and(|idx| {
+                        !self.clients[idx].hidden
+                            && !self.clients[idx].fullscreen
+                            && !self
+                                .fullscreen_windows(self.clients[idx].mon)
+                                .is_empty()
+                    });
+                    if !skip {
+                        self.set_hidden(e.window, false)?;
+                        // apply_layout() sets the real map state when it maps the
+                        // window; if the client belongs to another tag it stays
+                        // unmapped and must not be counted as mapped here.
+                        self.arrange()?;
+                    }
                 }
                 self.bar_dirty = true;
             }
@@ -9343,7 +9407,15 @@ impl Wm {
                 // They can raise themselves without asking the WM, so use the
                 // notification to put the bar back on top. Our own windows and
                 // clients are stacked by the layout paths above.
-                if !self.is_our_window(e.window) {
+                // Managed clients are configured and restacked by the layout
+                // paths above. In particular, PiP wallpaper is deliberately
+                // restacked below ordinary clients; reacting to its own
+                // ConfigureNotify by rebuilding the bar layer would restack
+                // the dock trigger relative to PiP again and create a
+                // ConfigureNotify feedback loop during fullscreen changes.
+                // Only unmanaged root children can have raised themselves
+                // without going through the WM's layout code.
+                if !self.is_our_window(e.window) && !self.is_managed(e.window) {
                     self.raise_bars()?;
                     self.conn.flush()?;
                 }
@@ -9395,6 +9467,13 @@ impl Wm {
                     .find_map(|(i, c)| (c.win == e.window).then_some((i, c.mon, c.floating)))
                 {
                     if floating {
+                        if self.clients[idx].pip_wallpaper {
+                            // PiP-as-wallpaper owns the whole monitor. Ignore
+                            // browser requests to move or resize it and
+                            // reassert the WM-controlled geometry instead.
+                            self.place_floating_inner(e.window, false)?;
+                            return Ok(());
+                        }
                         // C's configurerequest(): accept geometry changes for a
                         // floating client, then place only that client.
                         let geom = self.clients[idx].geom;
@@ -9605,7 +9684,9 @@ impl Wm {
                 let found = self
                     .clients
                     .iter()
-                    .find(|c| c.win == e.event && self.is_visible(c))
+                    .find(|c| {
+                        c.win == e.event && !c.pip_wallpaper && self.is_visible(c)
+                    })
                     .map(|c| (c.win, c.mon));
                 if let Some((win, mon)) = found {
                     if self.keep_selection_entering_fullscreen(win, mon) {
@@ -9696,6 +9777,14 @@ impl Wm {
                     Some((c.win, Some(tree::ZONE_EDGES[zone])))
                 });
                 if let Some((win, zone)) = owner {
+                    if self
+                        .client_index_of(win)
+                        .is_some_and(|idx| self.clients[idx].pip_wallpaper)
+                    {
+                        // PiP is fixed wallpaper: clicks, including double
+                        // clicks, must never enter the floating/tiled paths.
+                        return Ok(());
+                    }
                     match (state, e.detail, zone) {
                         (0, 1, Some(edges)) => return self.resizemouse(win, at, Some(edges)),
                         (MOD_4, 1, _) => return self.movemouse(win, at),
@@ -9908,6 +9997,50 @@ impl Wm {
                     || e.atom == self.atoms.net_wm_state =>
             {
                 if let Some(idx) = self.client_index_of(e.window) {
+                    if self.clients[idx].pip_wallpaper {
+                        // PiP is WM-owned wallpaper. Browsers may rewrite
+                        // _NET_WM_STATE while handling a double click (for
+                        // example ABOVE or MAXIMIZED); never let that change
+                        // its fixed stacking or floating policy. Do not
+                        // rewrite an already-correct property: X11 emits a
+                        // PropertyNotify for our own write too, so an
+                        // unconditional sync here creates a busy feedback
+                        // loop between rwm and Xorg.
+                        //
+                        // _NET_WM_STATE_HIDDEN is legitimate when rwm keeps
+                        // PiP unmapped (fullscreen, tag switch). Allow it;
+                        // only flag foreign atoms that would change PiP's
+                        // fixed wallpaper role.
+                        let state = self.read_net_wm_state(e.window);
+                        let required = [
+                            self.atoms.net_wm_state_below,
+                            self.atoms.net_wm_state_sticky,
+                            self.atoms.net_wm_state_skip_taskbar,
+                            self.atoms.net_wm_state_skip_pager,
+                        ];
+                        let forbidden = [
+                            self.atoms.net_wm_state_fullscreen,
+                            self.atoms.net_wm_state_above,
+                            self.atoms.net_wm_state_maximized_horz,
+                            self.atoms.net_wm_state_maximized_vert,
+                            self.atoms.net_wm_state_modal,
+                            self.atoms.net_wm_state_demands_attention,
+                        ];
+                        let has_all_required = required.iter().all(|&a| state.contains(&a));
+                        let has_forbidden = forbidden.iter().any(|&a| state.contains(&a));
+                        let state_is_clean = has_all_required && !has_forbidden;
+                        if !state_is_clean {
+                            self.clients[idx].above = false;
+                            self.clients[idx].below = true;
+                            self.clients[idx].fullscreen = false;
+                            self.clients[idx].maximized_horz = false;
+                            self.clients[idx].maximized_vert = false;
+                            self.clients[idx].is_modal = false;
+                            let _ = self.sync_client_wm_state(&self.clients[idx]);
+                            self.arrange()?;
+                        }
+                        return Ok(());
+                    }
                     let win = e.window;
                     // Honor fullscreen requested by writing _NET_WM_STATE
                     // directly, without a _NET_WM_STATE ClientMessage.
@@ -10145,6 +10278,44 @@ impl Wm {
             let atom2 = data[2];
             let win = e.window;
             if self.is_managed(win) {
+                if self
+                    .client_index_of(win)
+                    .is_some_and(|idx| self.clients[idx].pip_wallpaper)
+                {
+                    // Do not honor browser attempts to make wallpaper PiP
+                    // ABOVE, fullscreen, maximized, or otherwise tiled.
+                    if let Some(idx) = self.client_index_of(win) {
+                        let state = self.read_net_wm_state(win);
+                        let required = [
+                            self.atoms.net_wm_state_below,
+                            self.atoms.net_wm_state_sticky,
+                            self.atoms.net_wm_state_skip_taskbar,
+                            self.atoms.net_wm_state_skip_pager,
+                        ];
+                        let forbidden = [
+                            self.atoms.net_wm_state_fullscreen,
+                            self.atoms.net_wm_state_above,
+                            self.atoms.net_wm_state_maximized_horz,
+                            self.atoms.net_wm_state_maximized_vert,
+                            self.atoms.net_wm_state_modal,
+                            self.atoms.net_wm_state_demands_attention,
+                        ];
+                        let has_all_required = required.iter().all(|&a| state.contains(&a));
+                        let has_forbidden = forbidden.iter().any(|&a| state.contains(&a));
+                        let state_is_clean = has_all_required && !has_forbidden;
+                        if !state_is_clean {
+                            self.clients[idx].above = false;
+                            self.clients[idx].below = true;
+                            self.clients[idx].fullscreen = false;
+                            self.clients[idx].maximized_horz = false;
+                            self.clients[idx].maximized_vert = false;
+                            self.clients[idx].is_modal = false;
+                            let _ = self.sync_client_wm_state(&self.clients[idx]);
+                            self.arrange()?;
+                        }
+                    }
+                    return Ok(());
+                }
                 let mut changed = false;
                 for atom in [atom1, atom2] {
                     if atom == 0 {
@@ -11545,7 +11716,7 @@ impl Wm {
         };
         // A fullscreen window owns the whole monitor; dragging it would break
         // that, so ignore Super+drag until it leaves fullscreen.
-        if client.fullscreen {
+        if client.fullscreen || client.pip_wallpaper {
             return Ok(());
         }
         let (mi, floating) = (client.mon, client.floating);
@@ -11651,7 +11822,7 @@ impl Wm {
         else {
             return Ok(());
         };
-        if client.fullscreen {
+        if client.fullscreen || client.pip_wallpaper {
             return Ok(());
         }
         let (mi, floating) = (client.mon, client.floating);
@@ -11726,7 +11897,7 @@ impl Wm {
         let Some(idx) = self.client_index_of(win) else {
             return Ok(());
         };
-        if self.clients[idx].fullscreen {
+        if self.clients[idx].fullscreen || self.clients[idx].pip_wallpaper {
             return Ok(());
         }
         let floating = self.clients[idx].floating;
@@ -11764,7 +11935,7 @@ impl Wm {
         let Some(idx) = self.client_index_of(win) else {
             return Ok(());
         };
-        if self.clients[idx].fullscreen {
+        if self.clients[idx].fullscreen || self.clients[idx].pip_wallpaper {
             return Ok(());
         }
         if self.clients[idx].floating {
@@ -11934,6 +12105,11 @@ impl Wm {
     /// example when a client publishes `_NET_WM_WINDOW_TYPE` or fixed size
     /// hints only after mapping. Returns true if its state changed.
     fn set_client_floating(&mut self, idx: usize, float: bool) -> bool {
+        if self.clients[idx].pip_wallpaper {
+            // PiP is always a floating wallpaper client. Late size-hint or
+            // window-type changes must not move it into the tiling tree.
+            return false;
+        }
         if !should_apply_float_policy(
             self.clients[idx].float_override,
             float,
@@ -11988,6 +12164,14 @@ impl Wm {
         };
         if fullscreen {
             return Ok(()); // don't toggle floating while fullscreen
+        }
+        if self
+            .clients
+            .iter()
+            .find(|c| c.win == sel)
+            .is_some_and(|c| c.pip_wallpaper)
+        {
+            return Ok(()); // PiP is a fixed-size, fixed-position wallpaper
         }
         let stack_seq = self.next_stack_seq();
         if floating {
@@ -12414,7 +12598,12 @@ impl Wm {
         let order: Vec<Window> = if has_fullscreen {
             self.clients
                 .iter()
-                .filter(|c| c.mon == mi && self.is_visible(c) && (c.fullscreen || c.floating))
+                .filter(|c| {
+                    c.mon == mi
+                        && !c.pip_wallpaper
+                        && self.is_visible(c)
+                        && (c.fullscreen || c.floating)
+                })
                 .map(|c| c.win)
                 .collect()
         } else {
@@ -13096,21 +13285,19 @@ mod tests {
     }
 
     #[test]
-    fn map_allowed_keeps_every_fullscreen_window_and_floating_overlays() {
+    fn map_allowed_shows_only_fullscreen_windows() {
         // No fullscreen client: every visible window may map.
         assert!(Wm::map_allowed(1, false, false, false, None));
         assert!(Wm::map_allowed(2, true, false, false, None));
         // With a fullscreen stack, all fullscreen clients stay mapped (the
-        // newest one is the owner), plus floating overlays. Tiled windows do not.
+        // newest one is the owner). Tiled and floating windows do not.
         assert!(Wm::map_allowed(1, false, true, false, Some(1)));
         assert!(Wm::map_allowed(2, false, true, false, Some(1)));
-        assert!(Wm::map_allowed(2, true, false, false, Some(1)));
+        assert!(!Wm::map_allowed(2, true, false, false, Some(1)));
         assert!(!Wm::map_allowed(2, false, false, false, Some(1)));
-        // A floating window hidden by fullscreen (fs_hidden) stays unmapped
-        // until Alt+Tab brings it back.
+        // fs_hidden no longer changes fullscreen isolation: every non-fullscreen
+        // window stays unmapped until fullscreen ends.
         assert!(!Wm::map_allowed(2, true, false, true, Some(1)));
-        // Once Alt+Tab clears fs_hidden, it maps normally again.
-        assert!(Wm::map_allowed(2, true, false, false, Some(1)));
     }
 
     #[test]
