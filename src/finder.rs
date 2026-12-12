@@ -928,7 +928,15 @@ impl Finder {
         {
             return result.clone();
         }
-        let result = Self::resolve_icon_path(name, &Self::icon_roots());
+        let roots = Self::icon_roots();
+        let result = Self::resolve_icon_path(name, &roots).or_else(|| {
+            // discord-phoenix.desktop uses the application's reverse-DNS
+            // identifier, but some distro packages only install the shared
+            // Discord theme icon under the short name.
+            (name == "com.discord.libdiscord")
+                .then(|| Self::resolve_icon_path("discord", &roots))
+                .flatten()
+        });
         if let Ok(mut cache) = cache.lock() {
             cache.insert(name.to_string(), result.clone());
         }

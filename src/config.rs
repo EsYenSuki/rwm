@@ -44,7 +44,9 @@ pub const DOCK_APPS: &[DockApp] = &[
         launcher_only_when_closed: false,
     },
     DockApp {
-        desktop: "com.discord.libdiscord.desktop",
+        // Debian's Phoenix package installs this desktop entry under its
+        // executable name. The StartupWMClass remains com.discord.libdiscord.
+        desktop: "discord-phoenix.desktop",
         classes: &[
             "com.discord.libdiscord",
             "discord-phoenix",

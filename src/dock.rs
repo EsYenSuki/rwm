@@ -1519,7 +1519,7 @@ mod tests {
         // The helper lives in wm; here only check the configured aliases.
         let discord = config::DOCK_APPS
             .iter()
-            .find(|a| a.desktop == "com.discord.libdiscord.desktop")
+            .find(|a| a.desktop == "discord-phoenix.desktop")
             .expect("Discord Phoenix is pinned");
         assert!(
             discord
@@ -1551,7 +1551,7 @@ mod tests {
         // Discord hides its launcher once a window is open anywhere.
         let discord = config::DOCK_APPS
             .iter()
-            .find(|a| a.desktop == "com.discord.libdiscord.desktop")
+            .find(|a| a.desktop == "discord-phoenix.desktop")
             .expect("Discord Phoenix is pinned");
         assert!(discord.launcher_only_when_closed);
     }
