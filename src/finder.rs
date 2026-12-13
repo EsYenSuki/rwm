@@ -2031,11 +2031,19 @@ impl Finder {
             return Ok(());
         }
         self.ocr_mode = true;
-        if let Err(err) = self.net.ocr_region(dpy) {
-            self.ocr_mode = false;
-            return Err(err.into());
+        match self.net.ocr_region(dpy) {
+            Ok(true) => Ok(()),
+            // Right click or a zero-size drag: the user changed their mind, so
+            // just clear the pending marker and leave the popup closed.
+            Ok(false) => {
+                self.ocr_mode = false;
+                Ok(())
+            }
+            Err(err) => {
+                self.ocr_mode = false;
+                Err(err.into())
+            }
         }
-        Ok(())
     }
 
     /// Clears the pending-OCR marker when the region grab or capture fails.

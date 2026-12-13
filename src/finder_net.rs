@@ -161,13 +161,19 @@ impl FinderNet {
     /// Selects a screen region with an Xlib pointer grab, captures it, and
     /// starts background OCR. The grab lasts only until mouse release (or a
     /// 30 second safety timeout); OCR itself runs in a worker thread.
-    pub fn ocr_region(&mut self, dpy: *mut xlib::Display) -> Result<(), String> {
+    ///
+    /// Returns `Ok(false)` when the user cancels the selection (right click or
+    /// a zero-size drag) or it times out. Cancelling is an ordinary outcome,
+    /// not a WM error, so the event loop keeps running.
+    pub fn ocr_region(&mut self, dpy: *mut xlib::Display) -> Result<bool, String> {
         self.cancel();
         if dpy.is_null() {
             return Err(OCR_ERROR.to_string());
         }
 
-        let rect = unsafe { select_region(dpy)? };
+        let Some(rect) = (unsafe { select_region(dpy)? }) else {
+            return Ok(false);
+        };
         let png = unsafe { capture_region(dpy, rect)? };
 
         let mut child = Command::new("tesseract")
@@ -225,7 +231,7 @@ impl FinderNet {
             rx,
             thread: Some(thread),
         });
-        Ok(())
+        Ok(true)
     }
 
     /// Takes a completed result if one is available. Never blocks.
@@ -376,20 +382,20 @@ impl Drop for SelectionGuard {
     }
 }
 
-fn next_event(dpy: *mut xlib::Display, deadline: Instant) -> Result<xlib::XEvent, String> {
+fn next_event(dpy: *mut xlib::Display, deadline: Instant) -> Result<Option<xlib::XEvent>, String> {
     loop {
         unsafe {
             if xlib::XPending(dpy) > 0 {
                 let mut event: xlib::XEvent = mem::zeroed();
                 xlib::XNextEvent(dpy, &mut event);
-                return Ok(event);
+                return Ok(Some(event));
             }
 
             let remaining = deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis();
             if remaining == 0 {
-                return Err("OCR selection timed out".to_string());
+                return Ok(None);
             }
             let timeout = remaining.min(i32::MAX as u128) as i32;
             let mut pollfd = libc::pollfd {
@@ -424,7 +430,7 @@ unsafe fn draw_selection_rect(
     }
 }
 
-unsafe fn select_region(dpy: *mut xlib::Display) -> Result<Rect, String> {
+unsafe fn select_region(dpy: *mut xlib::Display) -> Result<Option<Rect>, String> {
     unsafe {
         let root = xlib::XDefaultRootWindow(dpy);
         if root == 0 {
@@ -506,7 +512,15 @@ unsafe fn select_region(dpy: *mut xlib::Display) -> Result<Rect, String> {
         let mut drawn: Option<Rect> = None;
 
         loop {
-            let event = next_event(dpy, deadline)?;
+            let Some(event) = next_event(dpy, deadline)? else {
+                // Timed out mid-drag. Erase any marquee and treat it as a
+                // cancellation, not an error that would stop the WM.
+                if let Some(rect) = drawn.take() {
+                    draw_selection_rect(dpy, root, gc, Some(rect));
+                    xlib::XFlush(dpy);
+                }
+                return Ok(None);
+            };
             match event.get_type() {
                 xlib::ButtonPress => {
                     let (button, x, y) =
@@ -514,7 +528,13 @@ unsafe fn select_region(dpy: *mut xlib::Display) -> Result<Rect, String> {
                     if button == xlib::Button1 && origin.is_none() {
                         origin = Some((x, y));
                     } else if button == xlib::Button3 {
-                        return Err("OCR selection cancelled".to_string());
+                        // Right click aborts the capture. Erase the marquee
+                        // before returning so it does not stay XORed on screen.
+                        if let Some(rect) = drawn.take() {
+                            draw_selection_rect(dpy, root, gc, Some(rect));
+                            xlib::XFlush(dpy);
+                        }
+                        return Ok(None);
                     }
                 }
                 xlib::MotionNotify => {
@@ -556,9 +576,9 @@ unsafe fn select_region(dpy: *mut xlib::Display) -> Result<Rect, String> {
                             drawn = None;
                             drop(_guard);
                             if rect.w < 2 || rect.h < 2 {
-                                return Err("OCR selection cancelled".to_string());
+                                return Ok(None);
                             }
-                            return Ok(rect);
+                            return Ok(Some(rect));
                         }
                     }
                 }
