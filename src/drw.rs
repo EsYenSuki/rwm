@@ -679,15 +679,6 @@ impl Drw {
         }
     }
 
-    /// dwm's `drw_map_alpha` with `fade == 0`. `XCopyArea` requires the source
-    /// and destination to have the same depth, so the 32-bit ARGB center window
-    /// is painted with `XRenderComposite` from the same offscreen picture
-    /// `map()` uses. This is the minimal bridge until the full GL/fade path
-    /// replaces it; it keeps the ordinary clock bar visible on an ARGB window.
-    pub fn map_argb(&self, win: Drawable, visual: *mut Visual, w: u32, h: u32) {
-        self.map_picture(self.picture, win, visual, 0, 0, w, h, 0);
-    }
-
     /// Solid rectangle in the offscreen drawable, used to lay out the Finder
     /// background before its faded picture is composited into the frame.
     pub fn fill_rect(&self, x: i32, y: i32, w: u32, h: u32, rgb: [f32; 4]) {

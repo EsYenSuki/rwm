@@ -1325,28 +1325,6 @@ impl Wm {
         )?
         .check()?;
 
-        // Core ButtonPress is exclusive per window: an icon that selects it for
-        // its own menu stops the event from reaching the WM. XI2 has no such
-        // restriction, so watch button presses on the root and use the pointer
-        // position to detect clicks on the tray without stealing the app's
-        // click. Older servers without XI2 simply lose this one heuristic;
-        // transient_for and window type still identify most menus.
-        if TRAY_MENUS_ABOVE_BAR
-            && conn
-                .xinput_xi_query_version(2, 0)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .is_some()
-        {
-            let _ = conn.xinput_xi_select_events(
-                root,
-                &[xinput::EventMask {
-                    deviceid: 0,
-                    mask: vec![xinput::XIEventMask::BUTTON_PRESS],
-                }],
-            );
-        }
-
         let intern =
             |name: &[u8]| -> Result<u32> { Ok(conn.intern_atom(false, name)?.reply()?.atom) };
         let atoms = Atoms {
@@ -1596,6 +1574,36 @@ impl Wm {
             tray_depth,
             BAR_BACKGROUND_PIXEL,
         )?;
+        // Watch button presses on the *tray* window, not the root. Core
+        // ButtonPress is exclusive per window: an icon that selects it for its
+        // own menu stops the event from reaching the WM. XI2 has no such
+        // restriction, so a press here still tells us the user clicked the
+        // tray without stealing the app's click. Older servers without XI2
+        // simply lose this one heuristic; transient_for and window type still
+        // identify most menus.
+        //
+        // Selecting on the root instead breaks every other bar click on
+        // servers that dedup the two forms across the ancestor chain: yserver
+        // shadow-drops a client's core copy whenever that client also receives
+        // the master XI2 copy higher up, so the bar/dock/notification presses
+        // never arrived. The tray is the only place this heuristic needs
+        // presses, and its window is a sibling of the bar windows, so the
+        // selection cannot shadow their core events.
+        if TRAY_MENUS_ABOVE_BAR
+            && conn
+                .xinput_xi_query_version(2, 0)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some()
+        {
+            let _ = conn.xinput_xi_select_events(
+                tray.window,
+                &[xinput::EventMask {
+                    deviceid: 0,
+                    mask: vec![xinput::XIEventMask::BUTTON_PRESS],
+                }],
+            );
+        }
         let mut wm = Wm {
             conn,
             root,
@@ -8137,8 +8145,16 @@ impl Wm {
             self.dock_drw.composite_argb(&fill, bg_w, bg_h, 0, 0);
         }
         if self.dock_argb {
-            self.dock_drw
-                .map_argb(bg as x11::xlib::Window, self.finder_argb_visual_ptr, bg_w, bg_h);
+            // One Src composite, not map_argb's clear+composite. yserver can
+            // present between the two requests, which makes the panel flash on
+            // every animated frame.
+            self.dock_drw.present_picture(
+                self.dock_drw.picture(),
+                bg as x11::xlib::Window,
+                self.finder_argb_visual_ptr,
+                bg_w,
+                bg_h,
+            );
         } else {
             self.dock_drw.map(bg as x11::xlib::Window, bg_w, bg_h);
         }
@@ -8252,8 +8268,15 @@ impl Wm {
         }
 
         if self.dock_argb {
-            self.dock_drw
-                .map_argb(icons as x11::xlib::Window, self.finder_argb_visual_ptr, w, h);
+            // See the background pass above: a single Src composite keeps the
+            // transparent icon layer from flickering while it animates.
+            self.dock_drw.present_picture(
+                self.dock_drw.picture(),
+                icons as x11::xlib::Window,
+                self.finder_argb_visual_ptr,
+                w,
+                h,
+            );
         } else {
             self.dock_drw.map(icons as x11::xlib::Window, w, h);
         }

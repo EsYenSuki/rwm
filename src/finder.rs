@@ -2986,7 +2986,11 @@ impl Finder {
             }
             xlib::XFlush(dpy);
         }
-        drw.map_picture(self.frame.picture, win, self.frame.visual, 0, 0, w, h, 0);
+        // Replace the window contents in one request. `map_picture` clears the
+        // target first, and a server that presents between the two requests
+        // (yserver) shows the cleared frame for a moment: the whole Finder
+        // background, icons and names visibly flicker on every animated frame.
+        drw.present_picture(self.frame.picture, win, self.frame.visual, w, h);
         unsafe {
             xlib::XUngrabServer(dpy);
             xlib::XFlush(dpy);
