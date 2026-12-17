@@ -8,7 +8,7 @@ use x11::xcursor::XcursorLibraryLoadCursor;
 use x11::xft::XftFont;
 use x11::xlib;
 
-use crate::text::{Fontset, Op};
+use crate::text::{Fontset, TextOps};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
@@ -144,8 +144,8 @@ impl Metrics {
     }
 
     /// The steps of dwm's `drw_text` for the fontset.
-    pub fn text_ops(&self, x: i32, y: i32, w: i32, h: i32, lpad: i32, text: &str) -> Vec<Op> {
-        let mut ops = Vec::new();
+    pub fn text_ops(&self, x: i32, y: i32, w: i32, h: i32, lpad: i32, text: &str) -> TextOps {
+        let mut ops = TextOps::new();
         self.fontset.borrow_mut().text(
             x,
             y,

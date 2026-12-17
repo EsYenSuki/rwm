@@ -580,6 +580,7 @@ impl DockPane {
 
     /// Show or hide the dock. The window is mapped and unmapped at its final
     /// position; there is no slide animation.
+    #[allow(dead_code)]
     pub fn set_shown(&mut self, shown: bool) {
         self.shown = shown;
     }

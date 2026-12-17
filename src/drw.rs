@@ -895,6 +895,7 @@ impl Drw {
 
     /// Composite an existing ARGB picture with the vertical opacity ramp into
     /// this offscreen frame.
+    #[allow(dead_code)]
     pub fn blend_picture_faded(&self, src: xrender::Picture, w: u32, h: u32, fade: u8) {
         if self.picture == 0 || src == 0 || w == 0 || h == 0 {
             return;
@@ -1132,7 +1133,7 @@ impl Drw {
         m: &Metrics,
         w: i32,
         name: Option<&str>,
-        focused: bool,
+        _focused: bool,
         icon: Option<&crate::icon::ClientIcon>,
     ) {
         let bh = self.h as i32;
@@ -1170,7 +1171,7 @@ impl Drw {
     }
 
     /// Keyboard layout section.
-    pub fn kb(&mut self, m: &Metrics, w: i32, text: &str, focused: bool) {
+    pub fn kb(&mut self, m: &Metrics, w: i32, text: &str, _focused: bool) {
         let bh = self.h as i32;
         let bh_n = bh - BORDERPX * 2;
         let scheme = scheme_title();
@@ -1559,7 +1560,7 @@ impl Drw {
 
     /// The animated center visualizer's chrome: border and background only.
     /// The clock text is drawn into a separate window on top of it.
-    pub fn clock_bar(&mut self, w: i32, focused: bool) {
+    pub fn clock_bar(&mut self, w: i32, _focused: bool) {
         let bh = self.h as i32;
         let bh_n = bh - BORDERPX * 2;
         let scheme = scheme_title();
@@ -1577,7 +1578,7 @@ impl Drw {
         m: &Metrics,
         w: i32,
         clock: &str,
-        focused: bool,
+        _focused: bool,
         edge_left: bool,
         edge_right: bool,
     ) {
@@ -1608,7 +1609,7 @@ impl Drw {
     /// `dwm-clock-ex` overlay window. Callers must use an ARGB drawing context
     /// (`Drw::with_visual`); the visualizer window behind supplies the bar
     /// background and border, so only the glyphs are painted here.
-    pub fn clock_text_overlay(&mut self, m: &Metrics, w: i32, clock: &str, focused: bool) {
+    pub fn clock_text_overlay(&mut self, m: &Metrics, w: i32, clock: &str, _focused: bool) {
         self.clear();
         let tcw = m.text_width(clock) + 2 * CLOCKPAD;
         let x = ((w - tcw) / 2).max(0);

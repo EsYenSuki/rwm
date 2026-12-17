@@ -1728,6 +1728,7 @@ dependencies = [
  "resvg",
  "serde",
  "serde_json",
+ "smallvec",
  "x11",
  "x11rb",
  "zbus",

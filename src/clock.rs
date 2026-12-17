@@ -72,7 +72,7 @@ impl ClockGl {
         old: &str,
         new: &str,
         progress: Option<f32>,
-        focused: bool,
+        _focused: bool,
     ) -> Result {
         let width = width.max(1);
         let height = height.max(1);

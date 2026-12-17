@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::ffi::{c_int, c_uint, c_ulong};
 use std::io::{Read, Write};
 use std::mem;
-use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::ptr;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -319,7 +319,7 @@ fn reap_child(child: &Arc<Mutex<Option<Child>>>) -> Option<ExitStatus> {
     }
 }
 
-fn read_bounded<R: Read>(mut reader: R) -> (Vec<u8>, bool) {
+fn read_bounded<R: Read>(reader: R) -> (Vec<u8>, bool) {
     let mut bytes = Vec::new();
     let ok = reader
         .take(RESPONSE_LIMIT as u64 + 1)
@@ -480,31 +480,25 @@ unsafe fn select_region(dpy: *mut xlib::Display) -> Result<Option<Rect>, String>
             xlib::CurrentTime,
         );
         if grab != xlib::GrabSuccess {
-            unsafe {
-                xlib::XFreeCursor(dpy, cursor);
-                xlib::XFlush(dpy);
-            }
+            xlib::XFreeCursor(dpy, cursor);
+            xlib::XFlush(dpy);
             return Err("OCR unavailable (pointer grab failed)".to_string());
         }
 
         let gc = xlib::XCreateGC(dpy, root, 0, ptr::null_mut());
         if gc.is_null() {
-            unsafe {
-                xlib::XUngrabPointer(dpy, xlib::CurrentTime);
-                xlib::XFreeCursor(dpy, cursor);
-                xlib::XFlush(dpy);
-            }
+            xlib::XUngrabPointer(dpy, xlib::CurrentTime);
+            xlib::XFreeCursor(dpy, cursor);
+            xlib::XFlush(dpy);
             return Err(OCR_ERROR.to_string());
         }
 
-        unsafe {
-            xlib::XSetFunction(dpy, gc, xlib::GXxor);
-            xlib::XSetLineAttributes(dpy, gc, 1, xlib::LineSolid, xlib::CapButt, xlib::JoinMiter);
-            xlib::XSetSubwindowMode(dpy, gc, xlib::IncludeInferiors);
-            xlib::XSetGraphicsExposures(dpy, gc, xlib::False);
-            xlib::XSetForeground(dpy, gc, xlib::XWhitePixel(dpy, xlib::XDefaultScreen(dpy)));
-            xlib::XFlush(dpy);
-        }
+        xlib::XSetFunction(dpy, gc, xlib::GXxor);
+        xlib::XSetLineAttributes(dpy, gc, 1, xlib::LineSolid, xlib::CapButt, xlib::JoinMiter);
+        xlib::XSetSubwindowMode(dpy, gc, xlib::IncludeInferiors);
+        xlib::XSetGraphicsExposures(dpy, gc, xlib::False);
+        xlib::XSetForeground(dpy, gc, xlib::XWhitePixel(dpy, xlib::XDefaultScreen(dpy)));
+        xlib::XFlush(dpy);
 
         let _guard = SelectionGuard { dpy, cursor, gc };
         let deadline = Instant::now() + SELECT_TIMEOUT;
@@ -523,8 +517,7 @@ unsafe fn select_region(dpy: *mut xlib::Display) -> Result<Option<Rect>, String>
             };
             match event.get_type() {
                 xlib::ButtonPress => {
-                    let (button, x, y) =
-                        unsafe { (event.button.button, event.button.x, event.button.y) };
+                    let (button, x, y) = (event.button.button, event.button.x, event.button.y);
                     if button == xlib::Button1 && origin.is_none() {
                         origin = Some((x, y));
                     } else if button == xlib::Button3 {
@@ -539,7 +532,7 @@ unsafe fn select_region(dpy: *mut xlib::Display) -> Result<Option<Rect>, String>
                 }
                 xlib::MotionNotify => {
                     if let Some((x0, y0)) = origin {
-                        let (x, y) = unsafe { (event.motion.x, event.motion.y) };
+                        let (x, y) = (event.motion.x, event.motion.y);
                         let next = rect_from_points(
                             x0,
                             y0,
@@ -548,17 +541,14 @@ unsafe fn select_region(dpy: *mut xlib::Display) -> Result<Option<Rect>, String>
                             width_return as i32,
                             height_return as i32,
                         );
-                        unsafe {
-                            draw_selection_rect(dpy, root, gc, drawn);
-                            draw_selection_rect(dpy, root, gc, Some(next));
-                            xlib::XFlush(dpy);
-                        }
+                        draw_selection_rect(dpy, root, gc, drawn);
+                        draw_selection_rect(dpy, root, gc, Some(next));
+                        xlib::XFlush(dpy);
                         drawn = Some(next);
                     }
                 }
                 xlib::ButtonRelease => {
-                    let (button, x, y) =
-                        unsafe { (event.button.button, event.button.x, event.button.y) };
+                    let (button, x, y) = (event.button.button, event.button.x, event.button.y);
                     if button == xlib::Button1 {
                         if let Some((x0, y0)) = origin.take() {
                             let rect = rect_from_points(
@@ -569,11 +559,8 @@ unsafe fn select_region(dpy: *mut xlib::Display) -> Result<Option<Rect>, String>
                                 width_return as i32,
                                 height_return as i32,
                             );
-                            unsafe {
-                                draw_selection_rect(dpy, root, gc, drawn);
-                                xlib::XFlush(dpy);
-                            }
-                            drawn = None;
+                            draw_selection_rect(dpy, root, gc, drawn);
+                            xlib::XFlush(dpy);
                             drop(_guard);
                             if rect.w < 2 || rect.h < 2 {
                                 return Ok(None);
@@ -790,49 +777,6 @@ fn parse_json_string(input: &[u8], start: usize) -> Option<(String, usize)> {
     None
 }
 
-fn skip_json_value(input: &[u8], pos: &mut usize, depth: u8) -> Option<()> {
-    if depth > JSON_DEPTH_LIMIT {
-        return None;
-    }
-    skip_ws(input, pos);
-    match *input.get(*pos)? {
-        b'"' => {
-            let (_, next) = parse_json_string(input, *pos)?;
-            *pos = next;
-            Some(())
-        }
-        b'[' | b'{' => {
-            let close = if input[*pos] == b'[' { b']' } else { b'}' };
-            *pos += 1;
-            loop {
-                skip_ws_commas(input, pos);
-                while *pos < input.len() && input[*pos] == b':' {
-                    *pos += 1;
-                }
-                skip_ws(input, pos);
-                if *pos >= input.len() {
-                    return None;
-                }
-                if input[*pos] == close {
-                    *pos += 1;
-                    return Some(());
-                }
-                skip_json_value(input, pos, depth + 1)?;
-            }
-        }
-        _ => {
-            let begin = *pos;
-            while *pos < input.len()
-                && !input[*pos].is_ascii_whitespace()
-                && !matches!(input[*pos], b',' | b']' | b'}')
-            {
-                *pos += 1;
-            }
-            if *pos == begin { None } else { Some(()) }
-        }
-    }
-}
-
 /// Parses one JSON value and returns the first non-empty string found among
 /// its *values* (never object keys), leaving `pos` just past the value. Used
 /// to pull the translated text out of each part of a translation response
@@ -923,7 +867,6 @@ fn parse_translation_response(input: &[u8]) -> Option<String> {
             return None;
         }
         if input[pos] == b']' {
-            pos += 1;
             break;
         }
         if input[pos] != b'[' {

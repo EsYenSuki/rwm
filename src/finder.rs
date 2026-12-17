@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::env;
 use std::error::Error;
-use std::ffi::{CStr, CString, c_char, c_double, c_int};
+use std::ffi::{CStr, CString, c_char};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -27,6 +27,7 @@ use x11::xlib;
 use x11::xrender;
 
 use crate::bar::{CLOCKPAD, CLRBORDER, scheme_norm, scheme_title};
+use crate::fontconfig::*;
 use crate::config::{
     EGL_FALLBACK, FINDER_APP_DIRS, FINDER_MARKER_WIDTH, FINDER_ROWS, FINDER_WIDTH,
 };
@@ -73,35 +74,6 @@ const GLOW_PERIOD_MS: f64 = 1400.0;
 /// dwm's dedicated Finder result fontset, before every configured font is
 /// resized to 16 pt.
 const RESULT_FONT_NAME: &str = "Iosevka Medium:style:medium:size=16";
-
-#[link(name = "fontconfig")]
-unsafe extern "C" {
-    fn FcNameParse(name: *const c_char) -> *mut FcPattern;
-    fn FcNameUnparse(pattern: *mut FcPattern) -> *mut c_char;
-    fn FcStrFree(name: *mut c_char);
-    fn FcPatternDel(pattern: *mut FcPattern, object: *const c_char) -> c_int;
-    fn FcPatternAddDouble(pattern: *mut FcPattern, object: *const c_char, value: c_double)
-    -> c_int;
-    fn FcPatternGetString(
-        pattern: *const FcPattern,
-        object: *const c_char,
-        n: c_int,
-        value: *mut *mut c_char,
-    ) -> c_int;
-    fn FcPatternGetInteger(
-        pattern: *const FcPattern,
-        object: *const c_char,
-        n: c_int,
-        value: *mut c_int,
-    ) -> c_int;
-    fn FcPatternGetDouble(
-        pattern: *const FcPattern,
-        object: *const c_char,
-        n: c_int,
-        value: *mut c_double,
-    ) -> c_int;
-    fn FcPatternDestroy(pattern: *mut FcPattern);
-}
 
 #[derive(Clone)]
 struct App {
@@ -242,6 +214,7 @@ impl FrameSurface {
         Ok(())
     }
 
+    #[allow(dead_code)]
     fn fill(&self, x: i32, y: i32, w: u32, h: u32, color: (u16, u16, u16, u16)) {
         unsafe {
             let value = xrender::XRenderColor {
@@ -529,6 +502,7 @@ impl Finder {
         self.query.is_empty()
     }
 
+    #[allow(dead_code)]
     pub fn dirty(&self) -> bool {
         self.dirty
     }
@@ -857,10 +831,8 @@ impl Finder {
             // stable alphabetical order instead of read_dir's arbitrary
             // directory order.
             let configured = Self::configured_icon_theme();
-            themes.sort_by(|a, b| {
-                Self::theme_rank(a, configured.as_deref())
-                    .cmp(&Self::theme_rank(b, configured.as_deref()))
-                    .then_with(|| a.cmp(b))
+            themes.sort_by_cached_key(|path| {
+                (Self::theme_rank(path, configured.as_deref()), path.clone())
             });
             for theme in themes {
                 if theme
@@ -1179,6 +1151,7 @@ impl Finder {
         self.immediate = false;
     }
 
+    #[allow(dead_code)]
     pub fn toggle(&mut self) {
         if self.active {
             self.close();
@@ -2699,16 +2672,12 @@ impl Finder {
             let y = row_y.round() as i32 + row as i32 * result_h as i32;
             let baseline = y + (result_h as i32 - line_h) / 2 + font.ascender();
             let center_y = y as f32 + result_h as f32 / 2.0;
-            unsafe {
-                c.push_matrix();
-                c.translatef(w as f32 / 2.0, center_y, 0.0);
-                c.scalef(scale_x, scale_y, 1.0);
-                c.translatef(-(w as f32 / 2.0), -center_y, 0.0);
-            }
+            c.push_matrix();
+            c.translatef(w as f32 / 2.0, center_y, 0.0);
+            c.scalef(scale_x, scale_y, 1.0);
+            c.translatef(-(w as f32 / 2.0), -center_y, 0.0);
             let _: GlResult = font.draw_text(line, x, baseline, available, color, alpha);
-            unsafe {
-                c.pop_matrix();
-            }
+            c.pop_matrix();
             if y as u32 >= h.saturating_sub(EDGE as u32) {
                 break;
             }
@@ -2718,7 +2687,6 @@ impl Finder {
     fn draw_app(
         c: &crate::gl::CompatGl,
         gl: &mut GlState,
-        index: usize,
         name: &str,
         icon_tex: u32,
         row_y: f64,
@@ -2780,12 +2748,10 @@ impl Finder {
             );
             return;
         }
-        unsafe {
-            c.push_matrix();
-            c.translatef(w as f32 / 2.0, (row_y + bh as f64 / 2.0) as f32, 0.0);
-            c.scalef(scale_x, scale_y, 1.0);
-            c.translatef(-(w as f32 / 2.0), -((row_y + bh as f64 / 2.0) as f32), 0.0);
-        }
+        c.push_matrix();
+        c.translatef(w as f32 / 2.0, (row_y + bh as f64 / 2.0) as f32, 0.0);
+        c.scalef(scale_x, scale_y, 1.0);
+        c.translatef(-(w as f32 / 2.0), -((row_y + bh as f64 / 2.0) as f32), 0.0);
         Self::draw_icon(
             c,
             icon_tex,
@@ -2797,9 +2763,7 @@ impl Finder {
         let _: GlResult = gl
             .font
             .draw_text(name, text_x, baseline, text_w, color, alpha);
-        unsafe {
-            c.pop_matrix();
-        }
+        c.pop_matrix();
     }
 
     /// Progress bucket for a time-based effect. Once the effect settles the
@@ -3247,16 +3211,12 @@ impl Finder {
             } else {
                 &mut gl.font
             };
-            unsafe {
-                c.push_matrix();
-                c.translatef(w as f32 / 2.0, bh as f32 / 2.0 + 6.0 * query_pose, 0.0);
-                c.scalef(query_scale, query_scale, 1.0);
-                c.translatef(-(w as f32 / 2.0), -(bh as f32 / 2.0), 0.0);
-            }
+            c.push_matrix();
+            c.translatef(w as f32 / 2.0, bh as f32 / 2.0 + 6.0 * query_pose, 0.0);
+            c.scalef(query_scale, query_scale, 1.0);
+            c.translatef(-(w as f32 / 2.0), -(bh as f32 / 2.0), 0.0);
             let _: GlResult = query_font.draw_text(query_text, query_x, baseline, draw_w, FG, 1.0);
-            unsafe {
-                c.pop_matrix();
-            }
+            c.pop_matrix();
 
             if let Some(result) = &math_result {
                 Self::draw_result(
@@ -3338,7 +3298,6 @@ impl Finder {
                             Self::draw_app(
                                 c,
                                 gl,
-                                index,
                                 &name,
                                 tex,
                                 bh as f64 + header_px as f64 + y as f64 * bh as f64,
@@ -3368,7 +3327,6 @@ impl Finder {
                         Self::draw_app(
                             c,
                             gl,
-                            index,
                             &name,
                             tex,
                             row_y,
@@ -3414,10 +3372,12 @@ impl Finder {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn query_pose(&self) -> f32 {
         self.query_pose
     }
 
+    #[allow(dead_code)]
     pub fn refresh_pose(&mut self) {
         let _ = self.query_pose_update(Instant::now());
     }

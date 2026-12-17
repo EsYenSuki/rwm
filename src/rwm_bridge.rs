@@ -1,14 +1,20 @@
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
 use crate::mpris::Snapshot;
+
+struct LogSink {
+    path: PathBuf,
+    writer: BufWriter<File>,
+}
 
 /// Shortcut/bridge diagnostics go to stderr and to a small append-only file so
 /// they are still available when rwm is launched by a session manager.
@@ -21,12 +27,27 @@ pub fn write_yt_log(args: std::fmt::Arguments<'_>) {
     let path = std::env::var_os("RWM_YT_LOG")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp/rwm-yt.log"));
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = writeln!(file, "[{stamp}] {args}");
+    // Reuse one buffered append handle instead of opening and closing the log
+    // file for every diagnostic line.
+    static SINK: OnceLock<Mutex<Option<LogSink>>> = OnceLock::new();
+    let sink = SINK.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = sink.lock() {
+        if guard.as_ref().is_none_or(|sink| sink.path != path) {
+            *guard = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .ok()
+                .map(|file| LogSink {
+                    path,
+                    writer: BufWriter::new(file),
+                });
+        }
+        if let Some(sink) = guard.as_mut() {
+            let _ = writeln!(sink.writer, "[{stamp}] {args}");
+            // Flush per line so diagnostics survive an immediate crash.
+            let _ = sink.writer.flush();
+        }
     }
 }
 
@@ -51,14 +72,17 @@ struct Msg {
     #[serde(default)]
     volume: f64,
     #[serde(default)]
+    #[allow(dead_code)]
     muted: bool,
     #[serde(default)]
     title: String,
     #[serde(default)]
     url: String,
     #[serde(default)]
+    #[allow(dead_code)]
     tab_id: i64,
     #[serde(default)]
+    #[allow(dead_code)]
     window_id: i64,
     #[serde(default)]
     active: bool,
@@ -181,6 +205,7 @@ pub fn send_set_volume(volume: f32) {
     }
 }
 
+#[allow(dead_code)]
 pub fn is_youtube_url(url: &str) -> bool {
     url.contains("youtube.com/watch")
         || url.contains("youtube.com/shorts")

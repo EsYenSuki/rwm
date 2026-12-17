@@ -12,6 +12,7 @@ pub const TAGMASK: u32 = (1 << TAG_COUNT) - 1;
 #[derive(Clone, Copy, Debug)]
 pub enum GapScope {
     All,
+    #[allow(dead_code)]
     Inner,
     Outer,
     InnerH,
@@ -63,6 +64,7 @@ pub enum Action {
     ViewPrev,
     ShiftView(i32),
     FocusStack(i32),
+    #[allow(dead_code)]
     MoveStack(i32),
     Zoom,
     ToggleFloating,

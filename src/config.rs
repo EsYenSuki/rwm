@@ -113,6 +113,7 @@ pub const DOCK_ICON_LOAD_SIZE: u32 = 96;
 /// every background pixel is `(0x40, 0x00, 0x00, 0x00)` — a quarter-opaque
 /// black wash over whatever the compositor samples behind the dock.
 pub const DOCK_PANEL_COLOR: [u8; 4] = [0, 0, 0, 64];
+#[allow(dead_code)]
 pub const DOCK_PANEL_BORDER: [u8; 4] = [235, 235, 245, 40];
 /// Diameter of the running-indicator dot drawn under each app icon.
 pub const DOCK_DOT_SIZE: i32 = 5;
@@ -185,6 +186,7 @@ pub const CLIPBOARD_SEARCH_H: i32 = 40;
 /// A text card matches the strip's 16:9 card aspect ratio (149x84).
 pub const CLIPBOARD_TEXT_CARD_W: i32 = 149;
 pub const CLIPBOARD_IMAGE_CARD_MIN_W: i32 = 72;
+#[allow(dead_code)]
 pub const CLIPBOARD_IMAGE_CARD_MAX_W: i32 = 200;
 /// Horizontal distance one mouse wheel notch scrolls the card strip.
 pub const CLIPBOARD_WHEEL_STEP: i32 = 48;

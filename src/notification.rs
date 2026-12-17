@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
-use std::ffi::{CStr, CString, c_char, c_double, c_int};
+use std::ffi::{CStr, CString, c_char};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::ptr;
@@ -32,6 +32,7 @@ use crate::bar::CLOCKPAD;
 use crate::clipboard::rounded_coverage;
 use crate::config::EGL_FALLBACK;
 use crate::drw::Drw;
+use crate::fontconfig::*;
 use crate::gl::{EglSurface, FontHinting, GlFont, GlFontSpec, compat};
 use crate::text::FONTS;
 use ::gl;
@@ -560,32 +561,10 @@ struct FontBundle {
     hinting: FontHinting,
 }
 
-#[link(name = "fontconfig")]
-unsafe extern "C" {
-    fn FcPatternGetString(
-        pattern: *const FcPattern,
-        object: *const c_char,
-        n: c_int,
-        value: *mut *mut c_char,
-    ) -> c_int;
-    fn FcPatternGetInteger(
-        pattern: *const FcPattern,
-        object: *const c_char,
-        n: c_int,
-        value: *mut c_int,
-    ) -> c_int;
-    fn FcPatternGetDouble(
-        pattern: *const FcPattern,
-        object: *const c_char,
-        n: c_int,
-        value: *mut c_double,
-    ) -> c_int;
-}
-
 unsafe fn fc_string(pattern: *mut FcPattern, name: &str) -> Option<String> {
     let object = CString::new(name).ok()?;
     let mut value: *mut c_char = ptr::null_mut();
-    if unsafe { FcPatternGetString(pattern, object.as_ptr(), 0, &mut value) } == 0
+    if unsafe { FcPatternGetString(pattern, object.as_ptr(), 0, &mut value) } == FC_RESULT_MATCH
         && !value.is_null()
     {
         Some(
@@ -601,13 +580,15 @@ unsafe fn fc_string(pattern: *mut FcPattern, name: &str) -> Option<String> {
 unsafe fn fc_int(pattern: *mut FcPattern, name: &str) -> Option<i32> {
     let object = CString::new(name).ok()?;
     let mut value = 0;
-    (unsafe { FcPatternGetInteger(pattern, object.as_ptr(), 0, &mut value) } == 0).then_some(value)
+    (unsafe { FcPatternGetInteger(pattern, object.as_ptr(), 0, &mut value) } == FC_RESULT_MATCH)
+        .then_some(value)
 }
 
 unsafe fn fc_double(pattern: *mut FcPattern, name: &str) -> Option<f64> {
     let object = CString::new(name).ok()?;
     let mut value = 0.0;
-    (unsafe { FcPatternGetDouble(pattern, object.as_ptr(), 0, &mut value) } == 0).then_some(value)
+    (unsafe { FcPatternGetDouble(pattern, object.as_ptr(), 0, &mut value) } == FC_RESULT_MATCH)
+        .then_some(value)
 }
 
 fn font_bundle(dpy: *mut xlib::Display, screen: i32, scale: f64) -> Result<FontBundle> {

@@ -184,6 +184,7 @@ impl Tray {
         win != 0 && self.icons.iter().any(|i| i.win == win)
     }
 
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.icons.is_empty()
     }

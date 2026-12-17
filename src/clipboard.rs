@@ -9,6 +9,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::{self, OpenOptions};
+#[cfg(test)]
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -460,11 +461,9 @@ struct Drag {
 enum ScrollbarDrag {
     Horizontal {
         grab_x: i32,
-        start_offset: i32,
     },
     Vertical {
         grab_y: i32,
-        start_scroll: f32,
         item: usize,
     },
 }
@@ -526,8 +525,6 @@ struct GpuCardText {
     item_id: String,
     lines: std::sync::Arc<Vec<String>>,
     scroll: i32,
-    base_x: i32,
-    base_top: i32,
     line_h: i32,
     font_h: i32,
     text_w: i32,
@@ -558,7 +555,6 @@ struct CardLayer {
     text: Option<GpuCardText>,
     pose: SearchPose,
     card_w: i32,
-    item_id: String,
     max_scroll: f32,
     card_scroll: f32,
     content_h: i32,
@@ -1770,7 +1766,9 @@ impl Clipboard {
         }
         conn.flush()?;
         if finished {
-            self.outgoing.remove(index);
+            // Transfer order is not observable, so avoid shifting the rest of
+            // the list on every completed INCR stream.
+            self.outgoing.swap_remove(index);
             // Our per-client PROPERTY_CHANGE selection on the requestor window
             // has served its purpose. Other transfers to the same window keep
             // it alive so they can still see their own deletes.
@@ -2138,7 +2136,7 @@ impl Clipboard {
     }
 
     fn horizontal_scrollbar_hit(&self, x: i32, y: i32) -> bool {
-        let (sb_x, sb_y, sb_w, sb_h) = self.horizontal_scrollbar_geom();
+        let (sb_x, sb_y, sb_w, _) = self.horizontal_scrollbar_geom();
         let (_, content_w) = self.layout();
         content_w > Self::card_clip_width()
             && x >= sb_x - 4
@@ -2293,7 +2291,9 @@ impl Clipboard {
             animation.anchor = now;
         }
         for (index, animation) in self.selection_lifts.iter_mut() {
-            if !selected_indices.contains(index) {
+            // `selected_indices` is built by enumerating the cards, so it is
+            // already sorted; binary search beats a linear scan here.
+            if selected_indices.binary_search(index).is_err() {
                 animation.from = animation.lift;
                 animation.target = 0.0;
                 animation.anchor = now;
@@ -2316,7 +2316,7 @@ impl Clipboard {
             let animation = self
                 .hover_animations
                 .entry(index)
-                .or_insert(HoverAnimation {
+                .or_insert_with(|| HoverAnimation {
                     lift: 0.0,
                     from: 0.0,
                     target: 0.0,
@@ -2706,10 +2706,7 @@ impl Clipboard {
                     let track = (sb_w as f32 - thumb_w).max(1.0);
                     let thumb_x = sb_x as f32 + (self.offset as f32 / max_off) * track;
                     let grab_x = (x as f32 - thumb_x).clamp(0.0, thumb_w) as i32;
-                    self.scrollbar_drag = Some(ScrollbarDrag::Horizontal {
-                        grab_x,
-                        start_offset: self.offset,
-                    });
+                    self.scrollbar_drag = Some(ScrollbarDrag::Horizontal { grab_x });
                     self.dirty = true;
                 } else if let Some((card_index, max_scroll, sb_h)) =
                     self.vertical_scrollbar_hit(x, y)
@@ -2731,7 +2728,6 @@ impl Clipboard {
                     let grab_y = (local_y - thumb_y).clamp(0.0, thumb_h) as i32;
                     self.scrollbar_drag = Some(ScrollbarDrag::Vertical {
                         grab_y,
-                        start_scroll: scroll,
                         item: card_index,
                     });
                     self.selected = card_index;
@@ -2782,10 +2778,7 @@ impl Clipboard {
         }
         if let Some(sb) = self.scrollbar_drag {
             match sb {
-                ScrollbarDrag::Horizontal {
-                    grab_x,
-                    start_offset,
-                } => {
+                ScrollbarDrag::Horizontal { grab_x, .. } => {
                     let (sb_x, _, sb_w, _) = self.horizontal_scrollbar_geom();
                     let (_, content_w) = self.layout();
                     let visible = Self::card_clip_width().max(1) as f32;
@@ -2802,11 +2795,7 @@ impl Clipboard {
                     self.clamp_offset();
                     self.dirty = true;
                 }
-                ScrollbarDrag::Vertical {
-                    grab_y,
-                    start_scroll,
-                    item,
-                } => {
+                ScrollbarDrag::Vertical { grab_y, item, .. } => {
                     if let Some((_, max_scroll, sb_h)) = self.vertical_scrollbar_hit_raw(item) {
                         let thumb_h = ((sb_h / (max_scroll + sb_h)) * sb_h).max(18.0).min(sb_h);
                         let track = (sb_h - thumb_h).max(1.0);
@@ -2924,16 +2913,23 @@ impl Clipboard {
                 image_h: stored.image_h,
             });
         }
-        items.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
+        let newest_first =
+            |a: &Item, b: &Item| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id));
+        // A lowered limit or hand-edited index can hold more than the cap. Keep
+        // only the newest entries with a linear partition before sorting them,
+        // instead of sorting the whole backing store and then dropping the tail.
+        if items.len() > config::CLIPBOARD_MAX_ITEMS {
+            items.select_nth_unstable_by(config::CLIPBOARD_MAX_ITEMS, newest_first);
+            items.truncate(config::CLIPBOARD_MAX_ITEMS);
+        }
+        items.sort_by(newest_first);
         self.items = items;
         self.trim_items();
     }
 
     fn trim_items(&mut self) {
         self.invalidate_layout();
-        while self.items.len() > config::CLIPBOARD_MAX_ITEMS {
-            self.items.pop();
-        }
+        self.items.truncate(config::CLIPBOARD_MAX_ITEMS);
         let mut total = self
             .items
             .iter()
@@ -3205,6 +3201,7 @@ impl Clipboard {
         }
     }
 
+    #[cfg(test)]
     fn hash_of(bytes: &[u8]) -> u64 {
         let mut hasher = DefaultHasher::new();
         bytes.hash(&mut hasher);
@@ -3222,8 +3219,6 @@ impl Clipboard {
         &mut self,
         card: &Card,
         card_h: i32,
-        base_x: i32,
-        base_top: i32,
         selected: bool,
     ) -> Option<GpuCardText> {
         let font_h = self.card_metrics.as_ref()?.font_h.max(1);
@@ -3272,8 +3267,6 @@ impl Clipboard {
             item_id,
             lines,
             scroll,
-            base_x,
-            base_top,
             line_h,
             font_h,
             text_w: card.w - 2 * TEXT_PAD,
@@ -3301,8 +3294,6 @@ impl Clipboard {
         };
 
         let (cards, _) = self.layout();
-        let viewport_left = CARD_EDGE;
-        let viewport_right = CARD_EDGE + Self::card_clip_width();
         let y = config::CLIPBOARD_SEARCH_H;
         let card_h = Self::card_h();
         let selected_item = self
@@ -3351,7 +3342,7 @@ impl Clipboard {
                 });
             draw_cards.push((*card, Some(index), pose));
         }
-        draw_cards.sort_by_key(|(card, index, _)| {
+        draw_cards.sort_by_cached_key(|(card, index, _)| {
             usize::from(
                 *index == self.hovered_card
                     || (self.keyboard_selection && selected_item == Some(card.item))
@@ -3418,31 +3409,31 @@ impl Clipboard {
                 let Some(item) = self.items.get(card.item) else {
                     continue;
                 };
-                let key = (item.id.clone(), nominal_w, content_nominal_h);
-                if !self.image_cache.contains_key(&key) {
-                    if let Some(bytes) = &item.image
-                        && let Some(pixels) =
-                            image_pixels(bytes, nominal_w as u32, content_nominal_h as u32, 20)
+                if let Some(bytes) = item.image.as_ref() {
+                    let key = (item.id.clone(), nominal_w, content_nominal_h);
+                    if self.image_cache.len() >= IMAGE_CACHE_MAX
+                        && !self.image_cache.contains_key(&key)
                     {
-                        if self.image_cache.len() >= IMAGE_CACHE_MAX {
-                            self.image_cache.clear();
-                        }
-                        self.image_cache
-                            .insert(key.clone(), std::sync::Arc::new(pixels));
+                        self.image_cache.clear();
                     }
+                    // Single lookup; decode only on a cache miss.
+                    let pixels = self.image_cache.entry(key).or_insert_with(|| {
+                        Arc::new(
+                            image_pixels(bytes, nominal_w as u32, content_nominal_h as u32, 20)
+                                .unwrap_or_default(),
+                        )
+                    });
+                    (!pixels.is_empty()).then(|| pixels.clone())
+                } else {
+                    None
                 }
-                self.image_cache.get(&key).map(std::sync::Arc::clone)
             } else {
                 None
             };
-            let item_id = self.items[card.item].id.clone();
             let (text, max_scroll, card_scroll) =
                 if !card.image && self.gl_font.is_some() && self.card_metrics.is_some() {
-                    let base_x = pose.x.round() as i32;
-                    let base_top = y - hover_lift.round() as i32;
                     let selected = selected_item == Some(card.item);
-                    let text =
-                        self.prepare_gpu_card_text(&card, card_h, base_x, base_top, selected);
+                    let text = self.prepare_gpu_card_text(&card, card_h, selected);
                     let (max_scroll, card_scroll) = if let Some(t) = &text {
                         let area_h = (card_h - 2 * TEXT_PAD).max(1) as f32;
                         let content_h = (t.lines.len() as i32 * t.line_h) as f32;
@@ -3470,7 +3461,6 @@ impl Clipboard {
                 text,
                 pose,
                 card_w: card.w,
-                item_id,
                 max_scroll,
                 card_scroll,
                 content_h,
@@ -3516,7 +3506,6 @@ impl Clipboard {
             text,
             pose,
             card_w,
-            item_id: _,
             max_scroll,
             card_scroll,
             content_h,
@@ -3960,8 +3949,6 @@ impl Clipboard {
 
     fn draw_cards(&mut self, metrics: &Metrics, gpu_rendered: bool) {
         let (cards, _) = self.layout();
-        let viewport_left = CARD_EDGE;
-        let viewport_right = CARD_EDGE + Self::card_clip_width();
         let y = config::CLIPBOARD_SEARCH_H;
         let card_h = Self::card_h();
         let radius = 20;
@@ -4012,7 +3999,7 @@ impl Clipboard {
                 });
             draw_cards.push((*card, Some(index), pose));
         }
-        draw_cards.sort_by_key(|(card, index, _)| {
+        draw_cards.sort_by_cached_key(|(card, index, _)| {
             usize::from(
                 *index == self.hovered_card
                     || (self.keyboard_selection && selected_item == Some(card.item))
@@ -4080,47 +4067,49 @@ impl Clipboard {
                     .max(1.0) as i32;
                 let draw_content_y = draw_y + (draw_h - draw_content_h) / 2;
                 let item = &self.items[card.item];
-                let key = (item.id.clone(), draw_w, draw_content_h);
-                if !self.image_cache.contains_key(&key) {
-                    if let Some(bytes) = &item.image {
-                        if let Some(pixels) = image_pixels(
-                            bytes,
-                            draw_w.max(1) as u32,
-                            draw_content_h.max(1) as u32,
-                            radius,
-                        ) {
-                            if self.image_cache.len() >= IMAGE_CACHE_MAX {
-                                self.image_cache.clear();
-                            }
-                            self.image_cache
-                                .insert(key.clone(), std::sync::Arc::new(pixels));
-                        }
+                if let Some(bytes) = item.image.as_ref() {
+                    let key = (item.id.clone(), draw_w, draw_content_h);
+                    if self.image_cache.len() >= IMAGE_CACHE_MAX
+                        && !self.image_cache.contains_key(&key)
+                    {
+                        self.image_cache.clear();
                     }
-                }
-                if let Some(pixels) = self.image_cache.get(&key) {
-                    if pose.alpha >= 0.999 && pose.blur <= 0.001 {
-                        self.drw.as_ref().unwrap().composite_argb(
-                            pixels,
-                            draw_w.max(1) as u32,
-                            draw_content_h.max(1) as u32,
-                            draw_x,
-                            draw_content_y,
-                        );
-                    } else {
-                        let animated = soften_argb(
-                            pixels,
-                            draw_w.max(1) as u32,
-                            draw_content_h.max(1) as u32,
-                            pose.blur,
-                            pose.alpha,
-                        );
-                        self.drw.as_ref().unwrap().composite_argb(
-                            &animated,
-                            draw_w.max(1) as u32,
-                            draw_content_h.max(1) as u32,
-                            draw_x,
-                            draw_content_y,
-                        );
+                    let pixels = self.image_cache.entry(key).or_insert_with(|| {
+                        Arc::new(
+                            image_pixels(
+                                bytes,
+                                draw_w.max(1) as u32,
+                                draw_content_h.max(1) as u32,
+                                radius,
+                            )
+                            .unwrap_or_default(),
+                        )
+                    });
+                    if !pixels.is_empty() {
+                        if pose.alpha >= 0.999 && pose.blur <= 0.001 {
+                            self.drw.as_ref().unwrap().composite_argb(
+                                pixels,
+                                draw_w.max(1) as u32,
+                                draw_content_h.max(1) as u32,
+                                draw_x,
+                                draw_content_y,
+                            );
+                        } else {
+                            let animated = soften_argb(
+                                pixels,
+                                draw_w.max(1) as u32,
+                                draw_content_h.max(1) as u32,
+                                pose.blur,
+                                pose.alpha,
+                            );
+                            self.drw.as_ref().unwrap().composite_argb(
+                                &animated,
+                                draw_w.max(1) as u32,
+                                draw_content_h.max(1) as u32,
+                                draw_x,
+                                draw_content_y,
+                            );
+                        }
                     }
                 }
             } else {
@@ -4131,17 +4120,20 @@ impl Clipboard {
                 }
                 let font_h = text_metrics.font_h.max(1);
                 let line_h = font_h + TEXT_LINE_GAP;
-                let item_id = self.items[card.item].id.clone();
-                if !self.text_layout_cache.contains_key(&item_id) {
-                    let text = self.items[card.item].text.as_deref().unwrap_or("");
-                    let lines = wrap_multiline(text, card.w - 2 * TEXT_PAD, text_metrics);
-                    if self.text_layout_cache.len() >= TEXT_LAYOUT_CACHE_MAX {
-                        self.text_layout_cache.clear();
-                    }
-                    self.text_layout_cache
-                        .insert(item_id.clone(), std::sync::Arc::new(lines));
+                let item = &self.items[card.item];
+                let item_id = item.id.clone();
+                if self.text_layout_cache.len() >= TEXT_LAYOUT_CACHE_MAX
+                    && !self.text_layout_cache.contains_key(&item_id)
+                {
+                    self.text_layout_cache.clear();
                 }
-                let lines = self.text_layout_cache.get(&item_id).unwrap();
+                let lines = self
+                    .text_layout_cache
+                    .entry(item_id.clone())
+                    .or_insert_with(|| {
+                        let text = item.text.as_deref().unwrap_or("");
+                        Arc::new(wrap_multiline(text, card.w - 2 * TEXT_PAD, text_metrics))
+                    });
                 // The active card uses the in-flight value; other cards retain
                 // their own position rather than inheriting it or snapping to
                 // the top when hover moves away.

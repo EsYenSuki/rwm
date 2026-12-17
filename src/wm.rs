@@ -1,3 +1,4 @@
+use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -202,6 +203,7 @@ struct SwipeClient {
     is_current: bool,
     is_target: bool,
     /// Map state on the committed tag before the preview changed it.
+    #[allow(dead_code)]
     was_mapped: bool,
     /// True when the preview mapped an incoming window through the WM path.
     preview_mapped: bool,
@@ -241,14 +243,15 @@ struct HeldWindowKey {
 /// `query_keymap` shows every key released. That makes simultaneous keys (for
 /// example i+l for top-right) combine into one diagonal step.
 struct WindowKeyState {
-    held: Vec<HeldWindowKey>,
+    // At most one entry per direction (four keys), so keep them inline.
+    held: SmallVec<[HeldWindowKey; 4]>,
     next: Instant,
 }
 
 impl WindowKeyState {
     fn new() -> Self {
         Self {
-            held: Vec::new(),
+            held: SmallVec::new(),
             next: Instant::now(),
         }
     }
@@ -271,8 +274,8 @@ impl WindowKeyState {
         self.held.retain(|k| is_down(k.code));
     }
 
-    fn directions(&self, mode: WindowKeyMode) -> Vec<Direction> {
-        let mut dirs = Vec::new();
+    fn directions(&self, mode: WindowKeyMode) -> SmallVec<[Direction; 4]> {
+        let mut dirs = SmallVec::new();
         for key in &self.held {
             if key.mode == mode && !dirs.contains(&key.dir) {
                 dirs.push(key.dir);
@@ -509,7 +512,9 @@ pub enum WinType {
     Splash,
     Dock,
     Desktop,
+    #[allow(dead_code)]
     Combo,
+    #[allow(dead_code)]
     Dnd,
 }
 
@@ -916,19 +921,25 @@ struct Atoms {
     net_supported: u32,
     net_supporting_wm_check: u32,
     net_wm_desktop: u32,
+    #[allow(dead_code)]
     net_wm_allowed_actions: u32,
     net_wm_ping: u32,
     net_close_window: u32,
+    #[allow(dead_code)]
     net_move_resize_window: u32,
+    #[allow(dead_code)]
     net_request_frame_extents: u32,
     net_workarea: u32,
     net_wm_strut: u32,
     net_wm_strut_partial: u32,
+    #[allow(dead_code)]
     net_showing_desktop: u32,
     net_number_of_desktops: u32,
     net_current_desktop: u32,
+    #[allow(dead_code)]
     net_desktop_names: u32,
     utf8_string: u32,
+    #[allow(dead_code)]
     motif_wm_hints: u32,
     no_animation: u32,
     rwm_monitor: u32,
@@ -2411,6 +2422,7 @@ impl Wm {
         Ok(())
     }
 
+    #[allow(dead_code)]
     fn dock_tray_icon(&mut self, win: Window) -> Result {
         if self.tray.dock(&self.conn, win)? {
             self.relayout_tray()?;
@@ -8059,7 +8071,7 @@ impl Wm {
 
     /// Apply one dock's geometry, mapping and input shape, then draw it when
     /// the dock is on screen.
-    fn update_dock_window(&mut self, mi: usize, redraw: bool) -> Result<()> {
+    fn update_dock_window(&mut self, mi: usize, _redraw: bool) -> Result<()> {
         let rect = self.monitors[mi].rect;
         let (
             bg,
@@ -10913,6 +10925,7 @@ impl Wm {
             .is_some_and(|o| o.shown_at.elapsed() < OSD_TIMEOUT)
     }
 
+    #[allow(dead_code)]
     fn osd_active_on(&self, mi: usize) -> bool {
         mi == self.selmon && self.osd_active()
     }

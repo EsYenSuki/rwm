@@ -1,3 +1,6 @@
+// X11 keysym constants keep the C header's XK_* mixed-case names.
+#![allow(non_upper_case_globals)]
+
 mod bar;
 mod clipboard;
 mod clock;
@@ -9,6 +12,7 @@ mod finder;
 mod finder_math;
 mod finder_net;
 mod finder_search;
+mod fontconfig;
 mod gl;
 mod icon;
 mod keys;
@@ -75,7 +79,10 @@ fn main() -> Result {
     unsafe {
         x11::xlib::XInitThreads();
         for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            libc::signal(sig, on_shutdown_signal as libc::sighandler_t);
+            libc::signal(
+                sig,
+                on_shutdown_signal as *const () as libc::sighandler_t,
+            );
         }
     }
     let (conn, screen_num) = x11rb::connect(None)?;

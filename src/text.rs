@@ -2,15 +2,18 @@
 //! `TEXTW`, and the fallback and ellipsis walk of `drw_text`. Drawing is done
 //! by `drw.rs` with `XftDrawStringUtf8`, exactly like the C version.
 
-use std::ffi::{CString, c_char, c_int, c_void};
+use std::ffi::{CString, c_int};
 use std::ptr;
 
+use smallvec::SmallVec;
 use x11::xft::{
-    FcCharSet, FcPattern, XftCharExists, XftFont, XftFontMatch, XftFontOpenName,
+    FcPattern, XftCharExists, XftFont, XftFontMatch, XftFontOpenName,
     XftFontOpenPattern, XftTextExtentsUtf8,
 };
 use x11::xlib::Display;
 use x11::xrender::XGlyphInfo;
+
+use crate::fontconfig::*;
 
 /// The fork's `fonts[]` in config.def.h order.
 pub const FONTS: [&str; 9] = [
@@ -26,21 +29,10 @@ pub const FONTS: [&str; 9] = [
 ];
 
 const NOMATCHES_LEN: usize = 64;
-const FC_TRUE: c_int = 1;
-const FC_MATCH_PATTERN: c_int = 0;
-
-#[link(name = "fontconfig")]
-unsafe extern "C" {
-    fn FcNameParse(name: *const c_char) -> *mut FcPattern;
-    fn FcPatternDuplicate(p: *const FcPattern) -> *mut FcPattern;
-    fn FcPatternAddCharSet(p: *mut FcPattern, object: *const c_char, c: *mut FcCharSet) -> c_int;
-    fn FcPatternAddBool(p: *mut FcPattern, object: *const c_char, value: c_int) -> c_int;
-    fn FcConfigSubstitute(config: *mut c_void, p: *mut FcPattern, kind: c_int) -> c_int;
-    fn FcDefaultSubstitute(p: *mut FcPattern);
-    fn FcCharSetCreate() -> *mut FcCharSet;
-    fn FcCharSetAddChar(c: *mut FcCharSet, ucs4: u32) -> c_int;
-    fn FcCharSetDestroy(c: *mut FcCharSet);
-}
+/// Drawing steps for one text run. A bar/status string almost always needs
+/// only a handful of ops, so keep them inline instead of allocating a `Vec`
+/// for every measured or painted run.
+pub type TextOps = SmallVec<[Op; 8]>;
 
 /// One drawing step produced by `drw_text`, in the order dwm performs it.
 #[derive(Debug, Clone)]
@@ -148,7 +140,7 @@ impl Fontset {
 
     /// dwm's `drw_fontset_getwidth`.
     pub fn getwidth(&mut self, text: &str) -> u32 {
-        let mut ops = Vec::new();
+        let mut ops = TextOps::new();
         self.walk(0, 0, 0, 0, 0, text, false, &mut ops) as u32
     }
 
@@ -162,7 +154,7 @@ impl Fontset {
         h: u32,
         lpad: u32,
         text: &str,
-        ops: &mut Vec<Op>,
+        ops: &mut TextOps,
     ) -> i32 {
         self.walk(x, y, w, h, lpad, text, true, ops)
     }
@@ -232,7 +224,7 @@ impl Fontset {
         lpad: u32,
         text: &str,
         render: bool,
-        ops: &mut Vec<Op>,
+        ops: &mut TextOps,
     ) -> i32 {
         // dwm's `drw_text` bails out when a render has no width, which also
         // stops the ellipsis fallback below from recursing forever on a card
@@ -377,7 +369,7 @@ mod tests {
     #[test]
     fn zero_width_render_returns_without_recursing() {
         let mut fontset = fontless();
-        let mut ops = Vec::new();
+        let mut ops = TextOps::new();
 
         let used = fontset.walk(7, 3, 0, 10, 0, "a card too narrow for ...", true, &mut ops);
 
@@ -388,7 +380,7 @@ mod tests {
     #[test]
     fn render_narrower_than_padding_returns_after_fill() {
         let mut fontset = fontless();
-        let mut ops = Vec::new();
+        let mut ops = TextOps::new();
 
         let used = fontset.walk(5, 2, 4, 10, 8, "text", true, &mut ops);
 

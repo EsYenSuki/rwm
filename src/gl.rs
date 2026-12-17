@@ -36,6 +36,7 @@ use x11::xlib;
 use x11::xrender;
 
 use crate::egl;
+use crate::fontconfig::*;
 
 // These two matrix-stack tokens are missing from the `gl` 0.14 constants even
 // though the compatibility context uses them.
@@ -1603,55 +1604,7 @@ unsafe extern "C" {
     ) -> *mut HbGlyphPosition;
 }
 
-type FcCharSet = c_void;
-type FcPattern = c_void;
-type FcBool = c_int;
-type FcResult = c_int;
-
-const FcMatchPattern: c_int = 0;
-const FcResultMatch: c_int = 0;
-
-#[link(name = "fontconfig")]
-unsafe extern "C" {
-    fn FcCharSetCreate() -> *mut FcCharSet;
-    fn FcCharSetDestroy(cs: *mut FcCharSet);
-    fn FcCharSetAddChar(cs: *mut FcCharSet, cp: u32) -> FcBool;
-    fn FcPatternCreate() -> *mut FcPattern;
-    fn FcPatternDestroy(p: *mut FcPattern);
-    fn FcPatternAddInteger(p: *mut FcPattern, object: *const c_char, value: c_int) -> FcBool;
-    fn FcPatternAddCharSet(
-        p: *mut FcPattern,
-        object: *const c_char,
-        cs: *const FcCharSet,
-    ) -> FcBool;
-    fn FcPatternAddBool(p: *mut FcPattern, object: *const c_char, value: FcBool) -> FcBool;
-    fn FcPatternGetString(
-        p: *const FcPattern,
-        object: *const c_char,
-        n: c_int,
-        value: *mut *mut u8,
-    ) -> FcResult;
-    fn FcPatternGetInteger(
-        p: *const FcPattern,
-        object: *const c_char,
-        n: c_int,
-        value: *mut c_int,
-    ) -> FcResult;
-    fn FcPatternGetBool(
-        p: *const FcPattern,
-        object: *const c_char,
-        n: c_int,
-        value: *mut FcBool,
-    ) -> FcBool;
-    fn FcConfigSubstitute(config: *mut c_void, p: *mut FcPattern, kind: c_int) -> FcBool;
-    fn FcDefaultSubstitute(p: *mut FcPattern);
-    fn FcFontMatch(config: *mut c_void, p: *mut FcPattern, result: *mut FcResult)
-    -> *mut FcPattern;
-}
-
-const FC_TRUE: FcBool = 1;
-
-// Fontconfig property values (fontconfig.h).
+/// Fontconfig property values (fontconfig.h).
 const FC_HINT_NONE: c_int = 0;
 const FC_HINT_SLIGHT: c_int = 1;
 const FC_HINT_MEDIUM: c_int = 2;
@@ -1681,7 +1634,7 @@ unsafe fn fc_bool(pattern: *const FcPattern, object: &str) -> Option<bool> {
 unsafe fn fc_int(pattern: *const FcPattern, object: &str) -> Option<c_int> {
     let object = CString::new(object).ok()?;
     let mut value = 0;
-    (unsafe { FcPatternGetInteger(pattern, object.as_ptr(), 0, &mut value) } == FcResultMatch)
+    (unsafe { FcPatternGetInteger(pattern, object.as_ptr(), 0, &mut value) } == FC_RESULT_MATCH)
         .then_some(value)
 }
 
@@ -2096,7 +2049,7 @@ impl GlFont {
             let scalable_key = CString::new("scalable").ok()?;
             FcPatternAddBool(pat, scalable_key.as_ptr(), FC_TRUE);
             FcPatternAddCharSet(pat, charset_key.as_ptr(), charset);
-            FcConfigSubstitute(ptr::null_mut(), pat, FcMatchPattern);
+            FcConfigSubstitute(ptr::null_mut(), pat, FC_MATCH_PATTERN);
             FcDefaultSubstitute(pat);
             let mut result: FcResult = 1;
             let matched = FcFontMatch(ptr::null_mut(), pat, &mut result);
@@ -2105,15 +2058,15 @@ impl GlFont {
             if matched.is_null() {
                 return None;
             }
-            let mut file_ptr: *mut u8 = ptr::null_mut();
+            let mut file_ptr: *mut c_char = ptr::null_mut();
             let mut idx = 0;
             let has_file = FcPatternGetString(matched, file_key.as_ptr(), 0, &mut file_ptr)
-                == FcResultMatch
+                == FC_RESULT_MATCH
                 && !file_ptr.is_null();
             let _ = FcPatternGetInteger(matched, idx_key.as_ptr(), 0, &mut idx);
             let out = has_file.then(|| {
                 (
-                    CStr::from_ptr(file_ptr as *const c_char)
+                    CStr::from_ptr(file_ptr)
                         .to_string_lossy()
                         .into_owned(),
                     idx,
@@ -2556,7 +2509,7 @@ mod tests {
             FcPatternAddInteger(pattern, c"hintstyle".as_ptr(), FC_HINT_MEDIUM);
             FcPatternAddInteger(pattern, c"rgba".as_ptr(), FC_RGBA_BGR);
             FcPatternAddInteger(pattern, c"lcdfilter".as_ptr(), FC_LCD_LIGHT);
-            let hinting = FontHinting::from_xft_pattern(ptr::null_mut(), 0, pattern);
+            let hinting = FontHinting::from_xft_pattern(ptr::null_mut(), 0, pattern.cast());
             assert_eq!(hinting.lcd_order, 2);
             assert_eq!(
                 hinting.load_flags & (0xf << 16),
@@ -2572,7 +2525,7 @@ mod tests {
             FcPatternAddInteger(pattern, c"hintstyle".as_ptr(), FC_HINT_NONE);
             FcPatternAddInteger(pattern, c"rgba".as_ptr(), 5);
             FcPatternAddInteger(pattern, c"lcdfilter".as_ptr(), FC_LCD_NONE);
-            let hinting = FontHinting::from_xft_pattern(ptr::null_mut(), 0, pattern);
+            let hinting = FontHinting::from_xft_pattern(ptr::null_mut(), 0, pattern.cast());
             assert_eq!(hinting.lcd_order, 0);
             assert_ne!(hinting.load_flags & freetype_sys::FT_LOAD_NO_HINTING, 0);
             assert_eq!(hinting.lcd_filter, freetype_sys::FT_LCD_FILTER_NONE);
@@ -2846,12 +2799,10 @@ mod tests {
             // Bloom's final composite must respect the caller's scissor. Clip
             // to the left third and confirm the centre pixel stays cleared,
             // even though the offscreen blur was rendered across full width.
-            unsafe {
-                gl::Disable(gl::SCISSOR_TEST);
-                gl::Clear(gl::COLOR_BUFFER_BIT);
-                gl::Enable(gl::SCISSOR_TEST);
-                gl::Scissor(0, 0, 100, 40);
-            }
+            gl::Disable(gl::SCISSOR_TEST);
+            gl::Clear(gl::COLOR_BUFFER_BIT);
+            gl::Enable(gl::SCISSOR_TEST);
+            gl::Scissor(0, 0, 100, 40);
             let clipped = bloom
                 .render(gl.framebuffer(), 300, 40, 2.0, 1.0, None, || {
                     gl::Disable(gl::TEXTURE_2D);
@@ -2865,9 +2816,7 @@ mod tests {
                 })
                 .expect("clipped bloom render");
             assert!(clipped);
-            unsafe {
-                gl::Disable(gl::SCISSOR_TEST);
-            }
+            gl::Disable(gl::SCISSOR_TEST);
             assert_eq!(gl::GetError(), gl::NO_ERROR);
             let mut clipped_pixel = [0u8; 4];
             gl::ReadPixels(
