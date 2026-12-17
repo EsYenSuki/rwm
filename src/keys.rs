@@ -89,6 +89,11 @@ pub enum Action {
     Finder,
     FinderOcr,
     ClipboardToggle,
+    VolumeDown,
+    VolumeUp,
+    VolumeMute,
+    BrightnessDown,
+    BrightnessUp,
     Spawn(&'static str),
 }
 
@@ -166,27 +171,27 @@ pub fn bindings() -> Vec<Key> {
         Key {
             mods: 0,
             keysym: XF86XK_AudioLowerVolume,
-            action: Spawn("/usr/bin/pactl set-sink-volume 0 -5%"),
+            action: VolumeDown,
         },
         Key {
             mods: 0,
             keysym: XF86XK_AudioMute,
-            action: Spawn("/usr/bin/pactl set-sink-mute 0 toggle"),
+            action: VolumeMute,
         },
         Key {
             mods: 0,
             keysym: XF86XK_AudioRaiseVolume,
-            action: Spawn("/usr/bin/pactl set-sink-volume 0 +5%"),
+            action: VolumeUp,
         },
         Key {
             mods: 0,
             keysym: XF86XK_MonBrightnessUp,
-            action: Spawn("/usr/bin/light -A 5"),
+            action: BrightnessUp,
         },
         Key {
             mods: 0,
             keysym: XF86XK_MonBrightnessDown,
-            action: Spawn("/usr/bin/light -U 5"),
+            action: BrightnessDown,
         },
         Key {
             mods: MOD_4 | MOD_SHIFT,

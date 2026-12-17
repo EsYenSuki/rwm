@@ -1071,6 +1071,10 @@ pub struct NotificationManager {
     rx: Option<Receiver<Event>>,
     dbus: Option<Arc<Connection>>,
     finder_active: bool,
+    /// A volume/brightness OSD owns the center bar: keep notifications queued
+    /// and their timers paused until it times out.
+    center_deferred: bool,
+    defer_started: Option<Instant>,
     queue: VecDeque<Entry>,
     current: Option<Entry>,
     clip: Option<ClipPopup>,
@@ -1117,6 +1121,8 @@ impl NotificationManager {
             rx,
             dbus,
             finder_active: false,
+            center_deferred: false,
+            defer_started: None,
             queue: VecDeque::new(),
             current: None,
             clip: None,
@@ -1290,11 +1296,45 @@ impl NotificationManager {
         self.finder_active = active;
     }
 
+    /// Hold notifications while the volume/brightness OSD owns the center bar.
+    /// Timers on already-visible popups are paused and resumed by the same
+    /// elapsed amount, so a deferred notification still gets its full timeout.
+    pub fn set_center_deferred(&mut self, deferred: bool, now: Instant) {
+        if self.center_deferred == deferred {
+            return;
+        }
+        self.center_deferred = deferred;
+        if deferred {
+            self.defer_started = Some(now);
+            return;
+        }
+        if let Some(started) = self.defer_started.take() {
+            let paused = now.saturating_duration_since(started);
+            if let Some(current) = &mut self.current {
+                current.shown_at += paused;
+            }
+            if let Some(clip) = &mut self.clip {
+                clip.shown_at += paused;
+            }
+            if self.transition_pending {
+                self.transition_started += paused;
+            }
+            if let Some((_, started)) = &mut self.clip_decode {
+                *started += paused;
+            }
+            self.invalidate_frame();
+        }
+    }
+
+    pub fn is_center_deferred(&self) -> bool {
+        self.center_deferred
+    }
+
     /// Whether the shared center window belongs to the notification center.
     /// The 500 ms gap between notifications is deliberately excluded so the
     /// normal clock returns while the next popup is being promoted.
     pub fn is_center_active(&self) -> bool {
-        self.is_popup_active() || self.is_history_active()
+        !self.center_deferred && (self.is_popup_active() || self.is_history_active())
     }
 
     pub fn has_input_focus(&self) -> bool {
@@ -1320,6 +1360,9 @@ impl NotificationManager {
 
     pub fn next_tick(&self, now: Instant) -> Instant {
         let mut next = now + Duration::from_millis(100);
+        if self.center_deferred {
+            return next;
+        }
         if self.transition_pending {
             next = next.min(self.transition_started + NOTIFY_TRANSITION);
         }
@@ -1394,7 +1437,11 @@ impl NotificationManager {
                 Event::Close(id) => dirty |= self.close(id, bar_h),
             }
         }
-        dirty |= self.tick(bar_h, now);
+        // Events still arrive while an OSD owns the bar; they queue up and are
+        // shown after it times out, without spending any popup timeout.
+        if !self.center_deferred {
+            dirty |= self.tick(bar_h, now);
+        }
         Ok(dirty)
     }
 

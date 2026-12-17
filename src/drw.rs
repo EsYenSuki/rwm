@@ -1319,6 +1319,151 @@ impl Drw {
         }
     }
 
+    fn pack_osd_pixel(r: u8, g: u8, b: u8, a: u8) -> u32 {
+        let r = (r as u32 * a as u32 / 255) << 16;
+        let g = (g as u32 * a as u32 / 255) << 8;
+        let b = b as u32 * a as u32 / 255;
+        (a as u32) << 24 | r | g | b
+    }
+
+    /// Composite a freshly rasterized ARGB sprite into the offscreen drawable.
+    fn present_argb(&mut self, pixels: &[u32], w: u32, h: u32, x: i32, y: i32) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        if let Some((pixmap, picture)) = self.argb_picture(pixels, w, h) {
+            self.pic(x, y, w, h, picture);
+            unsafe {
+                xrender::XRenderFreePicture(self.dpy, picture);
+                xlib::XFreePixmap(self.dpy, pixmap);
+            }
+        }
+    }
+
+    /// Rounded fill with the SVG's horizontal `#B8FFC5` to `#87B990` gradient.
+    fn osd_fill_pixels(w: u32, h: u32, radius: f32) -> Vec<u32> {
+        let mut pixels = vec![0u32; (w * h) as usize];
+        let span = (w - 1).max(1) as f32;
+        for py in 0..h {
+            for px in 0..w {
+                let cov = crate::clipboard::rounded_coverage(
+                    px as f64,
+                    py as f64,
+                    w as f64,
+                    h as f64,
+                    radius as f64,
+                );
+                if cov <= 0.0 {
+                    continue;
+                }
+                let t = px as f32 / span;
+                let r = (184.0 + (135.0 - 184.0) * t).round() as u8;
+                let g = (255.0 + (185.0 - 255.0) * t).round() as u8;
+                let b = (197.0 + (144.0 - 197.0) * t).round() as u8;
+                let a = (cov * 255.0).round() as u8;
+                pixels[(py * w + px) as usize] = Self::pack_osd_pixel(r, g, b, a);
+            }
+        }
+        pixels
+    }
+
+    fn osd_point_in_poly(x: f32, y: f32, pts: &[(f32, f32)]) -> bool {
+        let mut inside = false;
+        let mut j = pts.len() - 1;
+        for i in 0..pts.len() {
+            let (xi, yi) = pts[i];
+            let (xj, yj) = pts[j];
+            if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+                inside = !inside;
+            }
+            j = i;
+        }
+        inside
+    }
+
+    /// Analytic coverage for the two vector icons. Coordinates are normalized
+    /// to a square so brightness and every volume level share one exact size.
+    fn osd_icon_hit(brightness: bool, value: i32, muted: bool, x: f32, y: f32) -> bool {
+        if brightness {
+            let dx = x - 0.5;
+            let dy = y - 0.5;
+            let d = (dx * dx + dy * dy).sqrt();
+            if (d - 0.22).abs() < 0.035 {
+                return true;
+            }
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::PI / 4.0;
+                let ux = a.cos();
+                let uy = a.sin();
+                let along = dx * ux + dy * uy;
+                let across = (-dx * uy + dy * ux).abs();
+                if along >= 0.34 && along <= 0.48 && across < 0.035 {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Speaker body, matching the reference polygon.
+        const SPEAKER: [(f32, f32); 6] = [
+            (0.70, 0.10),
+            (0.50, 0.30),
+            (0.16, 0.30),
+            (0.16, 0.70),
+            (0.50, 0.70),
+            (0.70, 0.90),
+        ];
+        if Self::osd_point_in_poly(x, y, &SPEAKER) {
+            return true;
+        }
+        if muted || value == 0 {
+            let u = x - 0.84;
+            let v = y - 0.5;
+            return u.abs() < 0.13
+                && v.abs() < 0.13
+                && ((u - v).abs() < 0.035 || (u + v).abs() < 0.035);
+        }
+        let dx = x - 0.70;
+        let dy = y - 0.5;
+        let d = (dx * dx + dy * dy).sqrt();
+        let radii: &[f32] = if value < 20 {
+            &[0.16]
+        } else if value < 55 {
+            &[0.28]
+        } else {
+            &[0.20, 0.34]
+        };
+        radii
+            .iter()
+            .any(|r| (d - r).abs() < 0.028 && dx > 0.0 && dy.abs() < dx * 1.2)
+    }
+
+    /// Rasterize one icon with 2x2 supersampling. The shape is fixed, so all
+    /// volume levels and brightness are exactly the same size.
+    fn osd_icon_pixels(brightness: bool, value: i32, muted: bool, size: u32) -> Vec<u32> {
+        let mut pixels = vec![0u32; (size * size) as usize];
+        for py in 0..size {
+            for px in 0..size {
+                let mut hits = 0u32;
+                for sy in 0..2 {
+                    for sx in 0..2 {
+                        let x = (px as f32 + (sx as f32 + 0.5) / 2.0) / size as f32;
+                        let y = (py as f32 + (sy as f32 + 0.5) / 2.0) / size as f32;
+                        if Self::osd_icon_hit(brightness, value, muted, x, y) {
+                            hits += 1;
+                        }
+                    }
+                }
+                if hits != 0 {
+                    let a = (hits * 255 / 4) as u8;
+                    pixels[(py * size + px) as usize] =
+                        Self::pack_osd_pixel(0xB8, 0xFF, 0xC5, a);
+                }
+            }
+        }
+        pixels
+    }
+
     /// Paints an antialiased battery gauge: rounded body, level fill,
     /// semicircular terminal, percentage and an optional charge bolt. The
     /// raster is cached as an XRender picture and only rebuilt on state change.
@@ -1471,6 +1616,161 @@ impl Drw {
         let (ty, th) = (BORDERPX + VERTPADBAR / 2, self.h as i32 - VERTPADBAR);
         self.clear_clip();
         self.text_transparent(m, x, ty, tcw, th, CLOCKPAD, clock, scheme.fg);
+    }
+
+    /// Volume/brightness OSD drawn into the center bar window.
+    /// Design: dark pill, green track, green fill, icon left, percentage right.
+    pub fn osd(
+        &mut self,
+        m: &Metrics,
+        w: i32,
+        h: i32,
+        brightness: bool,
+        value: i32,
+        fill_pct: f32,
+        muted: bool,
+    ) {
+        let value = value.clamp(0, 100);
+        let fill_pct = fill_pct.clamp(0.0, 100.0);
+        let bg = col(0x2E383F);
+        // Half-opacity green over the dark pill, matching the SVG's track.
+        let track: [f32; 4] = [
+            (0x87 as f32 / 255.0 * 0.5 + 0x2E as f32 / 255.0 * 0.5),
+            (0xC2 as f32 / 255.0 * 0.5 + 0x38 as f32 / 255.0 * 0.5),
+            (0x91 as f32 / 255.0 * 0.5 + 0x3F as f32 / 255.0 * 0.5),
+            1.0,
+        ];
+        let text_col = col(0xB8FFC5);
+
+        // The reference is a dark pill with the track inset and the icon and
+        // percentage outside it, on the dark background.
+        let outer_r = h / 2;
+        self.fill_rounded_rect(0, 0, w, h, outer_r, bg);
+
+        let icon_size = ((h as f32 * 0.42).round() as i32).max(1);
+        let percent_text = format!("{}%", value);
+        // Reserve "100%" width so the track stays the same size at every value.
+        let percent_slot = m.text_width("100%");
+        // Inner gaps use `pad`; the two outer edges use twice that, so the
+        // icon and percentage sit a little further inside the pill.
+        let pad = (h / 8).max(4);
+        let edge = 2 * pad;
+        let icon_x = edge;
+        let track_x = icon_x + icon_size + pad;
+        let track_w = (w - icon_size - percent_slot - 6 * pad).max(1);
+        let track_h = ((h as f32 * 0.48).round() as i32).max(1);
+        let track_y = (h - track_h) / 2;
+        let radius = track_h / 2;
+        // Right-align the number inside the fixed slot so "5%" and "100%"
+        // don't make the label look like it's shifting the layout.
+        let percent_x = track_x + track_w + pad + (percent_slot - m.text_width(&percent_text));
+
+        self.fill_rounded_rect(track_x, track_y, track_w, track_h, radius, track);
+
+        let fill_w = ((track_w as f32) * (fill_pct / 100.0)).round() as i32;
+        if fill_w > 0 {
+            let gradient = Self::osd_fill_pixels(
+                fill_w as u32,
+                track_h.max(1) as u32,
+                radius as f32,
+            );
+            self.clear_clip();
+            self.present_argb(&gradient, fill_w as u32, track_h as u32, track_x, track_y);
+        }
+
+        // The icon and percentage are drawn as one fixed-size group so the
+        // brightness icon and every volume state are exactly the same size.
+        let icon_y = (h - icon_size) / 2;
+        let icon_pixels = Self::osd_icon_pixels(
+            brightness,
+            value,
+            muted,
+            icon_size as u32,
+        );
+        self.clear_clip();
+        self.present_argb(&icon_pixels, icon_size as u32, icon_size as u32, icon_x, icon_y);
+
+        let percent_y = track_y;
+        self.text_transparent(
+            m,
+            percent_x,
+            percent_y,
+            m.text_width(&percent_text),
+            track_h,
+            0,
+            &percent_text,
+            text_col,
+        );
+    }
+
+    fn fill_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, c: [f32; 4]) {
+        if w <= 0 || h <= 0 { return; }
+        let r = radius.max(0).min(w / 2).min(h / 2);
+        // Fallback/simple: center rect + two side rects + rounded corners via small rects.
+        // For bar-sized elements this is enough and avoids extra pixmaps.
+        // Middle
+        self.rect(x + r, y, (w - 2 * r).max(0), h, c);
+        // Left/right caps
+        self.rect(x, y + r, r.max(0), (h - 2 * r).max(0), c);
+        self.rect(x + w - r, y + r, r.max(0), (h - 2 * r).max(0), c);
+        // Corners: approximate with coverage mask drawn as alpha pixels.
+        // Draw corner pixels using argb picture.
+        let size = r as u32;
+        if size == 0 { return; }
+        let mut pixels = vec![0u32; (size * size) as usize];
+        let (cr, cg, cb, ca) = ((c[0]*255.0) as u32, (c[1]*255.0) as u32, (c[2]*255.0) as u32, (c[3]*255.0) as u32);
+        for py in 0..size {
+            for px in 0..size {
+                // distance from corner circle center
+                let dx = (r as f64 - (px as f64 + 0.5)).max(0.0);
+                let dy = (r as f64 - (py as f64 + 0.5)).max(0.0);
+                let dist = (dx*dx + dy*dy).sqrt();
+                let cov = (r as f64 + 0.5 - dist).clamp(0.0, 1.0);
+                let a = ((ca as f64) * cov).round() as u32;
+                let pr = ((cr * a) / 255).min(255);
+                let pg = ((cg * a) / 255).min(255);
+                let pb = ((cb * a) / 255).min(255);
+                pixels[(py * size + px) as usize] = (a << 24) | (pr << 16) | (pg << 8) | pb;
+            }
+        }
+        if let Some((pm, pic)) = self.argb_picture(&pixels, size, size) {
+            // top-left
+            self.pic(x, y, size, size, pic);
+            // top-right (mirror horizontally)
+            let mut tr = pixels.clone();
+            for py in 0..size as usize { tr[py*size as usize..(py+1)*size as usize].reverse(); }
+            if let Some((pm2, pic2)) = self.argb_picture(&tr, size, size) {
+                self.pic(x + w - r, y, size, size, pic2);
+                unsafe { xrender::XRenderFreePicture(self.dpy, pic2); xlib::XFreePixmap(self.dpy, pm2); }
+            }
+            // bottom-left
+            let mut bl = pixels.clone();
+            bl.reverse();
+            // reverse rows
+            let mut bl2 = vec![0u32; pixels.len()];
+            for py in 0..size as usize {
+                let src = (size as usize - 1 - py) * size as usize;
+                bl2[py*size as usize..(py+1)*size as usize].copy_from_slice(&pixels[src..src+size as usize]);
+            }
+            if let Some((pm3, pic3)) = self.argb_picture(&bl2, size, size) {
+                self.pic(x, y + h - r, size, size, pic3);
+                unsafe { xrender::XRenderFreePicture(self.dpy, pic3); xlib::XFreePixmap(self.dpy, pm3); }
+            }
+            // bottom-right
+            let mut br = bl2.clone();
+            for py in 0..size as usize { br[py*size as usize..(py+1)*size as usize].reverse(); }
+            if let Some((pm4, pic4)) = self.argb_picture(&br, size, size) {
+                self.pic(x + w - r, y + h - r, size, size, pic4);
+                unsafe { xrender::XRenderFreePicture(self.dpy, pic4); xlib::XFreePixmap(self.dpy, pm4); }
+            }
+            unsafe { xrender::XRenderFreePicture(self.dpy, pic); xlib::XFreePixmap(self.dpy, pm); }
+        } else {
+            // fallback square corners
+            self.rect(x, y, r, r, c);
+            self.rect(x + w - r, y, r, r, c);
+            self.rect(x, y + h - r, r, r, c);
+            self.rect(x + w - r, y + h - r, r, r, c);
+        }
     }
 
     /// Returns the cached clock-text picture for this key, rasterizing it first

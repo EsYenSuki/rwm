@@ -87,6 +87,28 @@ const DRAG_FRAME: Duration = Duration::from_millis(16);
 /// titles advance on this same grid, so redraws never come from two timers
 /// with different phases. 1000 / 60 rounded up to whole microseconds.
 const BAR_TICK: Duration = Duration::from_micros(16_667);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OsdKind {
+    Volume,
+    Brightness,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Osd {
+    kind: OsdKind,
+    value: i32,
+    muted: bool,
+    shown_at: Instant,
+    width: i32,
+    /// Progress of the lighter-green fill animation.
+    anim_started: Instant,
+    fill_from: f32,
+    fill_value: f32,
+}
+
+const OSD_TIMEOUT: Duration = Duration::from_millis(1400);
+const OSD_FILL: Duration = Duration::from_millis(160);
 /// `poll()` has millisecond resolution, so accept a wakeup up to 1 ms early.
 /// Otherwise a 16 ms return skips the next 16.67 ms slot and halves the rate.
 const TICK_GRACE: Duration = Duration::from_millis(1);
@@ -836,6 +858,7 @@ enum CenterKind {
     History,
     Finder,
     Clipboard,
+    Osd,
 }
 
 /// The last click on a tray icon, used to associate a window the app maps in
@@ -1163,6 +1186,7 @@ pub struct Wm {
     /// True while a pointer grab drives a move/resize. Crossings forwarded
     /// through handle() must not reselect a window under the dragged client.
     pointer_grabbed: bool,
+    osd: Option<Osd>,
     /// Until this instant an EnterNotify must not change the selection. An
     /// explicit focus such as Alt+Tab warps the pointer, and that synthetic
     /// crossing can otherwise select a window stacked over the target.
@@ -1217,6 +1241,56 @@ pub fn spawn(cmd: &str) -> Result {
     let mut child = Command::new("sh");
     child.arg("-c").arg(cmd);
     spawn_command(child)
+}
+
+fn read_volume() -> Option<(i32, bool)> {
+    let out = Command::new("pactl")
+        .args(["get-sink-volume", "@DEFAULT_SINK@"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    // find first percentage like "42%"
+    let mut percent = None;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'%' {
+                if let Ok(v) = s[start..i].parse::<i32>() {
+                    percent = Some(v.clamp(0, 150));
+                    break;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let percent = percent?;
+    let mute_out = Command::new("pactl")
+        .args(["get-sink-mute", "@DEFAULT_SINK@"])
+        .output()
+        .ok()?;
+    let mute_s = String::from_utf8_lossy(&mute_out.stdout).to_ascii_lowercase();
+    let muted = mute_s.contains("yes");
+    Some((percent.min(100), muted))
+}
+
+fn read_brightness() -> Option<i32> {
+    // Try `light -G` (returns float like 50.00)
+    let out = Command::new("light").arg("-G").output().ok()?;
+    if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout);
+        let v: f32 = s.trim().parse().ok()?;
+        return Some(v.round().clamp(0.0, 100.0) as i32);
+    }
+    None
 }
 
 /// Bar windows use the root visual and depth, like C dwm. `Drw` creates its
@@ -1713,6 +1787,7 @@ impl Wm {
             focus_border: None,
             pointer_grabbed: false,
             focus_hold_until: Instant::now(),
+            osd: None,
             _cursor_loader: cursor_loader,
             supporting_wm_check: NONE,
             touchpad_input: None,
@@ -3625,6 +3700,8 @@ impl Wm {
                 crate::notification::CenterClass::Notification => CenterKind::Notification,
                 crate::notification::CenterClass::Dwm => CenterKind::Dwm,
             }
+        } else if mi == self.selmon && self.osd_active() {
+            CenterKind::Osd
         } else {
             CenterKind::Dwm
         }
@@ -3705,6 +3782,20 @@ impl Wm {
         }
     }
 
+    fn osd_target_width(bh: i32) -> i32 {
+        // Compact pill: close to the reference's aspect ratio while still
+        // leaving room for the icon and the percentage at bar height.
+        (bh * 6).clamp(180, 240)
+    }
+
+    fn osd_size(&self, bh: i32) -> (i32, i32) {
+        let w = self
+            .osd
+            .as_ref()
+            .map_or_else(|| Self::osd_target_width(bh), |o| o.width);
+        (w.max(1), bh)
+    }
+
     /// The gap available to the center section: `(left, right, cw)`, or `None`
     /// when the title and right bar leave no room for a `BARGAP` on each side.
     fn clock_gap(&self, mi: usize) -> Option<(i32, i32, i32)> {
@@ -3753,6 +3844,9 @@ impl Wm {
         }
         if self.clipboard.is_active() {
             return self.clipboard.query_is_empty();
+        }
+        if self.osd_active() {
+            return false;
         }
         !self.notification.is_center_active()
     }
@@ -3946,6 +4040,11 @@ impl Wm {
             && !finder_center
             && !clipboard_center
             && self.notification.is_center_active();
+        let osd_center = mi == self.selmon
+            && !finder_center
+            && !clipboard_center
+            && !notification_center
+            && self.osd_active();
         let mut show_clock = if finder_center {
             if let Some((cx, cy, cw, ch)) = self.finder_place(mi) {
                 self.place_cached(m.barcenterwin, cx, cy, cw as i32, ch as i32)?;
@@ -3960,6 +4059,13 @@ impl Wm {
             if let Some((cx, _width)) = self.clock_place(mi) {
                 let (nw, nh) = self.notification.popup_size(bh);
                 self.place_cached(m.barcenterwin, cx, m.by, nw as i32, nh as i32)?;
+            }
+            self.clock_place(mi).is_some()
+        } else if osd_center {
+            if let Some((cx, _cw)) = self.clock_place(mi) {
+                let (ow, oh) = self.osd_size(bh);
+                let ox = cx + (self.metrics.text_width(&self.clock) + 2 * CLOCKPAD - ow) / 2;
+                self.place_cached(m.barcenterwin, ox, m.by, ow, oh)?;
             }
             self.clock_place(mi).is_some()
         } else {
@@ -4224,6 +4330,7 @@ impl Wm {
             CenterKind::Clipboard => b"clipboard\0clipboard\0",
             CenterKind::Notification => b"notification\0notify\0",
             CenterKind::History => b"notification-history\0notify\0",
+            CenterKind::Osd => b"state-notify\0state-notify\0",
             CenterKind::Dwm => b"dwm\0dwm\0",
         };
         self.conn
@@ -6198,7 +6305,10 @@ impl Wm {
             clipboard_next,
             self.bar_suspended,
         );
-        let next = if !self.bar_suspended && self.notification.is_active() {
+        let next = if !self.bar_suspended
+            && self.notification.is_active()
+            && !self.notification.is_center_deferred()
+        {
             next.min(self.notification.next_tick(now))
         } else {
             next
@@ -6225,6 +6335,12 @@ impl Wm {
         for m in &self.monitors {
             if let Some(deadline) = m.dock.next_deadline() {
                 next = next.min(deadline);
+            }
+        }
+        if let Some(osd) = self.osd {
+            next = next.min(osd.shown_at + OSD_TIMEOUT);
+            if (osd.fill_value - osd.value as f32).abs() > 0.5 {
+                next = next.min(osd.anim_started + OSD_FILL);
             }
         }
         next
@@ -6337,6 +6453,7 @@ impl Wm {
             return Ok(());
         }
         self.remember_clipboard_focus()?;
+        self.dismiss_osd();
         self.clipboard.open();
         self.set_bar_class(self.selmon)?;
         self.stack_finder(self.selmon, true)?;
@@ -6610,6 +6727,7 @@ impl Wm {
             return Ok(());
         }
         self.remember_finder_focus()?;
+        self.dismiss_osd();
         self.finder.open();
         self.set_bar_class(self.selmon)?;
         self.stack_finder(self.selmon, true)?;
@@ -6777,12 +6895,17 @@ impl Wm {
     /// and focus did not change is not touched at all, so PipeWire noise cannot
     /// keep the compositor busy.
     fn draw_clock(&mut self, mi: usize) -> Result {
+        // Finder, the clipboard and a live notification own the shared center
+        // window before the OSD does; the OSD is dismissed when those open.
         if mi == self.selmon
             && (self.finder.is_active()
                 || self.clipboard.is_active()
                 || self.notification.is_center_active())
         {
             return self.draw_clock_text(mi);
+        }
+        if mi == self.selmon && self.osd_active() {
+            return self.draw_osd(mi);
         }
         let m = &self.monitors[mi];
         let Some((x, w)) = self.clock_place(mi) else {
@@ -6826,6 +6949,65 @@ impl Wm {
         }
 
         self.draw_clock_text(mi)
+    }
+
+    /// Draws a volume/brightness OSD in the center bar window.
+    fn draw_osd(&mut self, mi: usize) -> Result {
+        let Some(osd) = self.osd else { return Ok(()); };
+        let m = &self.monitors[mi];
+        let bh = self.bar_h();
+        let (ow, oh) = self.osd_size(bh);
+        let Some((cx, _cw)) = self.clock_place(mi) else { return Ok(()); };
+        let base_w = self.metrics.text_width(&self.clock) + 2 * CLOCKPAD;
+        let ox = cx + (base_w - ow) / 2;
+        let vizwin = m.barcenterwin;
+        let y = m.by;
+        let key = ClockDrawn {
+            x: ox,
+            y,
+            w: ow,
+            text: format!(
+                "osd:{:?}:{}:{}:{}:{}",
+                osd.kind,
+                osd.value,
+                osd.muted,
+                ow,
+                osd.fill_value.round() as i32
+            ),
+            edge_left: true,
+            edge_right: true,
+            roll: None,
+        };
+        let forced = self.force_windows.borrow().contains(&vizwin);
+        if forced || self.clock_drawn.borrow().get(&vizwin) != Some(&key) {
+            let (dw, dh) = (ow.max(1) as u32, oh.max(1) as u32);
+            self.place_cached(vizwin, ox, y, ow, oh)?;
+            self.conn.flush()?;
+            self.drw.resize(dw, dh);
+            let is_brightness = matches!(osd.kind, OsdKind::Brightness);
+            self.drw.osd(
+                &self.metrics,
+                dw as i32,
+                dh as i32,
+                is_brightness,
+                osd.value,
+                osd.fill_value,
+                osd.muted,
+            );
+            if self.finder_argb_visual != 0 && !self.finder_argb_visual_ptr.is_null() {
+                self.drw.present_picture(
+                    self.drw.picture(),
+                    vizwin as x11::xlib::Window,
+                    self.finder_argb_visual_ptr,
+                    dw,
+                    dh,
+                );
+            } else {
+                self.drw.map(vizwin as x11::xlib::Window, dw, dh);
+            }
+            self.clock_drawn.borrow_mut().insert(vizwin, key);
+        }
+        Ok(())
     }
 
     /// Draws the fixed text clock window over monitor `mi`'s center. Finder and
@@ -8679,12 +8861,16 @@ impl Wm {
         // fullscreen early return below.
         self.refresh_docks(Instant::now())?;
         let mut bars = std::mem::take(&mut self.bar_dirty) | clipboard_capture;
+        let now = Instant::now();
+        if self.tick_osd(now) {
+            bars = true;
+        }
         if self.bar_suspended && !bars && !self.finder.is_active() && !self.clipboard.is_active() {
             // Keep draining notification events with fullscreen=true so they
             // are filed in history instead of popping up when fullscreen ends.
             // Everything else (PipeWire sampling, status, scrolling titles and
             // bar/X work) is suspended while the pointer's bar is unmapped.
-            let _ = self.notification.poll(true, self.bar_h(), Instant::now())?;
+            let _ = self.notification.poll(true, self.bar_h(), now)?;
             return Ok(());
         }
         let finder_dirty = self.finder.tick()?;
@@ -8701,6 +8887,12 @@ impl Wm {
         // newest notice so that copy is not held until the next refresh.
         let clipboard_notice = self.clipboard.take_notice().or(clipboard_notice);
         let clipboard_active = self.clipboard.is_active();
+        // A popup can also open itself from an async worker. Whichever path
+        // took the center window, the OSD must not keep fighting for it.
+        if (finder_active || clipboard_active) && self.osd.is_some() {
+            self.dismiss_osd();
+            bars = true;
+        }
         self.notification
             .set_finder_active(finder_active || clipboard_active);
         bars |= finder_dirty;
@@ -8728,10 +8920,7 @@ impl Wm {
                 bars = true;
             }
         }
-        if self
-            .notification
-            .poll(fullscreen, self.bar_h(), Instant::now())?
-        {
+        if self.notification.poll(fullscreen, self.bar_h(), now)? {
             bars = true;
         }
         self.sync_center_class()?;
@@ -10670,6 +10859,136 @@ impl Wm {
         Ok(())
     }
 
+    /// Finder and the clipboard always win over the OSD: close it immediately
+    /// so the two never fight over `barcenterwin`.
+    fn dismiss_osd(&mut self) {
+        if self.osd.take().is_none() {
+            return;
+        }
+        self.notification.set_center_deferred(false, Instant::now());
+        let _ = self.sync_center_class();
+        let win = self.monitors[self.selmon].barcenterwin;
+        if win != 0 {
+            self.force_windows.borrow_mut().insert(win);
+        }
+        self.bar_dirty = true;
+    }
+
+    fn show_osd(&mut self, kind: OsdKind, value: i32, muted: bool) {
+        // Do not pop an OSD over a modal launcher or the clipboard strip.
+        if self.finder.is_active() || self.clipboard.is_active() {
+            return;
+        }
+        let now = Instant::now();
+        let width = Self::osd_target_width(self.bar_h());
+        // Animate from the fill the user currently sees (including mid-animation),
+        // so rapid key presses never jump to a stale or guessed value.
+        let fill_from = self.osd.as_ref().map_or(value as f32, |o| o.fill_value);
+        self.osd = Some(Osd {
+            kind,
+            value: value.clamp(0, 100),
+            muted,
+            shown_at: now,
+            width,
+            anim_started: now,
+            fill_from,
+            fill_value: fill_from,
+        });
+        // Notifications keep arriving, but stay off the center bar until the
+        // OSD's timeout releases them.
+        self.notification.set_center_deferred(true, now);
+        // Expose the OSD via the center window's WM_CLASS as `state-notify`.
+        let _ = self.sync_center_class();
+        // Force redraw of center bar on selected monitor.
+        let win = self.monitors[self.selmon].barcenterwin;
+        if win != 0 {
+            self.force_windows.borrow_mut().insert(win);
+        }
+        self.bar_dirty = true;
+    }
+
+    fn osd_active(&self) -> bool {
+        self.osd
+            .as_ref()
+            .is_some_and(|o| o.shown_at.elapsed() < OSD_TIMEOUT)
+    }
+
+    fn osd_active_on(&self, mi: usize) -> bool {
+        mi == self.selmon && self.osd_active()
+    }
+
+    fn tick_osd(&mut self, now: Instant) -> bool {
+        if self
+            .osd
+            .as_ref()
+            .is_some_and(|o| now.saturating_duration_since(o.shown_at) >= OSD_TIMEOUT)
+        {
+            self.dismiss_osd();
+            return true;
+        }
+        let mut changed = false;
+        if let Some(o) = self.osd.as_mut() {
+            let elapsed = now.saturating_duration_since(o.anim_started);
+            let t =
+                (elapsed.as_millis().min(OSD_FILL.as_millis()) as f32) / OSD_FILL.as_millis() as f32;
+            let eased = 1.0 - (1.0 - t).powi(3);
+            let fill = o.fill_from + ((o.value as f32 - o.fill_from) * eased);
+            // Snap at the end so the displayed bar always lands on the real value.
+            let fill = if t >= 1.0 { o.value as f32 } else { fill };
+            if (fill - o.fill_value).abs() >= 0.5 || (t >= 1.0 && (fill - o.fill_value).abs() > f32::EPSILON) {
+                o.fill_value = fill;
+                changed = true;
+            }
+        }
+        if changed {
+            self.bar_dirty = true;
+        }
+        changed
+    }
+
+    fn adjust_volume(&mut self, delta: i32) -> Result {
+        // Read current state first, compute the target, then apply it. This
+        // avoids the old race (spawn + immediate read saw the old value) and
+        // makes repeated presses deterministic.
+        let (current, muted) = read_volume().unwrap_or_else(|| {
+            self.osd
+                .as_ref()
+                .filter(|o| matches!(o.kind, OsdKind::Volume))
+                .map_or((0, false), |o| (o.value, o.muted))
+        });
+        let target = (current + delta).clamp(0, 100);
+        spawn(&format!("/usr/bin/pactl set-sink-volume @DEFAULT_SINK@ {target}%"))?;
+        self.show_osd(OsdKind::Volume, target, muted);
+        Ok(())
+    }
+
+    fn toggle_mute(&mut self) -> Result {
+        let (value, muted) = read_volume().unwrap_or_else(|| {
+            self.osd
+                .as_ref()
+                .filter(|o| matches!(o.kind, OsdKind::Volume))
+                .map_or((0, false), |o| (o.value, o.muted))
+        });
+        let target_muted = !muted;
+        let arg = if target_muted { "1" } else { "0" };
+        spawn(&format!("/usr/bin/pactl set-sink-mute @DEFAULT_SINK@ {arg}"))?;
+        self.show_osd(OsdKind::Volume, value, target_muted);
+        Ok(())
+    }
+
+    fn adjust_brightness(&mut self, delta: i32) -> Result {
+        let current = read_brightness().unwrap_or_else(|| {
+            self.osd
+                .as_ref()
+                .filter(|o| matches!(o.kind, OsdKind::Brightness))
+                .map_or(0, |o| o.value)
+        });
+        let target = (current + delta).clamp(0, 100);
+        spawn(&format!("/usr/bin/light -S {target}"))?;
+        self.show_osd(OsdKind::Brightness, target, false);
+        Ok(())
+    }
+
     fn run(&mut self, action: Action) -> Result {
         match action {
             Action::View(t) => self.view(t),
@@ -10717,6 +11036,11 @@ impl Wm {
                 self.restart = true;
                 Ok(())
             }
+            Action::VolumeDown => self.adjust_volume(-5),
+            Action::VolumeUp => self.adjust_volume(5),
+            Action::VolumeMute => self.toggle_mute(),
+            Action::BrightnessDown => self.adjust_brightness(-5),
+            Action::BrightnessUp => self.adjust_brightness(5),
             Action::Spawn(cmd) => spawn(cmd),
         }
     }
