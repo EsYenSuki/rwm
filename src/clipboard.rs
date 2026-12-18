@@ -705,6 +705,9 @@ pub struct Clipboard {
     capture_started: Option<Instant>,
     outgoing: Vec<OutgoingTransfer>,
     owned: Option<Item>,
+    /// Set when `owned` changed and we must claim CLIPBOARD ownership on the WM
+    /// connection. This keeps clipboard alive after the source app closes.
+    needs_claim: bool,
     next_id: u64,
     caret_base: Instant,
     caret_visible: bool,
@@ -1369,6 +1372,7 @@ impl Clipboard {
             capture_started: None,
             outgoing: Vec::new(),
             owned: None,
+            needs_claim: false,
             next_id: now_secs(),
             caret_base: Instant::now(),
             caret_visible: true,
@@ -1509,14 +1513,28 @@ impl Clipboard {
         if event.selection != self.atoms.clipboard {
             return Ok(());
         }
-        if event.owner == NONE || event.owner == self.window {
-            // Ownership moved to us or was cleared; any worker still reading
-            // the previous owner now holds stale data.
+        if event.owner == self.window {
+            // Ownership moved to us; any worker still reading the previous
+            // owner now holds stale data.
             self.capture_gen = self.capture_gen.wrapping_add(1);
             self.capture_rx = None;
             self.capture_started = None;
+            self.needs_claim = false;
             return Ok(());
         }
+        if event.owner == NONE {
+            // Selection cleared. Cancel stale capture. If we already have data,
+            // reclaim so clipboard survives source app exit.
+            self.capture_gen = self.capture_gen.wrapping_add(1);
+            self.capture_rx = None;
+            self.capture_started = None;
+            if self.owned.is_some() {
+                self.needs_claim = true;
+            }
+            return Ok(());
+        }
+        // New external owner: do not claim stale data over it.
+        self.needs_claim = false;
         // Read the new selection on a worker connection. The copying app may
         // not answer for a while (or may not run its event loop at all), and
         // doing this on the WM connection would freeze every client waiting
@@ -1853,6 +1871,12 @@ impl Clipboard {
             text: item.text.clone().or_else(|| item.uri.clone()),
             png: item.image.clone(),
         });
+        // Own the selection immediately so the data survives source app close.
+        // This is the fast path users expect: copy -> close source -> paste.
+        // Claim is deferred to the WM event loop (same X connection) to avoid
+        // cross-connection races; flush_claim() is called from refresh().
+        self.owned = Some(item.clone());
+        self.needs_claim = true;
         self.items.insert(0, item);
         self.trim_items();
         self.rebuild_candidates();
@@ -2544,6 +2568,29 @@ impl Clipboard {
         }
     }
 
+    pub fn needs_claim(&self) -> bool {
+        self.needs_claim && self.owned.is_some()
+    }
+
+    /// Claim CLIPBOARD ownership on the WM connection. This must be done on the
+    /// same connection the WM polls, so Xfixes/SelectionRequest events are
+    /// delivered correctly. No-op when there is nothing to claim.
+    pub fn flush_claim(&mut self, conn: &RustConnection) -> Result {
+        if !self.needs_claim {
+            return Ok(());
+        }
+        let Some(_) = self.owned.as_ref() else {
+            self.needs_claim = false;
+            return Ok(());
+        };
+        conn.set_selection_owner(self.window, self.atoms.clipboard, CURRENT_TIME)?
+            .check()?;
+        // Flush now: pastes from other clients can arrive immediately.
+        conn.flush()?;
+        self.needs_claim = false;
+        Ok(())
+    }
+
     fn take_selected(&mut self, conn: &RustConnection) -> Result {
         let Some(&item_index) = self.visible.get(self.selected) else {
             return Ok(());
@@ -2559,8 +2606,8 @@ impl Clipboard {
             self.rebuild_candidates();
         }
         self.owned = Some(self.items[0].clone());
-        conn.set_selection_owner(self.window, self.atoms.clipboard, CURRENT_TIME)?
-            .check()?;
+        self.needs_claim = true;
+        self.flush_claim(conn)?;
         self.close();
         Ok(())
     }
@@ -4511,6 +4558,7 @@ mod tests {
             capture_started: None,
             outgoing: Vec::new(),
             owned: None,
+            needs_claim: false,
             next_id: 0,
             caret_base: Instant::now(),
             caret_visible: true,
@@ -4824,6 +4872,7 @@ mod tests {
             capture_started: None,
             outgoing: Vec::new(),
             owned: None,
+            needs_claim: false,
             next_id: 0,
             caret_base: Instant::now(),
             caret_visible: true,
@@ -4918,6 +4967,7 @@ mod tests {
             capture_started: None,
             outgoing: Vec::new(),
             owned: None,
+            needs_claim: false,
             next_id: 0,
             caret_base: Instant::now(),
             caret_visible: true,

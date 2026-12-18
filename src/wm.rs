@@ -8888,6 +8888,13 @@ impl Wm {
         // taking the notice so a new copy appears in this frame.
         let clipboard_capture = self.clipboard.poll_capture(Instant::now());
         let clipboard_notice = self.clipboard.take_notice();
+        // Claim ownership on the WM X connection immediately after capture.
+        // This makes rwm the CLIPBOARD owner so the data survives source close.
+        if self.clipboard.needs_claim() {
+            if let Err(err) = self.clipboard.flush_claim(&self.conn) {
+                eprintln!("rwm: clipboard: claim failed: {err}");
+            }
+        }
         // A transition forces bar_dirty above, so the frame that enters or
         // leaves fullscreen still runs the full path. Steady-state timed ticks
         // while fullscreen take the cheap path below.
