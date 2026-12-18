@@ -621,7 +621,10 @@ impl MapTracking {
         self.mapped = true;
     }
 
-    /// True when this UnmapNotify came from the client and should iconify it.
+    /// True when a server-generated UnmapNotify came from the client and should
+    /// iconify it. Synthetic UnmapNotify events must not go through here: they
+    /// are ICCCM withdrawals and must leave `pending_unmaps` alone, because our
+    /// own real event may still be waiting in the queue behind them.
     fn consume_unmap(&mut self) -> bool {
         if self.pending_unmaps > 0 {
             self.pending_unmaps -= 1;
@@ -632,6 +635,13 @@ impl MapTracking {
             return true;
         }
         false
+    }
+
+    /// ICCCM §4.1.4: a client withdrawing a window unmaps it and sends a
+    /// synthetic UnmapNotify. Mark it unmapped without consuming an in-flight
+    /// unmap of ours, since the synthetic event can arrive before that real one.
+    fn withdraw(&mut self) {
+        self.mapped = false;
     }
 }
 
@@ -1290,7 +1300,7 @@ fn read_volume() -> Option<(i32, bool)> {
         .ok()?;
     let mute_s = String::from_utf8_lossy(&mute_out.stdout).to_ascii_lowercase();
     let muted = mute_s.contains("yes");
-    Some((percent.min(100), muted))
+    Some((percent, muted))
 }
 
 fn read_brightness() -> Option<i32> {
@@ -5013,9 +5023,9 @@ impl Wm {
         Ok(())
     }
 
-    /// Consume one UnmapNotify. Returns true when it was caused by the client
-    /// (rather than by an UnmapWindow request of ours) and the client was
-    /// believed mapped at the time.
+    /// Consume one server-generated UnmapNotify. Returns true when it was
+    /// caused by the client (rather than by an UnmapWindow request of ours) and
+    /// the client was believed mapped at the time.
     fn consume_client_unmap(&self, win: Window) -> bool {
         let withdrawn = {
             let mut maps = self.client_maps.borrow_mut();
@@ -5028,6 +5038,19 @@ impl Wm {
             let _ = self.sync_map_state(win);
         }
         withdrawn
+    }
+
+    /// A client sent an ICCCM synthetic UnmapNotify to withdraw `win`. It is a
+    /// withdrawal even when the window was already unmapped by a tag switch,
+    /// where X emits no event for the client's own unmap. Keeping the client
+    /// hidden is what stops the next arrange() from mapping an empty frame.
+    fn client_withdraw(&mut self, win: Window) -> Result {
+        if let Some(state) = self.client_maps.borrow_mut().get_mut(&win) {
+            state.withdraw();
+        }
+        self.set_hidden(win, true)?;
+        self.arrange()?;
+        Ok(())
     }
 
     /// Unmap a client that is not visible on the current tag set.
@@ -9351,6 +9374,10 @@ impl Wm {
     }
 
     pub fn handle(&mut self, event: Event) -> Result {
+        // Keep the SendEvent bit before the event is destructured. ICCCM
+        // withdrawals arrive as synthetic UnmapNotify events, while rwm's own
+        // unmap requests produce real ones that must still be counted.
+        let sent_event = event.sent_event();
         // Selection traffic for the clipboard's hidden owner window must reach
         // the clipboard even while Finder or the strip is modal: a new copy can
         // arrive, and other clients can request the CLIPBOARD we own.
@@ -9622,6 +9649,17 @@ impl Wm {
                     && self.tray.set_visible(e.window, false)
                 {
                     self.relayout_tray()?;
+                }
+                // A client-sent UnmapNotify is an ICCCM withdrawal. In
+                // particular, a client may withdraw while rwm has already
+                // unmapped it for another tag; X emits no event for that second
+                // unmap, so this synthetic event is the only signal we get.
+                // Do not run it through consume_client_unmap(): a real unmap of
+                // ours can still be in flight and must keep its own marker.
+                if sent_event && !e.from_configure && self.is_managed(e.window) {
+                    self.client_withdraw(e.window)?;
+                    self.bar_dirty = true;
+                    return Ok(());
                 }
                 if !self.consume_client_unmap(e.window) {
                     return Ok(());
@@ -10893,12 +10931,15 @@ impl Wm {
         }
         let now = Instant::now();
         let width = Self::osd_target_width(self.bar_h());
+        let max_value = if matches!(kind, OsdKind::Volume) { 150 } else { 100 };
+        let value = value.clamp(0, max_value);
+        let fill_target = (value.min(100)) as f32;
         // Animate from the fill the user currently sees (including mid-animation),
         // so rapid key presses never jump to a stale or guessed value.
-        let fill_from = self.osd.as_ref().map_or(value as f32, |o| o.fill_value);
+        let fill_from = self.osd.as_ref().map_or(fill_target, |o| o.fill_value);
         self.osd = Some(Osd {
             kind,
-            value: value.clamp(0, 100),
+            value,
             muted,
             shown_at: now,
             width,
@@ -10945,9 +10986,10 @@ impl Wm {
             let t =
                 (elapsed.as_millis().min(OSD_FILL.as_millis()) as f32) / OSD_FILL.as_millis() as f32;
             let eased = 1.0 - (1.0 - t).powi(3);
-            let fill = o.fill_from + ((o.value as f32 - o.fill_from) * eased);
-            // Snap at the end so the displayed bar always lands on the real value.
-            let fill = if t >= 1.0 { o.value as f32 } else { fill };
+            let target_fill = (o.value.min(100)) as f32;
+            let fill = o.fill_from + ((target_fill - o.fill_from) * eased);
+            // Snap at the end so the displayed bar always lands on the real fill target.
+            let fill = if t >= 1.0 { target_fill } else { fill };
             if (fill - o.fill_value).abs() >= 0.5 || (t >= 1.0 && (fill - o.fill_value).abs() > f32::EPSILON) {
                 o.fill_value = fill;
                 changed = true;
@@ -10959,33 +11001,37 @@ impl Wm {
         changed
     }
 
+    fn volume_visual_state(&self) -> Option<(i32, bool)> {
+        self.osd
+            .as_ref()
+            .filter(|o| matches!(o.kind, OsdKind::Volume))
+            .map(|o| (o.value, o.muted))
+    }
+
     fn adjust_volume(&mut self, delta: i32) -> Result {
-        // Read current state first, compute the target, then apply it. This
-        // avoids the old race (spawn + immediate read saw the old value) and
-        // makes repeated presses deterministic.
-        let (current, muted) = read_volume().unwrap_or_else(|| {
-            self.osd
-                .as_ref()
-                .filter(|o| matches!(o.kind, OsdKind::Volume))
-                .map_or((0, false), |o| (o.value, o.muted))
-        });
-        let target = (current + delta).clamp(0, 100);
-        spawn(&format!("/usr/bin/pactl set-sink-volume @DEFAULT_SINK@ {target}%"))?;
+        // One-way update: use the current visual state as the source of truth for
+        // repeated presses, so async pactl applies and sink switches cannot race
+        // the next keypress back to a stale/default value. Only read the real sink
+        // when there is no active volume visual to continue from.
+        let (current, muted) = self
+            .volume_visual_state()
+            .or_else(read_volume)
+            .unwrap_or((0, false));
+        let target = (current + delta).clamp(0, 150);
         self.show_osd(OsdKind::Volume, target, muted);
+        spawn(&format!("/usr/bin/pactl set-sink-volume @DEFAULT_SINK@ {target}%"))?;
         Ok(())
     }
 
     fn toggle_mute(&mut self) -> Result {
-        let (value, muted) = read_volume().unwrap_or_else(|| {
-            self.osd
-                .as_ref()
-                .filter(|o| matches!(o.kind, OsdKind::Volume))
-                .map_or((0, false), |o| (o.value, o.muted))
-        });
+        let (value, muted) = self
+            .volume_visual_state()
+            .or_else(read_volume)
+            .unwrap_or((0, false));
         let target_muted = !muted;
         let arg = if target_muted { "1" } else { "0" };
-        spawn(&format!("/usr/bin/pactl set-sink-mute @DEFAULT_SINK@ {arg}"))?;
         self.show_osd(OsdKind::Volume, value, target_muted);
+        spawn(&format!("/usr/bin/pactl set-sink-mute @DEFAULT_SINK@ {arg}"))?;
         Ok(())
     }
 
@@ -13728,6 +13774,22 @@ mod tests {
         assert!(state.consume_unmap());
         assert!(!state.mapped);
         assert!(!state.consume_unmap());
+    }
+
+    #[test]
+    fn synthetic_withdraw_does_not_consume_our_unmap() {
+        let mut state = MapTracking {
+            mapped: true,
+            ..Default::default()
+        };
+        assert!(state.unmap()); // rwm hid the window for a tag switch
+        state.withdraw(); // client withdrew while already unmapped
+        assert!(!state.mapped);
+        assert_eq!(state.pending_unmaps, 1);
+        // The real UnmapNotify from our own request is still in the queue and
+        // must be attributed to us, not mistaken for another client withdraw.
+        assert!(!state.consume_unmap());
+        assert_eq!(state.pending_unmaps, 0);
     }
 
     #[test]

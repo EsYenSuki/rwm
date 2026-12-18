@@ -1631,7 +1631,7 @@ impl Drw {
         fill_pct: f32,
         muted: bool,
     ) {
-        let value = value.clamp(0, 100);
+        let value = value.max(0);
         let fill_pct = fill_pct.clamp(0.0, 100.0);
         let bg = col(0x2E383F);
         // Half-opacity green over the dark pill, matching the SVG's track.
