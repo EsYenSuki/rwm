@@ -5,6 +5,7 @@ mod bar;
 mod clipboard;
 mod clock;
 mod config;
+mod dim;
 mod dock;
 mod drw;
 mod egl;

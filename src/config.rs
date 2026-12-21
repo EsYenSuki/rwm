@@ -198,6 +198,10 @@ pub const CLIPBOARD_MAX_ITEMS: usize = 100;
 pub const CLIPBOARD_MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 /// Delay before a dirty clipboard index is flushed to disk.
 pub const CLIPBOARD_SAVE_DELAY_MS: u64 = 750;
+/// Keep X's screen-saver timeout and DPMS off while an MPRIS player reports
+/// playback. Paused players do not inhibit, so an idle desktop still dims as
+/// usual once playback stops.
+pub const INHIBIT_DIM_WHILE_PLAYING: bool = true;
 /// config.def.h `smartgaps`: no outer gap when a monitor shows one window.
 pub const SMARTGAPS: bool = false;
 

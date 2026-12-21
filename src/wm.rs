@@ -1124,6 +1124,9 @@ pub struct Wm {
     status: crate::status::StatusSampler,
     mpris_rx: Receiver<crate::mpris::Snapshot>,
     mpris: crate::mpris::Snapshot,
+    /// Disables X's screen-saver/DPMS while MPRIS reports playback, so a
+    /// video left running does not dim the monitor after the idle timeout.
+    dim: crate::dim::DimGuard,
     yt_rx: Receiver<crate::rwm_bridge::YoutubeState>,
     yt: crate::rwm_bridge::YoutubeState,
     yt_last_seen: Option<Instant>,
@@ -1207,6 +1210,9 @@ pub struct Wm {
     /// True while a pointer grab drives a move/resize. Crossings forwarded
     /// through handle() must not reselect a window under the dragged client.
     pointer_grabbed: bool,
+    /// Keybind actions pressed while a pointer drag/resize is active. They are
+    /// applied after the grab ends so they cannot interrupt the drag.
+    deferred_actions: Vec<Action>,
     osd: Option<Osd>,
     /// Until this instant an EnterNotify must not change the selection. An
     /// explicit focus such as Alt+Tab warps the pointer, and that synthetic
@@ -1539,6 +1545,7 @@ impl Wm {
 
         let mpris_rx = crate::mpris::start_monitor();
         let mpris = crate::mpris::Snapshot::default();
+        let dim = crate::dim::DimGuard::new();
         let yt_rx = crate::rwm_bridge::start_monitor();
         let yt = crate::rwm_bridge::YoutubeState::default();
         let notification_handle = match crate::notification::start_service() {
@@ -1771,6 +1778,7 @@ impl Wm {
             status,
             mpris_rx,
             mpris,
+            dim,
             yt_rx,
             yt,
             yt_last_seen: None,
@@ -1807,6 +1815,7 @@ impl Wm {
             intended_focus: None,
             focus_border: None,
             pointer_grabbed: false,
+            deferred_actions: Vec::new(),
             focus_hold_until: Instant::now(),
             osd: None,
             _cursor_loader: cursor_loader,
@@ -3779,13 +3788,14 @@ impl Wm {
     }
 
     /// Whether the audio growth applies to this monitor. Only the monitor
-    /// under the pointer animates, and not while Finder, clipboard or
-    /// notification history owns the center window.
+    /// under the pointer animates, and not while Finder, clipboard,
+    /// notification history, or the volume/brightness OSD owns the center window.
     fn clock_animated(&self, mi: usize) -> bool {
         mi == self.selmon
             && !self.finder.is_active()
             && !self.clipboard.is_active()
             && !self.notification.is_center_active()
+            && !self.osd_active()
     }
 
     fn clock_left_extra(&self, mi: usize) -> i32 {
@@ -6052,6 +6062,10 @@ impl Wm {
         if latest.is_none() && !yt_changed {
             // Still refresh periodically while yt is active so progress advances smoothly.
             if !self.yt.present {
+                // The bridge may have gone stale while the merged snapshot was
+                // still marked playing. `latest` is None here, so no native
+                // player is left to hold the dim guard.
+                self.dim.set_inhibited(false);
                 return false;
             }
         }
@@ -6186,6 +6200,10 @@ impl Wm {
             || (self.mpris.position - snapshot.position).abs() > 0.25
             || (self.mpris.length - snapshot.length).abs() > 0.25;
         self.mpris = snapshot;
+        // Playback, not mere player presence: a paused video should dim like
+        // any other idle desktop. The guard is a no-op until this changes.
+        self.dim
+            .set_inhibited(config::INHIBIT_DIM_WHILE_PLAYING && self.mpris.playing);
         if !self.mpris.present {
             self.mpris_hovered = false;
             self.mpris_marker_hovered = false;
@@ -6231,6 +6249,7 @@ impl Wm {
         finder_active: bool,
         clipboard_active: bool,
         notification_center_active: bool,
+        osd_active: bool,
         scroll_active: bool,
         scroll_next: Instant,
         finder_next: Option<Instant>,
@@ -6247,10 +6266,10 @@ impl Wm {
         // Clamp the poll timeout to BAR_TICK while the clock visualizer is
         // enabled. Sampling only when the last sample already differs from the
         // drawn width misses levels that arrive just after the deadline was
-        // computed, which left idle animation at 1 fps. Finder, clipboard and
-        // notification history own the center window and freeze the animated
-        // clock width.
-        if clock_animate && !finder_active && !clipboard_active && !notification_center_active {
+        // computed, which left idle animation at 1 fps. Finder, clipboard,
+        // notification history, and OSD own the center window and freeze the
+        // animated clock width.
+        if clock_animate && !finder_active && !clipboard_active && !notification_center_active && !osd_active {
             next = next.min(now + BAR_TICK);
         }
         if scroll_active {
@@ -6327,6 +6346,7 @@ impl Wm {
         // strip is closed; both complete on background threads.
         let clipboard_next = self.clipboard.next_tick(now);
         let notification_center_active = self.notification.is_center_active();
+        let osd_active = self.osd_active();
         let next = Self::bar_next_tick(
             now,
             self.status.next_sample(),
@@ -6334,6 +6354,7 @@ impl Wm {
             finder_active,
             clipboard_active,
             notification_center_active,
+            osd_active,
             self.scroll_active(),
             self.mpris_scroll_next,
             finder_next,
@@ -8910,8 +8931,10 @@ impl Wm {
         if self.bar_suspended && !bars && !self.finder.is_active() && !self.clipboard.is_active() {
             // Keep draining notification events with fullscreen=true so they
             // are filed in history instead of popping up when fullscreen ends.
-            // Everything else (PipeWire sampling, status, scrolling titles and
-            // bar/X work) is suspended while the pointer's bar is unmapped.
+            // MPRIS still has to be read here: a fullscreen video is exactly
+            // when the dim guard must see playback, while the bar repaint it
+            // may dirty stays deferred until fullscreen ends.
+            let _ = self.update_mpris();
             let _ = self.notification.poll(true, self.bar_h(), now)?;
             return Ok(());
         }
@@ -9003,7 +9026,12 @@ impl Wm {
         // dwm freezes the animated clock width while Finder or a notification
         // owns the center window, so its resize deadline never competes with
         // the popup frames. Still sample the level so it resumes in sync.
-        let clock_level_changed = !self.bar_suspended && self.update_clock_anim();
+        // Freeze visualizer animation while OSD/notification/finder/clipboard owns
+        // the center window (same policy as layout/growth), so the OSD bar doesn't
+        // drift and we don't keep "playing" the meter behind it.
+        let clock_level_changed = !self.bar_suspended
+            && self.clock_animated(self.selmon)
+            && self.update_clock_anim();
         let clock_text_anim = !self.bar_suspended && self.update_clock_text_roll();
         let clock_anim = !finder_active
             && !clipboard_active
@@ -10893,9 +10921,29 @@ impl Wm {
             .filter(|k| k.keysym == sym && k.mods == state)
             .map(|k| k.action)
             .collect();
-        if !actions.is_empty() {
-            self.sync_selmon_to_pointer()?;
+        if actions.is_empty() {
+            return Ok(());
         }
+        self.sync_selmon_to_pointer()?;
+
+        // During a pointer drag/resize, don't interrupt the grab. Queue keybinds
+        // and run them after the pointer is released. Pressing the same action
+        // twice while waiting cancels it (e.g. Super+F twice = no-op).
+        if self.pointer_grabbed {
+            for action in actions {
+                if let Some(pos) = self
+                    .deferred_actions
+                    .iter()
+                    .position(|a| Self::actions_cancel(a, &action))
+                {
+                    self.deferred_actions.remove(pos);
+                } else {
+                    self.deferred_actions.push(action);
+                }
+            }
+            return Ok(());
+        }
+
         let mut window_key_added = false;
         for action in actions {
             match action {
@@ -10914,6 +10962,49 @@ impl Wm {
             self.apply_held_window_keys(true)?;
         }
         Ok(())
+    }
+
+    /// Two deferred actions cancel when repeating them would be a no-op.
+    fn actions_cancel(a: &Action, b: &Action) -> bool {
+        use Action::*;
+        match (a, b) {
+            (ToggleFullScreen, ToggleFullScreen)
+            | (ToggleFloating, ToggleFloating)
+            | (ToggleBar, ToggleBar)
+            | (ToggleGaps, ToggleGaps)
+            | (Iconify, Iconify)
+            | (Deiconify, Deiconify)
+            | (ViewAll, ViewAll)
+            | (TagAll, TagAll)
+            | (ViewPrev, ViewPrev)
+            | (Zoom, Zoom)
+            | (KillClient, KillClient)
+            | (ForceKillClient, ForceKillClient)
+            | (Restart, Restart)
+            | (Finder, Finder)
+            | (FinderOcr, FinderOcr)
+            | (ClipboardToggle, ClipboardToggle) => true,
+            (View(x), View(y))
+            | (ToggleView(x), ToggleView(y))
+            | (Tag(x), Tag(y))
+            | (ToggleTag(x), ToggleTag(y)) => x == y,
+            (ShiftView(x), ShiftView(y))
+            | (FocusStack(x), FocusStack(y))
+            | (MoveStack(x), MoveStack(y))
+            | (FocusMon(x), FocusMon(y))
+            | (TagMon(x), TagMon(y)) => x == y,
+            (IncrGaps(sa, da), IncrGaps(sb, db)) => {
+                std::mem::discriminant(sa) == std::mem::discriminant(sb) && da == db
+            }
+            (ResizeWindow(da, aa), ResizeWindow(db, ab)) => da == db && aa == ab,
+            (MoveWindow(da), MoveWindow(db)) => da == db,
+            (Spawn(x), Spawn(y)) => x == y,
+            (VolumeDown, VolumeDown)
+            | (VolumeUp, VolumeUp)
+            | (BrightnessDown, BrightnessDown)
+            | (BrightnessUp, BrightnessUp) => true,
+            _ => false,
+        }
     }
 
     /// Finder and the clipboard always win over the OSD: close it immediately
@@ -11192,7 +11283,21 @@ impl Wm {
         let _ = self.conn.ungrab_pointer(CURRENT_TIME);
         let _ = self.set_no_animation(win, false);
         let _ = self.conn.flush();
+        // Run any keybinds pressed during the drag after cleanup/release.
+        self.flush_deferred_actions()?;
         result.map(|_| end)
+    }
+
+    /// Run keybind actions that were pressed during a pointer drag/resize.
+    fn flush_deferred_actions(&mut self) -> Result {
+        if self.deferred_actions.is_empty() {
+            return Ok(());
+        }
+        let actions = std::mem::take(&mut self.deferred_actions);
+        for action in actions {
+            self.run(action)?;
+        }
+        Ok(())
     }
 
     /// Waits until the X connection has an event or `timeout` expires. The
@@ -13338,6 +13443,9 @@ impl Wm {
         }
         self.touchpad_device = None;
         self.touchpad_input = None;
+        // Restart uses exec(), which skips Drop, so release the idle guard here
+        // as well as in Drop before the process goes away.
+        self.dim.release();
         if self.finder.is_active() {
             self.finder.close();
         }
@@ -13506,6 +13614,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             now,
             None,
             None,
@@ -13517,6 +13626,7 @@ mod tests {
         let idle = Wm::bar_next_tick(
             now,
             status_next,
+            false,
             false,
             false,
             false,
@@ -13538,6 +13648,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             now,
             Some(finder_next),
             None,
@@ -13553,12 +13664,29 @@ mod tests {
             false,
             true,
             false,
+            false,
             now,
             None,
             None,
             false,
         );
         assert_eq!(notification, now + IDLE_POLL);
+
+        let osd = Wm::bar_next_tick(
+            now,
+            status_next,
+            true,
+            false,
+            false,
+            false,
+            true,
+            false,
+            now,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(osd, now + IDLE_POLL);
     }
 
     #[test]
@@ -13573,6 +13701,7 @@ mod tests {
             now,
             status_next,
             true,
+            false,
             false,
             false,
             false,
