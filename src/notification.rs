@@ -3158,11 +3158,13 @@ impl NotificationManager {
             if n.data.actions.len() >= 4 {
                 let actions = (n.data.actions.len() / 2).min(16);
                 let cell = content_w / actions as i32;
-                for i in 0..actions {
-                    let label = &n.data.actions[i * 2 + 1];
+                for action_idx in 0..actions {
+                    let label = &n.data.actions[action_idx * 2 + 1];
                     let label_w = self.text_width(label);
-                    let x = pad + i as i32 * cell + cell - label_w.min(cell);
-                    let color = if self.history_hover_action == i as i32 {
+                    let x = pad + action_idx as i32 * cell + cell - label_w.min(cell);
+                    let color = if self.history_hover_entry == i as i32
+                        && self.history_hover_action == action_idx as i32
+                    {
                         FG
                     } else {
                         ACTION
