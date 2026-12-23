@@ -566,6 +566,10 @@ impl Finder {
         self.marker_px
     }
 
+    pub fn has_pending_frame(&self) -> bool {
+        self.pending_frame.is_some()
+    }
+
     fn marker_offset(&self, bh: i32, w: u32) -> i32 {
         if self.selected >= self.visible {
             return -1;

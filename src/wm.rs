@@ -11400,7 +11400,14 @@ impl Wm {
         if crate::config::use_vulkan_backend() {
             crate::vk_render::frame_drain();
         }
-        if self.finder.present_ready(&mut self.drw)? {
+        let was_pending = self.finder.has_pending_frame();
+        let redraw = self.finder.present_ready(&mut self.drw)?;
+        // The marker follows the presented row, so it moves with the frame
+        // that now shows the new selection instead of one frame later.
+        if was_pending && !self.finder.has_pending_frame() {
+            self.finder_marker()?;
+        }
+        if redraw {
             self.finder_draw()?;
         }
         Ok(())
