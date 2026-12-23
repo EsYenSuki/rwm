@@ -26,7 +26,7 @@ pub(crate) fn set_vulkan_active(active: bool) {
     VULKAN_ACTIVE.store(active, Ordering::SeqCst);
 }
 
-fn vulkan() -> bool {
+pub(crate) fn vulkan() -> bool {
     VULKAN_ACTIVE.load(Ordering::SeqCst)
 }
 

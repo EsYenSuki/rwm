@@ -718,6 +718,8 @@ impl Finder {
         self.order = self.search.rank(&self.candidates, &self.query);
         self.visible = self.order.len();
         self.bump_content_epoch();
+        // New rows may have no icon uploaded yet, so icon loading must run again.
+        self.icons_pending = true;
     }
 
     fn launch(&mut self) {
@@ -1078,18 +1080,18 @@ impl Finder {
         }
     }
 
-    /// Uploads every visible icon whose pixels are already decoded. At most one
-    /// icon is decoded synchronously per pass (only if the prewarm thread has
-    /// not reached it yet). Returns true while work remains or something was
-    /// uploaded, so the caller keeps the pending flag set.
-    fn load_next_icon(&mut self) -> bool {
+    /// Uploads every visible icon whose pixels are already decoded. An icon
+    /// the prewarm thread has not reached is decoded inline, up to
+    /// `inline_decodes` per pass. Returns true while work remains or something
+    /// was uploaded, so the caller keeps the pending flag set.
+    fn load_next_icon(&mut self, inline_decodes: usize) -> bool {
         let Some(gl) = self.gl.as_mut() else {
             return true;
         };
         gl.surface.make_current().ok();
         let first = self.scroll_visual.max(0.0) as usize;
         let last = (self.scroll_visual + FINDER_ROWS as f64 + 1.0).ceil() as usize;
-        let mut inline_decodes = 0;
+        let mut decodes = 0;
         let mut worked = false;
         for i in first..last.min(self.visible) {
             let idx = self.order[i];
@@ -1100,11 +1102,11 @@ impl Finder {
             let decoded = match Self::lookup_decoded(&name) {
                 Some(decoded) => decoded,
                 None => {
-                    if inline_decodes > 0 {
+                    if decodes >= inline_decodes {
                         worked = true;
                         continue;
                     }
-                    inline_decodes += 1;
+                    decodes += 1;
                     Self::decode_and_store(&name)
                 }
             };
@@ -2017,7 +2019,7 @@ impl Finder {
         }
         if self.icons_pending {
             if self.gl.is_some() {
-                if self.load_next_icon() {
+                if self.load_next_icon(1) {
                     self.dirty = true;
                     // The texture epoch already changes the frame key; clearing
                     // here only avoids one stale-frame copy on this pass.
@@ -3129,13 +3131,12 @@ impl Finder {
         // The shared Xft drawable is resized by each bar section before its own
         // draw, so the Finder must do the same before laying out its background.
         drw.resize(w, h);
-        let gl_was_none = self.gl.is_none();
         self.ensure_gl(dpy, screen, visual, w, h)?;
-        if self.icons_pending && gl_was_none {
-            // On a cold start tick() could not touch an icon because the GL
-            // GL surface did not exist yet. Load the first one here; later rows are
-            // loaded one per tick so no single frame waits for every icon.
-            let more = self.load_next_icon();
+        if self.icons_pending {
+            // Every visible row gets its icon before this frame is composed, so
+            // the first frame after open is complete. Rows outside the viewport
+            // still load one per tick.
+            let more = self.load_next_icon(usize::MAX);
             self.icons_pending = more;
             self.frame_cache_valid = false;
             key = self.frame_key(now, bh, w, h, clock_text);
@@ -3166,6 +3167,7 @@ impl Finder {
         // painted here, so the empty query leaves the band blank.
         let placeholder = String::new();
         let selected = self.selected;
+        let selected_index = self.order.get(selected).copied();
         let MathSnapshot {
             result: math_result,
             started: math_started,
@@ -3394,8 +3396,7 @@ impl Finder {
                             if !(-1.0..=FINDER_ROWS as f32).contains(&y) {
                                 continue;
                             }
-                            let row_rank = order.iter().position(|&i| i == index);
-                            let is_selected = !pass && row_rank == Some(selected);
+                            let is_selected = !pass && selected_index == Some(index);
                             let name = self.apps[index].name.clone();
                             let tex = self.apps[index].icon_tex;
                             Self::draw_app(
@@ -3507,6 +3508,11 @@ impl Finder {
             geom.w,
             geom.h,
         );
+        if crate::gl_api::vulkan() {
+            // X reads the shared Vulkan image asynchronously. Wait until it has
+            // taken this blend, or the next frame's clear can flash through.
+            unsafe { xlib::XSync(drw.dpy(), xlib::False) };
+        }
         self.frame_cache_key = key;
         self.frame_cache_valid = true;
         self.frame.copy_base();
