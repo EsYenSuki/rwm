@@ -11344,6 +11344,11 @@ impl Wm {
                 .map_or(-1, |input| input.as_raw_fd())
         };
         let wake_fd = self.clipboard.capture_wake_fd().unwrap_or(-1);
+        let frame_fd = if crate::config::use_vulkan_backend() {
+            crate::vk_render::frame_fd()
+        } else {
+            -1
+        };
         let mut pfds = [
             libc::pollfd {
                 fd: self.conn.stream().as_raw_fd(),
@@ -11357,6 +11362,11 @@ impl Wm {
             },
             libc::pollfd {
                 fd: wake_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: frame_fd,
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -11379,6 +11389,19 @@ impl Wm {
             eprintln!("rwm: disabling touchpad gestures after a libinput fd error");
         } else if input_events & libc::POLLIN != 0 {
             self.dispatch_touchpad()?;
+        }
+        Ok(())
+    }
+
+    /// Presents popup frames whose GPU work has finished. Vulkan frames are
+    /// submitted without blocking the event loop, so their XRender presentation
+    /// happens here once the frame-done descriptor reports completion.
+    pub fn present_ready_frames(&mut self) -> Result {
+        if crate::config::use_vulkan_backend() {
+            crate::vk_render::frame_drain();
+        }
+        if self.finder.present_ready(&mut self.drw)? {
+            self.finder_draw()?;
         }
         Ok(())
     }

@@ -15,7 +15,9 @@ use crate::bar::{BORDERPX, CLOCKPAD, Metrics, VERTPADBAR, scheme_title};
 use crate::config;
 use crate::drw::Drw;
 use crate::finder::Finder;
-use crate::gl::{CompatGl, EglSurface, GlFont, compat as gl_compat};
+use crate::gl::{RenderSurface, GlFont};
+use crate::gl_api as gl;
+use crate::gl_api::CompatGl;
 use crate::text::FONTS;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -28,7 +30,7 @@ const GL_MODELVIEW: u32 = 0x1700;
 /// releases that context.
 pub struct ClockGl {
     font: GlFont,
-    surface: EglSurface,
+    surface: RenderSurface,
     /// Last window this surface was presented to. The same EGL surface backs
     /// every monitor's clock window, so we only need an XSync round trip when
     /// switching targets (to ensure the previous XRender composite finished
@@ -46,7 +48,7 @@ impl Drop for ClockGl {
 
 impl ClockGl {
     pub fn new(dpy: *mut xlib::Display, screen: i32, visual: *mut xlib::Visual) -> Result<ClockGl> {
-        let surface = EglSurface::new(dpy, visual, 1, 1, config::EGL_FALLBACK != 0)?;
+        let surface = RenderSurface::new(dpy, visual, 1, 1, config::EGL_FALLBACK != 0)?;
         // The surface constructor leaves its context current, which is
         // required before FreeType glyph textures can be uploaded.
         let font = Finder::gl_font_for_names(dpy, screen, &FONTS)?;
@@ -94,7 +96,7 @@ impl ClockGl {
         }
         self.surface.make_current()?;
 
-        let c = gl_compat()?;
+        let c = crate::gl_api::compat()?;
         unsafe {
             gl::Viewport(0, 0, width as i32, height as i32);
             gl::Disable(gl::DEPTH_TEST);

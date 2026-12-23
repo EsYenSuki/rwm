@@ -31,8 +31,8 @@ pub const DOCK_APPS: &[DockApp] = &[
         launcher_only_when_closed: false,
     },
     DockApp {
-        desktop: "nemo.desktop",
-        classes: &["nemo"],
+        desktop: "io.github.koimsurai.Arke.desktop",
+        classes: &["io.github.koimsurai"],
         command: None,
         launcher_only_when_closed: false,
     },
@@ -162,6 +162,18 @@ pub const FINDER_ARGB: bool = true;
 /// EGL can be tested on its own; `1` restores the XImage upload fallback for
 /// software drivers such as Mesa on Xvfb.
 pub const EGL_FALLBACK: u8 = 0;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static USE_VULKAN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_vulkan_backend(enabled: bool) {
+    USE_VULKAN.store(enabled, Ordering::Relaxed);
+}
+
+pub fn use_vulkan_backend() -> bool {
+    USE_VULKAN.load(Ordering::Relaxed)
+}
 /// config.h `finder_width`: popup width in pixels.
 pub const FINDER_WIDTH: i32 = 300;
 /// config.h `finder_rows`: maximum number of visible application rows.

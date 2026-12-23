@@ -16,5 +16,6 @@ smallvec = "1.16"
 pipewire = "0.10.1"
 resvg = "0.45.1"
 x11 = { version = "2.21.0", features = ["xlib", "xft", "xrender", "xcursor", "dpms"] }
-x11rb = { version = "0.14.0", features = ["randr", "shape", "xfixes", "xkb", "xinput", "xtest"] }
+x11rb = { version = "0.14.0", features = ["randr", "shape", "xfixes", "xkb", "xinput", "xtest", "dri3", "allow-unsafe-code"] }
+ash = { version = "0.38", default-features = false, features = ["loaded"] }
 zbus = "5.19"

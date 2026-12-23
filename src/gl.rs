@@ -31,6 +31,7 @@ use freetype_sys::{
     FT_Bitmap, FT_Error, FT_Face, FT_GlyphSlot, FT_Load_Glyph, FT_Render_Glyph, FT_Render_Mode,
     FT_UInt, FT_ULong,
 };
+use crate::gl_api as gl;
 use gl::types::{GLchar, GLdouble, GLenum, GLfloat, GLint, GLsizei, GLuint};
 use x11::xlib;
 use x11::xrender;
@@ -732,7 +733,7 @@ impl Bloom {
             return Ok(false);
         }
         self.ensure_buffers(width, height)?;
-        let c = compat()?;
+        let c = gl::compat()?;
 
         unsafe {
             let state = BloomState::new(c, width, height)?;
@@ -784,7 +785,8 @@ impl Bloom {
                     output,
                     0,
                 );
-                gl::Clear(gl::COLOR_BUFFER_BIT);
+                // The full-screen quad below overwrites every pixel with
+                // blending disabled, so clearing the output first is redundant.
                 gl::ActiveTexture(gl::TEXTURE0);
                 gl::BindTexture(gl::TEXTURE_2D, input);
                 gl::Uniform2f(self.texel_uniform, blur * scale / w, blur * scale / h);
@@ -851,7 +853,7 @@ impl Bloom {
             return Ok(false);
         }
         self.ensure_buffers(buf_w, buf_h)?;
-        let c = compat()?;
+        let c = gl::compat()?;
 
         unsafe {
             let scissor = gl::IsEnabled(gl::SCISSOR_TEST) != 0;
@@ -905,7 +907,8 @@ impl Bloom {
                     output,
                     0,
                 );
-                gl::Clear(gl::COLOR_BUFFER_BIT);
+                // The full-screen quad below overwrites every pixel with
+                // blending disabled, so clearing the output first is redundant.
                 gl::ActiveTexture(gl::TEXTURE0);
                 gl::BindTexture(gl::TEXTURE_2D, input);
                 gl::Uniform2f(self.texel_uniform, blur * scale / bw, blur * scale / bh);
@@ -970,7 +973,7 @@ impl Bloom {
 
     /// dwm.c 8691-8701: FBO textures have a bottom-left origin while the
     /// finder projection is top-left, so the quad's V coordinates are flipped.
-    fn draw_quad(&self, c: &CompatGl) {
+    fn draw_quad(&self, c: &gl::CompatGl) {
         let w = self.width as GLfloat;
         let h = self.height as GLfloat;
         c.begin(gl::QUADS);
@@ -993,12 +996,12 @@ impl Bloom {
 /// 11713-11719 and 11918-11925 without duplicating the restore sequence in
 /// each of the three original call sites.
 struct BloomState {
-    compat: &'static CompatGl,
+    compat: &'static gl::CompatGl,
     scissor: bool,
 }
 
 impl BloomState {
-    fn new(c: &'static CompatGl, width: u32, height: u32) -> Result<BloomState> {
+    fn new(c: &'static gl::CompatGl, width: u32, height: u32) -> Result<BloomState> {
         let scissor;
         unsafe {
             scissor = gl::IsEnabled(gl::SCISSOR_TEST) != 0;
@@ -1273,6 +1276,73 @@ pub struct EglSurface {
     height: u32,
 }
 
+/// Rendering surface selected at runtime.
+/// - `Egl`: existing OpenGL/EGL path (default).
+/// - `Vulkan`: zero-copy Vulkan image exported as DMA-BUF and imported via DRI3.
+pub enum RenderSurface {
+    Egl(EglSurface),
+    Vulkan(crate::vk::VkSurface),
+}
+
+impl RenderSurface {
+    pub fn new(
+        dpy: *mut xlib::Display,
+        visual: *mut xlib::Visual,
+        width: u32,
+        height: u32,
+        allow_fallback: bool,
+    ) -> Result<Self> {
+        if crate::config::use_vulkan_backend() {
+            match crate::vk::VkSurface::new(dpy, visual, width, height) {
+                Ok(s) => {
+                    crate::gl_api::set_vulkan_active(true);
+                    // Initialize the Vulkan renderer (`set_surface`) before
+                    // returning, mirroring EglSurface::new which calls
+                    // make_current() at the end.  Otherwise the first GL call
+                    // (e.g. texture upload in GlFont) dispatches to vk_render
+                    // before the renderer exists and panics.
+                    s.make_current()?;
+                    return Ok(Self::Vulkan(s));
+                }
+                Err(e) => {
+                    eprintln!("rwm: Vulkan zero-copy surface init failed ({e}); falling back to EGL/OpenGL");
+                }
+            }
+        }
+        crate::gl_api::set_vulkan_active(false);
+        Ok(Self::Egl(EglSurface::new(dpy, visual, width, height, allow_fallback)?))
+    }
+
+    pub fn picture(&self) -> xrender::Picture {
+        match self { Self::Egl(s) => s.picture(), Self::Vulkan(s) => s.picture() }
+    }
+    pub fn size(&self) -> (u32, u32) {
+        match self { Self::Egl(s) => s.size(), Self::Vulkan(s) => s.size() }
+    }
+    pub fn framebuffer(&self) -> GLuint {
+        match self { Self::Egl(s) => s.framebuffer(), Self::Vulkan(_) => 0 }
+    }
+    pub fn make_current(&self) -> Result {
+        match self { Self::Egl(s) => s.make_current(), Self::Vulkan(s) => s.make_current() }
+    }
+    pub fn finish(&mut self) -> Result {
+        match self { Self::Egl(s) => s.finish(), Self::Vulkan(s) => s.finish() }
+    }
+    /// Starts the frame without waiting for the GPU on Vulkan. Returns `true`
+    /// when the surface is not yet readable by XRender; the caller must defer
+    /// its XRender reads until `vk_render::frame_idle()`. EGL always finishes
+    /// synchronously and returns `false`.
+    pub fn submit_async(&mut self) -> Result<bool> {
+        match self {
+            Self::Egl(s) => s.finish().map(|_| false),
+            Self::Vulkan(s) => s.submit_async(),
+        }
+    }
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
+        match self { Self::Egl(s) => s.resize(width, height), Self::Vulkan(s) => s.resize(width, height) }
+    }
+}
+
 impl EglSurface {
     pub fn new(
         dpy: *mut xlib::Display,
@@ -1281,6 +1351,11 @@ impl EglSurface {
         height: u32,
         allow_fallback: bool,
     ) -> Result<EglSurface> {
+        // Direct callers (e.g. clipboard) bypass RenderSurface::new, so make
+        // sure GL calls during EGL init (probe_direct → Finish) dispatch to
+        // the EGL path, not to the Vulkan renderer that another surface may
+        // have activated.
+        crate::gl_api::set_vulkan_active(false);
         let width = width.max(1);
         let height = height.max(1);
         let egl_ctx = EglContext::new(dpy, visual)?;
@@ -1332,6 +1407,7 @@ impl EglSurface {
 
     /// Rebind this context after another GL context was made current.
     pub fn make_current(&self) -> Result {
+        crate::gl_api::set_vulkan_active(false);
         self.egl.make_current(self.surface)?;
         unsafe {
             gl::BindFramebuffer(gl::FRAMEBUFFER, self.framebuffer());
@@ -2402,7 +2478,7 @@ impl GlFont {
         color: (f32, f32, f32),
         alpha: f32,
     ) -> Result<()> {
-        let c = compat()?;
+        let c = gl::compat()?;
         let shaped = self.shaped_glyphs(text);
         unsafe {
             gl::Enable(gl::TEXTURE_2D);
@@ -2587,7 +2663,7 @@ mod tests {
     /// readback target.
     #[test]
     fn fallback_can_be_disabled() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let dpy = xlib::XOpenDisplay(ptr::null());
             if dpy.is_null() {
@@ -2612,7 +2688,7 @@ mod tests {
     /// Exercises the real EGL path when a display and an ARGB32 visual exist.
     #[test]
     fn creates_binds_and_resizes_egl_surface() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let Some((dpy, mut gl)) = open_surface(300, 40) else {
                 return;
@@ -2635,7 +2711,7 @@ mod tests {
     /// composites ARGB32 pixels from the surface picture.
     #[test]
     fn egl_surface_is_visible_to_xrender() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let Some((dpy, mut gl)) = open_surface(64, 64) else {
                 return;
@@ -2686,7 +2762,7 @@ mod tests {
     /// the same compatibility context used by the finder.
     #[test]
     fn glfont_measures_and_draws_text() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let Some((dpy, gl)) = open_surface(320, 40) else {
                 return;
@@ -2746,7 +2822,7 @@ mod tests {
     /// and reads back a visible pixel from the default EGL pixmap framebuffer.
     #[test]
     fn bloom_compiles_blurs_and_composites() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let Some((dpy, gl)) = open_surface(300, 40) else {
                 return;

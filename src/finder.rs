@@ -15,7 +15,8 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use x11::keysym::{
@@ -28,6 +29,7 @@ use x11::xrender;
 
 use crate::bar::{CLOCKPAD, CLRBORDER, scheme_norm, scheme_title};
 use crate::fontconfig::*;
+use crate::gl_api as gl;
 use crate::config::{
     EGL_FALLBACK, FINDER_APP_DIRS, FINDER_MARKER_WIDTH, FINDER_ROWS, FINDER_WIDTH,
 };
@@ -36,11 +38,27 @@ use crate::finder_math;
 use crate::finder_net::{FinderNet, NetResult};
 use crate::finder_search::{Candidate, SearchEngine};
 use crate::gl::{
-    Bloom, BloomTransform, EglSurface, FontHinting, GlFont, GlFontSpec, Result as GlResult,
+    Bloom, BloomTransform, RenderSurface, FontHinting, GlFont, GlFontSpec, Result as GlResult,
 };
 use crate::text::FONTS;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
+
+/// Decodes every desktop icon on a background thread at startup, so the first
+/// Super+a finds pixels ready and only has to upload small textures. Decoding
+/// never touches GL, so it stays off the event loop and off the renderer.
+pub(crate) fn prewarm_icons() {
+    let _ = thread::Builder::new()
+        .name("finder-icons".into())
+        .spawn(|| {
+            for app in Finder::scan_apps() {
+                if app.icon_name.is_empty() || Finder::lookup_decoded(&app.icon_name).is_some() {
+                    continue;
+                }
+                Finder::decode_and_store(&app.icon_name);
+            }
+        });
+}
 
 const MAX_APPS: usize = 512;
 pub(crate) const MAX_QUERY: usize = 2048;
@@ -58,9 +76,9 @@ const FILTER_ALPHA_DELAY_MS: f32 = 50.0;
 const FILTER_TEXT_BLUR: f32 = 2.0;
 const FILTER_IMAGE_BLUR: f32 = 20.0;
 const SCROLL_TICK: Duration = Duration::from_millis(10);
-/// Icons are decoded one per pass. A fixed deadline keeps them filling in
-/// without input, while still yielding between decodes instead of spinning.
-const ICON_TICK: Duration = Duration::from_millis(16);
+/// Icons are decoded one per pass. Keep loading responsive without waking the
+/// whole WM too aggressively when no animation is active.
+const ICON_TICK: Duration = Duration::from_millis(50);
 const TRANSLATE_DEBOUNCE: Duration = Duration::from_millis(500);
 const RESULT_FADE: Duration = Duration::from_millis(220);
 const GLOW_FADE: Duration = Duration::from_millis(300);
@@ -141,7 +159,7 @@ struct GlState {
     query_char_width: u32,
     result_char_width: u32,
     bloom: Bloom,
-    surface: EglSurface,
+    surface: RenderSurface,
 }
 
 /// The two-layer offscreen frame used by dwm: an opaque background that
@@ -340,6 +358,17 @@ struct PresentGeom {
     h: u32,
 }
 
+/// A frame whose GL work is queued on the GPU. The XRender half (blend into
+/// the cached frame, then present) runs once the GPU signals completion.
+struct PendingFrame {
+    visual: *mut xlib::Visual,
+    win: u64,
+    geom: PresentGeom,
+    clock_text: String,
+    key: u64,
+    cursor_visible: bool,
+}
+
 /// Everything the finder needs while it is closed is cheap: the app list and
 /// recent history are loaded once, GL resources are created lazily on open and
 /// released on close.
@@ -408,6 +437,9 @@ pub struct Finder {
     filter_animating: bool,
     frame: FrameSurface,
     frame_cache_key: u64,
+    pending_frame: Option<PendingFrame>,
+    /// A draw was requested while `pending_frame` was still on the GPU.
+    redraw_queued: bool,
     frame_cache_valid: bool,
     /// Bumped only when the expensive app/icon/order part of the frame changes.
     /// Hashing every app on every bar refresh was the remaining idle CPU cost.
@@ -416,6 +448,9 @@ pub struct Finder {
     /// blinking only needs a cheap XRender fill.
     cached_caret: Option<(i32, i32, i32, i32)>,
     gl: Option<GlState>,
+    /// GL textures keyed by `Icon=` name. They outlive a Finder open, so a
+    /// second Super+a reuses them instead of decoding and uploading again.
+    icon_textures: HashMap<String, u32>,
     presented: (u32, u32, i32, i32, i32),
     /// Placeholder text from the last painted frame. Bar-only redraws (MPRIS
     /// title scrolling, status samples) must not repaint the Finder popup.
@@ -484,10 +519,13 @@ impl Finder {
             filter_animating: false,
             frame: FrameSurface::new(ptr::null_mut(), ptr::null_mut()),
             frame_cache_key: 0,
+            pending_frame: None,
+            redraw_queued: false,
             frame_cache_valid: false,
             frame_content_epoch: 0,
             cached_caret: None,
             gl: None,
+            icon_textures: HashMap::new(),
             presented: (0, 0, 0, 0, 0),
             last_clock_text: String::new(),
             marker_px: -1,
@@ -568,10 +606,12 @@ impl Finder {
         out
     }
 
-    fn load_apps(&mut self) {
-        self.clear_apps();
+    /// Reads every visible `.desktop` entry. Pure filesystem work with no GL
+    /// or shared state, so the icon prewarm thread can run it too.
+    fn scan_apps() -> Vec<App> {
+        let mut apps: Vec<App> = Vec::new();
         for dir in FINDER_APP_DIRS {
-            if self.apps.len() >= MAX_APPS {
+            if apps.len() >= MAX_APPS {
                 break;
             }
             let expanded = Self::expand(dir);
@@ -579,7 +619,7 @@ impl Finder {
                 continue;
             };
             for entry in entries.flatten() {
-                if self.apps.len() >= MAX_APPS {
+                if apps.len() >= MAX_APPS {
                     break;
                 }
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -628,7 +668,21 @@ impl Finder {
                 if app.name.is_empty() || app.exec.is_empty() {
                     continue;
                 }
-                self.apps.push(app);
+                apps.push(app);
+            }
+        }
+        apps
+    }
+
+    fn load_apps(&mut self) {
+        self.clear_apps();
+        self.apps = Self::scan_apps();
+        for app in &mut self.apps {
+            if app.icon_name.is_empty() {
+                app.icon_failed = true;
+            } else if let Some(&tex) = self.icon_textures.get(&app.icon_name) {
+                app.icon_tex = tex;
+                app.icon_loaded = true;
             }
         }
         self.candidates = self
@@ -969,14 +1023,61 @@ impl Finder {
         Self::load_icon_rgba(path, size)
     }
 
-    /// Decodes and uploads at most one visible icon per call, like dwm's
-    /// `finder_load_next_icon()`. Theme lookup and image decoding are slow
-    /// enough to delay a frame when done for every row at once; one icon per
-    /// event-loop pass keeps the popup responsive while it fills in.
-    ///
-    /// Returns true when a texture was uploaded, so the caller keeps the
-    /// pending flag set until a pass finds nothing left to load. Failed icons
-    /// are marked and skipped instead of being retried every tick.
+    /// Decoded icon pixels shared by the prewarm thread and the main thread.
+    /// `None` records a lookup or decode failure so it is not retried.
+    fn decoded_cache() -> &'static Mutex<HashMap<String, Option<Arc<(Vec<u8>, u32, u32)>>>> {
+        static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<(Vec<u8>, u32, u32)>>>>> =
+            OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn lookup_decoded(name: &str) -> Option<Option<Arc<(Vec<u8>, u32, u32)>>> {
+        Self::decoded_cache().lock().ok()?.get(name).cloned()
+    }
+
+    /// Resolves and decodes one icon, then publishes it to the shared cache.
+    /// Runs without GL, so it is safe on the prewarm thread.
+    fn decode_and_store(name: &str) -> Option<Arc<(Vec<u8>, u32, u32)>> {
+        let decoded = Self::icon_path(name)
+            .and_then(|path| Self::load_icon_rgba(&path, ICON_SIZE as u32))
+            .map(Arc::new);
+        if let Ok(mut cache) = Self::decoded_cache().lock() {
+            cache.insert(name.to_string(), decoded.clone());
+        }
+        decoded
+    }
+
+    fn upload_icon(rgba: &[u8], w: u32, h: u32) -> u32 {
+        unsafe {
+            let mut tex = 0;
+            gl::GenTextures(1, &mut tex);
+            if tex == 0 {
+                return 0;
+            }
+            gl::BindTexture(gl::TEXTURE_2D, tex);
+            gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR as i32);
+            gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
+            gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32);
+            gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32);
+            gl::TexImage2D(
+                gl::TEXTURE_2D,
+                0,
+                gl::RGBA as i32,
+                w as i32,
+                h as i32,
+                0,
+                gl::RGBA,
+                gl::UNSIGNED_BYTE,
+                rgba.as_ptr() as *const _,
+            );
+            tex
+        }
+    }
+
+    /// Uploads every visible icon whose pixels are already decoded. At most one
+    /// icon is decoded synchronously per pass (only if the prewarm thread has
+    /// not reached it yet). Returns true while work remains or something was
+    /// uploaded, so the caller keeps the pending flag set.
     fn load_next_icon(&mut self) -> bool {
         let Some(gl) = self.gl.as_mut() else {
             return true;
@@ -984,68 +1085,52 @@ impl Finder {
         gl.surface.make_current().ok();
         let first = self.scroll_visual.max(0.0) as usize;
         let last = (self.scroll_visual + FINDER_ROWS as f64 + 1.0).ceil() as usize;
+        let mut inline_decodes = 0;
+        let mut worked = false;
         for i in first..last.min(self.visible) {
             let idx = self.order[i];
             if self.apps[idx].icon_loaded || self.apps[idx].icon_failed {
                 continue;
             }
             let name = self.apps[idx].icon_name.clone();
-            let Some(path) = Self::icon_path(&name) else {
-                self.apps[idx].icon_failed = true;
-                continue;
-            };
-            let Some((rgba, w, h)) = Self::load_icon_rgba(&path, ICON_SIZE as u32) else {
-                self.apps[idx].icon_failed = true;
-                continue;
-            };
-            unsafe {
-                let mut tex = 0;
-                gl::GenTextures(1, &mut tex);
-                if tex != 0 {
-                    gl::BindTexture(gl::TEXTURE_2D, tex);
-                    gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR as i32);
-                    gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
-                    gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32);
-                    gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32);
-                    gl::TexImage2D(
-                        gl::TEXTURE_2D,
-                        0,
-                        gl::RGBA as i32,
-                        w as i32,
-                        h as i32,
-                        0,
-                        gl::RGBA,
-                        gl::UNSIGNED_BYTE,
-                        rgba.as_ptr() as *const _,
-                    );
-                    self.apps[idx].icon_tex = tex;
-                    self.apps[idx].icon_loaded = true;
-                    self.bump_content_epoch();
-                } else {
-                    self.apps[idx].icon_failed = true;
+            let decoded = match Self::lookup_decoded(&name) {
+                Some(decoded) => decoded,
+                None => {
+                    if inline_decodes > 0 {
+                        worked = true;
+                        continue;
+                    }
+                    inline_decodes += 1;
+                    Self::decode_and_store(&name)
                 }
-            }
-            return true;
+            };
+            let Some(pixels) = decoded else {
+                self.apps[idx].icon_failed = true;
+                continue;
+            };
+            let tex = match self.icon_textures.get(&name) {
+                Some(&tex) => tex,
+                None => {
+                    let tex = Self::upload_icon(&pixels.0, pixels.1, pixels.2);
+                    if tex == 0 {
+                        self.apps[idx].icon_failed = true;
+                        continue;
+                    }
+                    self.icon_textures.insert(name.clone(), tex);
+                    tex
+                }
+            };
+            self.apps[idx].icon_tex = tex;
+            self.apps[idx].icon_loaded = true;
+            self.bump_content_epoch();
+            worked = true;
         }
-        false
+        worked
     }
 
-    /// GL textures outlive the `App` values that own them, so free them before
-    /// rebuilding the app list on the next open.
+    /// Icon textures live in `icon_textures` and survive the app list, so
+    /// rebuilding it on the next open does not touch GL.
     fn clear_apps(&mut self) {
-        let has_textures = self.apps.iter().any(|app| app.icon_tex != 0);
-        if has_textures
-            && let Some(gl) = self.gl.as_mut()
-            && gl.surface.make_current().is_ok()
-        {
-            unsafe {
-                for app in &self.apps {
-                    if app.icon_tex != 0 {
-                        gl::DeleteTextures(1, &app.icon_tex);
-                    }
-                }
-            }
-        }
         self.apps.clear();
         self.candidates.clear();
         self.search.invalidate();
@@ -1116,6 +1201,8 @@ impl Finder {
             return;
         }
         self.active = false;
+        self.pending_frame = None;
+        self.redraw_queued = false;
         self.net.cancel();
         self.initial_background_presented = false;
         self.translate_active = false;
@@ -1976,6 +2063,8 @@ impl Finder {
         if self.glow_animating() {
             next = next.min(now + GLOW_TICK);
         }
+        // Keep icons loading, but don't wake the whole WM too aggressively just
+        // for background icon decode; animation ticks below still progress them.
         if self.icons_pending {
             next = next.min(now + ICON_TICK);
         }
@@ -2350,7 +2439,7 @@ impl Finder {
     ) -> Result<()> {
         let need_new = self.gl.is_none();
         if need_new {
-            let surface = EglSurface::new(dpy, visual, w, h, EGL_FALLBACK != 0)?;
+            let surface = RenderSurface::new(dpy, visual, w, h, EGL_FALLBACK != 0)?;
             let bloom = Bloom::new()?;
             let main = Self::font_bundle(dpy, screen, None, 1.0)?;
             let query = Self::font_bundle(dpy, screen, None, 1.15)?;
@@ -2378,7 +2467,7 @@ impl Finder {
         Ok(())
     }
 
-    fn quad(c: &crate::gl::CompatGl, x: f32, y: f32, w: f32, h: f32, color: (f32, f32, f32, f32)) {
+    fn quad(c: &crate::gl_api::CompatGl, x: f32, y: f32, w: f32, h: f32, color: (f32, f32, f32, f32)) {
         unsafe {
             gl::Disable(gl::TEXTURE_2D);
             gl::Enable(gl::BLEND);
@@ -2394,7 +2483,7 @@ impl Finder {
         }
     }
 
-    fn draw_icon(c: &crate::gl::CompatGl, tex: u32, x: i32, y: i32, size: i32, alpha: f32) {
+    fn draw_icon(c: &crate::gl_api::CompatGl, tex: u32, x: i32, y: i32, size: i32, alpha: f32) {
         if tex == 0 {
             return;
         }
@@ -2615,7 +2704,7 @@ impl Finder {
     }
 
     fn draw_result(
-        c: &crate::gl::CompatGl,
+        c: &crate::gl_api::CompatGl,
         font: &mut GlFont,
         text: &str,
         started: Option<Instant>,
@@ -2685,7 +2774,7 @@ impl Finder {
     }
 
     fn draw_app(
-        c: &crate::gl::CompatGl,
+        c: &crate::gl_api::CompatGl,
         gl: &mut GlState,
         name: &str,
         icon_tex: u32,
@@ -2982,6 +3071,15 @@ impl Finder {
         if !self.active || visual.is_null() {
             return Ok(());
         }
+        if self.pending_frame.is_some() {
+            // The previous frame still owns the surface and cached frame. Do
+            // not wait for the GPU here: draw again once it has been presented.
+            if !crate::vk_render::frame_idle() {
+                self.redraw_queued = true;
+                return Ok(());
+            }
+            self.complete_pending(drw)?;
+        }
         let dpy = drw.dpy();
         let (w, h) = self.popup_size(bh as u32);
         let geom = PresentGeom { x, y, bh, w, h };
@@ -3041,7 +3139,7 @@ impl Finder {
                 self.dirty = true;
             }
         }
-        let c = crate::gl::compat()?;
+        let c = crate::gl_api::compat()?;
         let query_pose = self.query_pose_update(now);
 
         // Background first, then the transparent GL overlay. The helper also
@@ -3090,6 +3188,7 @@ impl Finder {
         };
         let scroll_visual = self.scroll_visual;
         let cursor_visible = self.cursor_visible && !query.is_empty();
+        let deferred;
 
         {
             let gl = self.gl.as_mut().ok_or("finder GL state is unavailable")?;
@@ -3345,12 +3444,55 @@ impl Finder {
                     gl::Disable(gl::SCISSOR_TEST);
                 }
             }
-            // GL rendered straight into the ARGB32 pixmap. Make the pixels
-            // visible to XRender before it composites the picture below.
-            gl.surface.finish()?;
+            // GL rendered straight into the ARGB32 pixmap. On Vulkan the GPU
+            // may still be writing it, so XRender waits for completion below.
+            deferred = gl.surface.submit_async()?;
         }
 
         self.view_start = new_view_start;
+        let frame = PendingFrame {
+            visual,
+            win,
+            geom,
+            clock_text: clock_text.to_string(),
+            key,
+            cursor_visible,
+        };
+        if deferred {
+            self.pending_frame = Some(frame);
+            return Ok(());
+        }
+        self.finish_frame(drw, frame)
+    }
+
+    /// Presents a frame whose GL work has completed on the GPU, if any.
+    pub fn complete_pending(&mut self, drw: &mut Drw) -> Result<()> {
+        match self.pending_frame.take() {
+            Some(frame) => self.finish_frame(drw, frame),
+            None => Ok(()),
+        }
+    }
+
+    /// Presents a pending frame once the GPU has finished it. Called from the
+    /// event loop when the Vulkan frame-done descriptor becomes readable.
+    /// Returns true when a draw arrived meanwhile and must run now.
+    pub fn present_ready(&mut self, drw: &mut Drw) -> Result<bool> {
+        if self.pending_frame.is_some() && crate::vk_render::frame_idle() {
+            self.complete_pending(drw)?;
+            return Ok(std::mem::take(&mut self.redraw_queued));
+        }
+        Ok(false)
+    }
+
+    fn finish_frame(&mut self, drw: &mut Drw, frame: PendingFrame) -> Result<()> {
+        let PendingFrame {
+            visual,
+            win,
+            geom,
+            clock_text,
+            key,
+            cursor_visible,
+        } = frame;
         let gl = self.gl.as_ref().ok_or("finder GL state is unavailable")?;
         drw.blend_picture(
             gl.surface.picture(),
@@ -3358,8 +3500,8 @@ impl Finder {
             visual,
             0,
             0,
-            w,
-            h,
+            geom.w,
+            geom.h,
         );
         self.frame_cache_key = key;
         self.frame_cache_valid = true;
@@ -3367,7 +3509,7 @@ impl Finder {
         if cursor_visible && let Some(rect) = self.cached_caret {
             self.frame.draw_caret(rect);
         }
-        self.present(drw, win, geom, clock_text)?;
+        self.present(drw, win, geom, &clock_text)?;
         let _ = FINDER_MARKER_WIDTH;
         Ok(())
     }

@@ -213,7 +213,7 @@ pub fn bindings() -> Vec<Key> {
         Key {
             mods: MOD_4,
             keysym: XK_e,
-            action: Spawn("nemo"),
+            action: Spawn("arke"),
         },
         Key {
             mods: MOD_4,

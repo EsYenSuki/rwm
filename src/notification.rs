@@ -33,10 +33,11 @@ use crate::clipboard::rounded_coverage;
 use crate::config::EGL_FALLBACK;
 use crate::drw::Drw;
 use crate::fontconfig::*;
-use crate::gl::{EglSurface, FontHinting, GlFont, GlFontSpec, compat};
+use crate::gl::{RenderSurface, FontHinting, GlFont, GlFontSpec};
+use crate::gl_api::compat;
+use crate::gl_api as gl;
 use crate::text::FONTS;
-use ::gl;
-use ::gl::types::{GLsizei, GLuint};
+use gl::types::{GLsizei, GLuint};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
@@ -656,7 +657,7 @@ struct GlState {
     font: GlFont,
     time_font: GlFont,
     image_cache: RefCell<HashMap<(u64, u32, u32), (GLuint, Arc<ImageData>)>>,
-    surface: EglSurface,
+    surface: RenderSurface,
 }
 
 impl Drop for GlState {
@@ -669,7 +670,7 @@ impl Drop for GlState {
                 .map(|(texture, _)| *texture)
                 .collect();
             if !textures.is_empty() {
-                unsafe { ::gl::DeleteTextures(textures.len() as GLsizei, textures.as_ptr()) };
+                unsafe { gl::DeleteTextures(textures.len() as GLsizei, textures.as_ptr()) };
             }
         }
         self.image_cache.borrow_mut().clear();
@@ -1382,7 +1383,7 @@ impl NotificationManager {
         }
         // Create the EGL surface first: `GlFont` uploads glyph textures and
         // needs this compatibility context to be current.
-        let surface = EglSurface::new(dpy, visual, 1, 1, EGL_FALLBACK != 0)?;
+        let surface = RenderSurface::new(dpy, visual, 1, 1, EGL_FALLBACK != 0)?;
         let main = font_bundle(dpy, screen, 1.0)?;
         let time = font_bundle(dpy, screen, NOTIFY_HISTORY_TIME_SCALE)?;
         let font = GlFont::new(&main.specs, main.height, main.hinting, dpy, screen)?;
@@ -3301,41 +3302,41 @@ impl NotificationManager {
 
         let mut texture = 0;
         unsafe {
-            ::gl::GenTextures(1, &mut texture);
+            gl::GenTextures(1, &mut texture);
             if texture == 0 {
                 return 0;
             }
-            ::gl::BindTexture(::gl::TEXTURE_2D, texture);
-            ::gl::TexParameteri(
-                ::gl::TEXTURE_2D,
-                ::gl::TEXTURE_MIN_FILTER,
-                ::gl::LINEAR as i32,
+            gl::BindTexture(gl::TEXTURE_2D, texture);
+            gl::TexParameteri(
+                gl::TEXTURE_2D,
+                gl::TEXTURE_MIN_FILTER,
+                gl::LINEAR as i32,
             );
-            ::gl::TexParameteri(
-                ::gl::TEXTURE_2D,
-                ::gl::TEXTURE_MAG_FILTER,
-                ::gl::LINEAR as i32,
+            gl::TexParameteri(
+                gl::TEXTURE_2D,
+                gl::TEXTURE_MAG_FILTER,
+                gl::LINEAR as i32,
             );
-            ::gl::TexParameteri(
-                ::gl::TEXTURE_2D,
-                ::gl::TEXTURE_WRAP_S,
-                ::gl::CLAMP_TO_EDGE as i32,
+            gl::TexParameteri(
+                gl::TEXTURE_2D,
+                gl::TEXTURE_WRAP_S,
+                gl::CLAMP_TO_EDGE as i32,
             );
-            ::gl::TexParameteri(
-                ::gl::TEXTURE_2D,
-                ::gl::TEXTURE_WRAP_T,
-                ::gl::CLAMP_TO_EDGE as i32,
+            gl::TexParameteri(
+                gl::TEXTURE_2D,
+                gl::TEXTURE_WRAP_T,
+                gl::CLAMP_TO_EDGE as i32,
             );
-            ::gl::PixelStorei(::gl::UNPACK_ALIGNMENT, 4);
-            ::gl::TexImage2D(
-                ::gl::TEXTURE_2D,
+            gl::PixelStorei(gl::UNPACK_ALIGNMENT, 4);
+            gl::TexImage2D(
+                gl::TEXTURE_2D,
                 0,
-                ::gl::RGBA as i32,
+                gl::RGBA as i32,
                 w as i32,
                 h as i32,
                 0,
-                ::gl::BGRA,
-                ::gl::UNSIGNED_BYTE,
+                gl::BGRA,
+                gl::UNSIGNED_BYTE,
                 bytes.as_ptr() as *const _,
             );
         }
@@ -3345,13 +3346,13 @@ impl NotificationManager {
             if cache.len() >= 128 {
                 let textures: Vec<GLuint> = cache.values().map(|(texture, _)| *texture).collect();
                 if !textures.is_empty() {
-                    unsafe { ::gl::DeleteTextures(textures.len() as GLsizei, textures.as_ptr()) };
+                    unsafe { gl::DeleteTextures(textures.len() as GLsizei, textures.as_ptr()) };
                 }
                 cache.clear();
             }
             cache.insert(key, (texture, Arc::clone(image)));
         } else {
-            unsafe { ::gl::DeleteTextures(1, &texture) };
+            unsafe { gl::DeleteTextures(1, &texture) };
             return 0;
         }
         texture

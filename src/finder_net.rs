@@ -255,16 +255,16 @@ impl FinderNet {
         Some(result)
     }
 
-    /// Kills the in-flight subprocess (if any), joins its worker and drops any
-    /// pending result.
+    /// Kills the in-flight subprocess (if any) and drops any pending result.
+    /// Non-blocking: the worker thread reaps the child and exits on its own.
     pub fn cancel(&mut self) {
         let Some(job) = self.job.take() else {
             return;
         };
         kill_child(&job.child);
-        if let Some(thread) = job.thread {
-            let _ = thread.join();
-        }
+        // Intentionally do not join: joining can stall the event loop while
+        // typing quickly (each keystroke cancels the pending translation).
+        drop(job.thread);
     }
 }
 
@@ -287,10 +287,11 @@ fn lock_child(child: &Arc<Mutex<Option<Child>>>) -> std::sync::MutexGuard<'_, Op
 }
 
 fn kill_child(child: &Arc<Mutex<Option<Child>>>) {
-    let taken = { lock_child(child).take() };
-    if let Some(mut child) = taken {
+    // Signal only; the worker thread reaps the child. Waiting here would block
+    // the WM event loop during rapid typing (translation debounce cancels).
+    let mut guard = lock_child(child);
+    if let Some(child) = guard.as_mut() {
         let _ = child.kill();
-        let _ = child.wait();
     }
 }
 

@@ -9,12 +9,15 @@ mod dim;
 mod dock;
 mod drw;
 mod egl;
+mod vk;
+mod vk_render;
 mod finder;
 mod finder_math;
 mod finder_net;
 mod finder_search;
 mod fontconfig;
 mod gl;
+mod gl_api;
 mod icon;
 mod keys;
 mod mpris;
@@ -75,6 +78,28 @@ fn monitor_rects(conn: &RustConnection, root: Window, screen: Rect) -> Result<Ve
 }
 
 fn main() -> Result {
+    // `--vulkan` selects the Vulkan zero-copy (DRI3/DMABUF) rendering backend.
+    // Other arguments are shell commands started at launch, e.g. `rwm --vulkan xterm "firefox"`.
+    let mut vulkan = false;
+    let mut cmds = Vec::new();
+    for arg in env::args().skip(1) {
+        if arg == "--vulkan" {
+            vulkan = true;
+        } else if arg == "--help" || arg == "-h" {
+            eprintln!("Usage: rwm [--vulkan] [command ...]");
+            eprintln!("  --vulkan  Use Vulkan zero-copy (DRI3 DMA-BUF) rendering backend");
+            return Ok(());
+        } else {
+            cmds.push(arg);
+        }
+    }
+    crate::config::set_vulkan_backend(vulkan);
+    if vulkan {
+        eprintln!("rwm: Vulkan backend requested (--vulkan), using zero-copy DRI3 DMA-BUF surface path");
+    }
+    for cmd in cmds {
+        wm::spawn(&cmd)?;
+    }
     // One Xlib display serves cursors, fonts and all drawing. x11rb handles
     // window management on its own connection, as in AnDWM's single `dpy`.
     unsafe {
@@ -107,16 +132,13 @@ fn main() -> Result {
     };
     let rects = monitor_rects(&conn, root, screen)?;
     let mut wm = Wm::new(conn, root, rects, min_kc, max_kc)?;
+    finder::prewarm_icons();
     // `next_tick()` returns a deadline relative to the moment it is called, so
     // keep the one computed after the last refresh instead of asking again at
     // the top of every loop. Otherwise the BAR_TICK deadline is always 16 ms in
     // the future and only the stale 1 s status deadline can trigger a refresh.
     let mut next_refresh = wm.next_tick();
 
-    // Each argument is a shell command started at launch, e.g. `rwm xterm "firefox"`.
-    for cmd in env::args().skip(1) {
-        wm::spawn(&cmd)?;
-    }
 
     loop {
         // A signal interrupts poll() with EINTR; check the flag on every turn
@@ -168,6 +190,7 @@ fn main() -> Result {
         // All animated bar values advance on the single deadline refresh()
         // just computed. Block on the X connection until then or an event.
         wm.wait_event_with_touchpad(next_refresh.saturating_duration_since(Instant::now()))?;
+        wm.present_ready_frames()?;
     }
     Ok(())
 }
