@@ -249,7 +249,7 @@ impl VkSurface {
         };
 
         let sub = vk::ImageSubresource {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
+            aspect_mask: vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
             mip_level: 0,
             array_layer: 0,
         };
