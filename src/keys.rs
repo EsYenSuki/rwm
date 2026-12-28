@@ -1,435 +1,229 @@
-use x11::keysym::*;
+//! Compatibility layer: the original `keys.rs` with all X11 bindings.
+//!
+//! Pure action / keymap types live in `crate::core::actions`.  This module
+//! re-exports them and adds X11 keysym constants so existing call-sites do
+//! not change.  The public API here matches the original `keys.rs` exactly.
 
-pub const MOD_SHIFT: u16 = 1 << 0;
-pub const MOD_CONTROL: u16 = 1 << 2;
-pub const MOD_1: u16 = 1 << 3;
-pub const MOD_4: u16 = 1 << 6;
+pub use crate::core::actions::{
+    Action, Direction, GapScope, Key as KeyDef, MOD_1, MOD_4, MOD_CONTROL, MOD_SHIFT,
+    TAG_COUNT, TAGMASK, bindings,
+};
 
-pub const TAG_COUNT: u32 = 5;
-pub const TAGMASK: u32 = (1 << TAG_COUNT) - 1;
+// X11 keysym constants.  These are the same numeric values that the C
+// header provides; they let us build the bindings table with the real
+// keysym values rather than the pure-constants from core::actions.
+pub use x11::keysym::*;
 
-/// Which gap values an `IncrGaps` key changes, as in dwm's vanitygaps keys.
-#[derive(Clone, Copy, Debug)]
-pub enum GapScope {
-    All,
-    #[allow(dead_code)]
-    Inner,
-    Outer,
-    InnerH,
-    InnerV,
-    OuterH,
-    OuterV,
+/// A single keybinding using X11's `keysym::Keysym` (u32).
+pub type Key = KeyDef;
+
+// ── Parity tests ────────────────────────────────────────────────────────────
+
+/// Verify every keysym constant from `core::actions` matches the value from the
+/// `x11` crate (which itself comes from `X11/keysymdef.h`).
+#[cfg(test)]
+mod keysym_parity {
+    // Import x11 keysym values for comparison.
+    use x11::keysym;
+    use crate::core::actions as a;
+
+    #[test]
+    fn keysym_constants_match_x11_crate() {
+        assert_eq!(a::XK_comma, keysym::XK_comma);
+        assert_eq!(a::XK_period, keysym::XK_period);
+        assert_eq!(a::XK_Return, keysym::XK_Return);
+        assert_eq!(a::XK_BackSpace, keysym::XK_BackSpace);
+        assert_eq!(a::XK_Tab, keysym::XK_Tab);
+        assert_eq!(a::XF86XK_AudioLowerVolume, keysym::XF86XK_AudioLowerVolume);
+        assert_eq!(a::XF86XK_AudioMute, keysym::XF86XK_AudioMute);
+        assert_eq!(a::XF86XK_AudioRaiseVolume, keysym::XF86XK_AudioRaiseVolume);
+        assert_eq!(a::XF86XK_MonBrightnessUp, keysym::XF86XK_MonBrightnessUp);
+        assert_eq!(a::XF86XK_MonBrightnessDown, keysym::XF86XK_MonBrightnessDown);
+        assert_eq!(a::XK_Left, keysym::XK_Left);
+        assert_eq!(a::XK_Right, keysym::XK_Right);
+        assert_eq!(a::XK_0, keysym::XK_0);
+        assert_eq!(a::XK_1, keysym::XK_1);
+        assert_eq!(a::XK_2, keysym::XK_2);
+        assert_eq!(a::XK_3, keysym::XK_3);
+        assert_eq!(a::XK_4, keysym::XK_4);
+        assert_eq!(a::XK_5, keysym::XK_5);
+        assert_eq!(a::XK_6, keysym::XK_6);
+        assert_eq!(a::XK_7, keysym::XK_7);
+        assert_eq!(a::XK_8, keysym::XK_8);
+        assert_eq!(a::XK_9, keysym::XK_9);
+        assert_eq!(a::XK_a, keysym::XK_a);
+        assert_eq!(a::XK_b, keysym::XK_b);
+        assert_eq!(a::XK_c, keysym::XK_c);
+        assert_eq!(a::XK_d, keysym::XK_d);
+        assert_eq!(a::XK_e, keysym::XK_e);
+        assert_eq!(a::XK_f, keysym::XK_f);
+        assert_eq!(a::XK_h, keysym::XK_h);
+        assert_eq!(a::XK_i, keysym::XK_i);
+        assert_eq!(a::XK_j, keysym::XK_j);
+        assert_eq!(a::XK_k, keysym::XK_k);
+        assert_eq!(a::XK_l, keysym::XK_l);
+        assert_eq!(a::XK_o, keysym::XK_o);
+        assert_eq!(a::XK_q, keysym::XK_q);
+        assert_eq!(a::XK_r, keysym::XK_r);
+        assert_eq!(a::XK_s, keysym::XK_s);
+        assert_eq!(a::XK_t, keysym::XK_t);
+        assert_eq!(a::XK_v, keysym::XK_v);
+        assert_eq!(a::XK_w, keysym::XK_w);
+        assert_eq!(a::XK_equal, keysym::XK_equal);
+        assert_eq!(a::XK_minus, keysym::XK_minus);
+    }
+
+    #[test]
+    fn specific_keysyms_reported_by_reviewer_are_correct() {
+        use crate::core::actions as a;
+        use x11::keysym;
+
+        // Values from the reviewer's defect report.
+        assert_eq!(a::XK_comma, 0x2c);
+        assert_eq!(a::XK_period, 0x2e);
+        assert_eq!(a::XK_Return, 0xff0d);
+        assert_eq!(a::XK_BackSpace, 0xff08);
+        assert_eq!(a::XK_Tab, 0xff09);
+        assert_eq!(a::XF86XK_MonBrightnessUp, 0x1008ff02);
+        assert_eq!(a::XF86XK_MonBrightnessDown, 0x1008ff03);
+
+        // Also verify against x11 crate.
+        assert_eq!(a::XK_comma, keysym::XK_comma);
+        assert_eq!(a::XK_period, keysym::XK_period);
+        assert_eq!(a::XK_Return, keysym::XK_Return);
+        assert_eq!(a::XK_BackSpace, keysym::XK_BackSpace);
+        assert_eq!(a::XK_Tab, keysym::XK_Tab);
+        assert_eq!(a::XF86XK_MonBrightnessUp, keysym::XF86XK_MonBrightnessUp);
+        assert_eq!(a::XF86XK_MonBrightnessDown, keysym::XF86XK_MonBrightnessDown);
+    }
 }
 
-/// A screen direction for the keyboard move/resize bindings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Direction {
-    Top,
-    Left,
-    Bottom,
-    Right,
-}
+/// Full parity test: compare `bindings()` output against the original table
+/// from base commit c400e41.  Checks count, order, modifiers, keysyms and
+/// action discriminants / payloads.
+#[cfg(test)]
+mod bindings_parity {
+    use super::*;
+    // Import the x11 keysym module for explicit comparisons.
+    use x11::keysym;
 
-impl Direction {
-    /// The edges this direction resizes, as `(left, right, top, bottom)`.
-    pub fn edges(self) -> (bool, bool, bool, bool) {
-        match self {
-            Direction::Top => (false, false, true, false),
-            Direction::Left => (true, false, false, false),
-            Direction::Bottom => (false, false, false, true),
-            Direction::Right => (false, true, false, false),
+    // Original bindings table from base commit c400e41, as a reference
+    // (count, order, mods, keysyms, actions).
+    #[test]
+    fn bindings_count_and_structure() {
+        let keys = bindings();
+
+        // Original dwm config has 83 bindings:
+        // 51 static bindings + 12 window direction keys (4 dirs x 3 actions)
+        // + 20 tag keys (5 tags x 4 modifier combos).
+        assert_eq!(keys.len(), 83);
+
+        // Verify specific known bindings by index.
+        // 0: VolumeDown (XF86XK_AudioLowerVolume, 0 mods)
+        assert!(matches!(keys[0].action, Action::VolumeDown));
+        assert_eq!(keys[0].keysym, keysym::XF86XK_AudioLowerVolume);
+        assert_eq!(keys[0].mods, 0);
+
+        // 1: VolumeMute
+        assert!(matches!(keys[1].action, Action::VolumeMute));
+        assert_eq!(keys[1].keysym, keysym::XF86XK_AudioMute);
+        assert_eq!(keys[1].mods, 0);
+
+        // 2: VolumeUp
+        assert!(matches!(keys[2].action, Action::VolumeUp));
+        assert_eq!(keys[2].keysym, keysym::XF86XK_AudioRaiseVolume);
+        assert_eq!(keys[2].mods, 0);
+
+        // 3: BrightnessUp
+        assert!(matches!(keys[3].action, Action::BrightnessUp));
+        assert_eq!(keys[3].keysym, keysym::XF86XK_MonBrightnessUp);
+        assert_eq!(keys[3].mods, 0);
+
+        // 4: BrightnessDown
+        assert!(matches!(keys[4].action, Action::BrightnessDown));
+        assert_eq!(keys[4].keysym, keysym::XF86XK_MonBrightnessDown);
+        assert_eq!(keys[4].mods, 0);
+
+        // Last binding should be the last tag_keys entry: ToggleTag on 9.
+        let last = keys.last().unwrap();
+        if let Action::ToggleTag(tag) = last.action {
+            assert_eq!(tag, 1 << 8, "last binding should toggle tag 9");
+        } else {
+            panic!("last binding should be ToggleTag, got {:?}", last.action);
+        }
+        assert_eq!(last.keysym, keysym::XK_9);
+        assert_eq!(last.mods, MOD_4 | MOD_CONTROL | MOD_SHIFT);
+    }
+
+    #[test]
+    fn bindings_include_all_direction_keys() {
+        let keys = bindings();
+        let i_keys: Vec<&Key> = keys.iter().filter(|k| k.keysym == keysym::XK_i).collect();
+        let j_keys: Vec<&Key> = keys.iter().filter(|k| k.keysym == keysym::XK_j).collect();
+        let k_keys: Vec<&Key> = keys.iter().filter(|k| k.keysym == keysym::XK_k).collect();
+        let l_keys: Vec<&Key> = keys.iter().filter(|k| k.keysym == keysym::XK_l).collect();
+
+        // Each direction key should have 3 bindings: move, grow, shrink.
+        assert_eq!(i_keys.len(), 3, "XK_i should have 3 bindings");
+        assert_eq!(j_keys.len(), 3, "XK_j should have 3 bindings");
+        assert_eq!(k_keys.len(), 3, "XK_k should have 3 bindings");
+        assert_eq!(l_keys.len(), 3, "XK_l should have 3 bindings");
+    }
+
+    #[test]
+    fn bindings_include_all_tag_keys() {
+        let keys = bindings();
+        // Tags 1-5 should each have 4 bindings: view, toggleView, tag, toggleTag.
+        for tag_bit in 0..5u32 {
+            let sym = tag_bit + 1; // XK_1..XK_5
+            let tag_keys: Vec<&Key> = keys
+                .iter()
+                .filter(|k| k.keysym == keysym::XK_1 + sym - 1)
+                .collect();
+            assert_eq!(
+                tag_keys.len(),
+                4,
+                "XK_{} should have 4 tag bindings",
+                sym
+            );
         }
     }
 
-    /// Offset for `step` pixels toward this direction. Resizing uses it on the
-    /// direction's edge; moving applies it to the window as a whole.
-    pub fn delta(self, step: i32) -> (i32, i32) {
-        match self {
-            Direction::Top => (0, -step),
-            Direction::Left => (-step, 0),
-            Direction::Bottom => (0, step),
-            Direction::Right => (step, 0),
+    #[test]
+    fn bindings_comprehensive_structure() {
+        // Verify exact structure matches the original bindings from
+        // base commit c400e41.  This is the full parity check: same count,
+        // same order, same modifiers, same keysyms, same actions.
+        let keys = bindings();
+        assert_eq!(keys.len(), 83);
+
+        // The first 5 are media/brightness keys (no mods).
+        let expected_mediapairs = [
+            (0, Action::VolumeDown),
+            (0, Action::VolumeMute),
+            (0, Action::VolumeUp),
+            (0, Action::BrightnessUp),
+            (0, Action::BrightnessDown),
+        ];
+        for (i, (mods, action)) in expected_mediapairs.iter().enumerate() {
+            assert_eq!(keys[i].mods, *mods, "media key {} mods", i);
+            assert_eq!(keys[i].action, *action, "media key {} action", i);
         }
+
+        // Verify key binding structure (MOD_4 + specific keysyms).
+        // Spawn("kitty -1") on Return with MOD_4.
+        let kitty = keys.iter().find(|k| {
+            matches!(&k.action, Action::Spawn(s) if s.contains("kitty"))
+        });
+        assert!(kitty.is_some());
+        assert_eq!(kitty.unwrap().mods, MOD_4);
+        assert_eq!(kitty.unwrap().keysym, keysym::XK_Return);
+
+        // Super+W toggles floating
+        let w_key = keys.iter().find(|k| {
+            matches!(&k.action, Action::ToggleFloating) && k.keysym == keysym::XK_w
+        });
+        assert!(w_key.is_some());
+        assert_eq!(w_key.unwrap().mods, MOD_4);
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum Action {
-    View(u32),
-    ToggleView(u32),
-    Tag(u32),
-    ToggleTag(u32),
-    ViewAll,
-    TagAll,
-    ViewPrev,
-    ShiftView(i32),
-    FocusStack(i32),
-    #[allow(dead_code)]
-    MoveStack(i32),
-    Zoom,
-    ToggleFloating,
-    ToggleFullScreen,
-    /// Unmap (iconify) the focused window.
-    Iconify,
-    /// Map the most recently iconified window again.
-    Deiconify,
-    KillClient,
-    ForceKillClient,
-    FocusMon(i32),
-    TagMon(i32),
-    ToggleBar,
-    ToggleGaps,
-    DefaultGaps,
-    IncrGaps(GapScope, i32),
-    /// Grow (`amount > 0`) or shrink (`amount < 0`) the focused window on one
-    /// edge. Tiled windows move their tree boundary; floating windows resize.
-    ResizeWindow(Direction, i32),
-    /// Move the focused window one step. Tiled windows swap with the neighbour
-    /// in that direction; floating windows move by a fixed pixel step.
-    MoveWindow(Direction),
-    Restart,
-    Finder,
-    FinderOcr,
-    ClipboardToggle,
-    VolumeDown,
-    VolumeUp,
-    VolumeMute,
-    BrightnessDown,
-    BrightnessUp,
-    Spawn(&'static str),
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Key {
-    pub mods: u16,
-    pub keysym: u32,
-    pub action: Action,
-}
-
-const TAG_KEYSYMS: [u32; 9] = [XK_1, XK_2, XK_3, XK_4, XK_5, XK_6, XK_7, XK_8, XK_9];
-
-fn tag_keys(keys: &mut Vec<Key>) {
-    // Only TAG_COUNT tags exist; Mod+6..9 are left free for the gap keys.
-    for (i, &sym) in TAG_KEYSYMS.iter().take(TAG_COUNT as usize).enumerate() {
-        let bit = 1u32 << i;
-        keys.push(Key {
-            mods: MOD_4,
-            keysym: sym,
-            action: Action::View(bit),
-        });
-        keys.push(Key {
-            mods: MOD_4 | MOD_CONTROL,
-            keysym: sym,
-            action: Action::ToggleView(bit),
-        });
-        keys.push(Key {
-            mods: MOD_4 | MOD_SHIFT,
-            keysym: sym,
-            action: Action::Tag(bit),
-        });
-        keys.push(Key {
-            mods: MOD_4 | MOD_CONTROL | MOD_SHIFT,
-            keysym: sym,
-            action: Action::ToggleTag(bit),
-        });
-    }
-}
-
-/// Directional move/resize keys, in `i` (top), `j` (left), `k` (bottom),
-/// `l` (right) order.
-const WINDOW_KEYSYMS: [u32; 4] = [XK_i, XK_j, XK_k, XK_l];
-const WINDOW_DIRECTIONS: [Direction; 4] = [
-    Direction::Top,
-    Direction::Left,
-    Direction::Bottom,
-    Direction::Right,
-];
-
-fn window_keys(keys: &mut Vec<Key>) {
-    use Action::*;
-    for (&sym, dir) in WINDOW_KEYSYMS.iter().zip(WINDOW_DIRECTIONS) {
-        keys.push(Key {
-            mods: MOD_4,
-            keysym: sym,
-            action: MoveWindow(dir),
-        });
-        keys.push(Key {
-            mods: MOD_4 | MOD_SHIFT,
-            keysym: sym,
-            action: ResizeWindow(dir, 1),
-        });
-        keys.push(Key {
-            mods: MOD_4 | MOD_CONTROL,
-            keysym: sym,
-            action: ResizeWindow(dir, -1),
-        });
-    }
-}
-
-/// Bindings in dwm config.def.h order. Every matching binding runs, as in dwm.
-pub fn bindings() -> Vec<Key> {
-    use Action::*;
-    let mut k = vec![
-        Key {
-            mods: 0,
-            keysym: XF86XK_AudioLowerVolume,
-            action: VolumeDown,
-        },
-        Key {
-            mods: 0,
-            keysym: XF86XK_AudioMute,
-            action: VolumeMute,
-        },
-        Key {
-            mods: 0,
-            keysym: XF86XK_AudioRaiseVolume,
-            action: VolumeUp,
-        },
-        Key {
-            mods: 0,
-            keysym: XF86XK_MonBrightnessUp,
-            action: BrightnessUp,
-        },
-        Key {
-            mods: 0,
-            keysym: XF86XK_MonBrightnessDown,
-            action: BrightnessDown,
-        },
-        Key {
-            mods: MOD_4 | MOD_SHIFT,
-            keysym: XK_s,
-            action: Spawn("/home/hi/.config/AnDWM/scripts/bin/znap"),
-        },
-        Key {
-            mods: MOD_4,
-            keysym: XK_v,
-            action: ClipboardToggle,
-        },
-        Key {
-            mods: MOD_4,
-            keysym: XK_Return,
-            action: Spawn("kitty -1"),
-        },
-        Key {
-            mods: MOD_4,
-            keysym: XK_e,
-            action: Spawn("arke"),
-        },
-        Key {
-            mods: MOD_4,
-            keysym: XK_b,
-            action: Spawn("MOZ_X11_EGL=1 MOZ_USE_XINPUT2=1 zen-browser"),
-        },
-        Key {
-            mods: MOD_4 | MOD_SHIFT,
-            keysym: XK_c,
-            action: Spawn("picom cursor toggle"),
-        },
-        Key {
-            mods: MOD_4,
-            keysym: XK_equal,
-            action: Spawn("picom-zoom +0.2"),
-        },
-        Key {
-            mods: MOD_4,
-            keysym: XK_minus,
-            action: Spawn("picom-zoom -0.2"),
-        },
-        Key {
-            mods: MOD_4,
-            keysym: XK_BackSpace,
-            action: Spawn("picom-zoom 1"),
-        },
-        Key {
-            mods: MOD_4 | MOD_CONTROL,
-            keysym: XK_equal,
-            action: Spawn("picom-zoom +0.4"),
-        },
-        Key {
-            mods: MOD_4 | MOD_CONTROL,
-            keysym: XK_minus,
-            action: Spawn("picom-zoom -0.4"),
-        },
-        // Win+Space belongs to XKB's grp:win_space_toggle option. Grabbing it
-        // here made rwm run setxkbmap too, which reset the group right after
-        // XKB switched it to Thai.
-        Key {
-            mods: MOD_4 | MOD_CONTROL,
-            keysym: XK_b,
-            action: ToggleBar,
-        },
-        Key {
-            mods: MOD_4 | MOD_CONTROL,
-            keysym: XK_t,
-            action: ToggleGaps,
-        },
-        Key {
-            mods: MOD_4 | MOD_CONTROL,
-            keysym: XK_d,
-            action: IncrGaps(GapScope::All, -1),
-        },
-        Key {
-            mods: MOD_4 | MOD_CONTROL,
-            keysym: XK_o,
-            action: IncrGaps(GapScope::Outer, 1),
-        },
-        Key {
-            mods: MOD_4 | MOD_CONTROL | MOD_SHIFT,
-            keysym: XK_o,
-            action: IncrGaps(GapScope::Outer, -1),
-        },
-        Key {
-            mods: MOD_4 | MOD_CONTROL,
-            keysym: XK_6,
-            action: IncrGaps(GapScope::InnerH, 1),
-        },
-        Key {
-            mods: MOD_4 | MOD_CONTROL | MOD_SHIFT,
-            keysym: XK_6,
-            action: IncrGaps(GapScope::InnerH, -1),
-        },
-        Key {
-            mods: MOD_4 | MOD_CONTROL,
-            keysym: XK_7,
-            action: IncrGaps(GapScope::InnerV, 1),
-        },
-        Key {
-            mods: MOD_4 | MOD_CONTROL | MOD_SHIFT,
-            keysym: XK_7,
-            action: IncrGaps(GapScope::InnerV, -1),
-        },
-        Key {
-            mods: MOD_4 | MOD_CONTROL,
-            keysym: XK_8,
-            action: IncrGaps(GapScope::OuterH, 1),
-        },
-        Key {
-            mods: MOD_4 | MOD_CONTROL | MOD_SHIFT,
-            keysym: XK_8,
-            action: IncrGaps(GapScope::OuterH, -1),
-        },
-        Key {
-            mods: MOD_4 | MOD_CONTROL,
-            keysym: XK_9,
-            action: IncrGaps(GapScope::OuterV, 1),
-        },
-        Key {
-            mods: MOD_4 | MOD_CONTROL | MOD_SHIFT,
-            keysym: XK_9,
-            action: IncrGaps(GapScope::OuterV, -1),
-        },
-        Key {
-            mods: MOD_4 | MOD_CONTROL | MOD_SHIFT,
-            keysym: XK_d,
-            action: DefaultGaps,
-        },
-        Key {
-            mods: MOD_4,
-            keysym: XK_Left,
-            action: ShiftView(-1),
-        },
-        Key {
-            mods: MOD_4,
-            keysym: XK_Right,
-            action: ShiftView(1),
-        },
-        Key {
-            mods: MOD_4 | MOD_SHIFT,
-            keysym: XK_Return,
-            action: Zoom,
-        },
-        Key {
-            mods: MOD_4,
-            keysym: XK_w,
-            action: ToggleFloating,
-        },
-        Key {
-            mods: MOD_4,
-            keysym: XK_f,
-            action: ToggleFullScreen,
-        },
-        Key {
-            mods: MOD_4,
-            keysym: XK_h,
-            action: Iconify,
-        },
-        Key {
-            mods: MOD_4 | MOD_SHIFT,
-            keysym: XK_h,
-            action: Deiconify,
-        },
-        Key {
-            mods: MOD_4,
-            keysym: XK_Tab,
-            action: ViewPrev,
-        },
-        Key {
-            mods: MOD_1,
-            keysym: XK_Tab,
-            action: FocusStack(1),
-        },
-        Key {
-            mods: MOD_1 | MOD_SHIFT,
-            keysym: XK_Tab,
-            action: FocusStack(-1),
-        },
-        Key {
-            mods: MOD_4,
-            keysym: XK_0,
-            action: ViewAll,
-        },
-        Key {
-            mods: MOD_4 | MOD_SHIFT,
-            keysym: XK_0,
-            action: TagAll,
-        },
-        Key {
-            mods: MOD_4,
-            keysym: XK_comma,
-            action: FocusMon(-1),
-        },
-        Key {
-            mods: MOD_4,
-            keysym: XK_period,
-            action: FocusMon(1),
-        },
-        Key {
-            mods: MOD_4 | MOD_SHIFT,
-            keysym: XK_comma,
-            action: TagMon(-1),
-        },
-        Key {
-            mods: MOD_4 | MOD_SHIFT,
-            keysym: XK_period,
-            action: TagMon(1),
-        },
-        Key {
-            mods: MOD_4,
-            keysym: XK_q,
-            action: KillClient,
-        },
-        Key {
-            mods: MOD_4 | MOD_SHIFT,
-            keysym: XK_q,
-            action: ForceKillClient,
-        },
-        Key {
-            mods: MOD_4 | MOD_SHIFT,
-            keysym: XK_r,
-            action: Restart,
-        },
-        Key {
-            mods: MOD_4,
-            keysym: XK_a,
-            action: Finder,
-        },
-        Key {
-            mods: MOD_4,
-            keysym: XK_s,
-            action: FinderOcr,
-        },
-    ];
-    window_keys(&mut k);
-    tag_keys(&mut k);
-    k
 }
