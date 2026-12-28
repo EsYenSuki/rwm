@@ -18,3 +18,4 @@ Each file records scope, explicit model, session ID, read-only constraint, and i
 | W12 | Picom transitions/C2 rules/workspace zoom audit | ses_d432d231fffemO6c39DpG28VyJ | completed/integrated |
 | W13 | Framework tradeoff evidence | ses_d432d231cffefmEfWq608cCemW | completed/integrated |
 | W14 | Rendering/presentation/DRM/input tradeoff evidence | ses_d432d2319ffeoZssKARbfg6gRY | completed/integrated |
+| W15 | Independent non-OpenAI review of Phase 2 plan | ses_d432344a3ffeUUvSutD4Y5EYhK | completed/integrated (approve-with-changes; all must-fixes applied; curve typo corrected) |

@@ -1,6 +1,6 @@
-# Procedural decisions and policy gates (Phase 1)
+# Procedural decisions and policy gates (Phase 1) + Phase 2 architecture adoption
 
-No architecture decisions are recorded here. These entries record user policy constraints and procedural actions only.
+Phase 1 entries record user policy constraints/procedural actions only. Phase 2 entries record adoption of the single authorized Terra planning response.
 
 ## D-001 — Dedicated branch, preserve user work
 
@@ -43,3 +43,17 @@ No work may cross a later gate before the preceding gate is satisfied.
 
 - Read-only spot-checks were performed on worker claims that conflicted with each other or with source (`wm.rs` RandR/strut handlers, `drag_pointer` location, scroll-wheel scope, dock-trigger class property, Picom rule-order semantics).
 - Corrections were recorded in `ARCHITECTURE.md`, `PICOM_COMPATIBILITY.md`, and affected `workers/W*.md` files; no source edits or architecture decisions resulted.
+
+## D-007 — Adopt Terra Phase 2 plan (single OpenAI invocation)
+
+- In Phase 2, after closing W09 partial audits with W11/W12 and collecting framework/rendering tradeoff evidence with W13/W14, the orchestrator invoked `openai/gpt-6.1-terra` exactly once (session `ses_d43253970ffeFk4DQQTdgJXeQ6`) with concise investigation reports only. Terra was instructed not to explore the repo, call tools, write docs, perform operations, or implement anything.
+- Terra returned the architecture/contracts/state-rendering/migration-DAG/acceptance-gate plan persisted in `PHASE2_PLAN.md` and distilled in `CONTRACTS.md`.
+- Architectural decisions adopted: one Rust repository/application with shared core/config/actions/UI/`draw_bar`/render-command layer; module layout `core/config/ui/render/services/platform/{x11,wayland}/app` initially inside existing crate with compatibility re-exports; Smithay 0.7.x + calloop for native Wayland (exact revision pinned after build/capability review); GLES as initial native compositor renderer with renderer-neutral command boundary allowing later Vulkan; preserve existing X11 XRender/EGL/GL/Vulkan paths and existing X11 event loop in Phase 3; external Wayland trees reconstruction evidence only, no wholesale import; strict Phase 3→4→5→6 gate order; external Picom remains X11-only and untouched.
+- Implemented work must proceed under the common protocol: read memory/contracts, separate ownership/branch/worktree, debug/release builds/tests, independent review/fixes/regressions, stage commit/memory update; never merge `main`.
+- **Architect session ended** after response. No further OpenAI calls unless the user-authorized genuine-escalation rule is met (attempted resolution + independent non-OpenAI review + concise report).
+
+## D-008 — Phase 2 plan review and gate handling
+
+- Independent non-OpenAI review of `PHASE2_PLAN.md`/`CONTRACTS.md` is dispatched as W15; findings will be integrated before Phase 3 implementation begins.
+- Gate order remains absolute: Phase 3 validation must pass before Phase 4, Phase 4 before Phase 5, Phase 5 before Phase 6. Unavailable required hardware/display evidence blocks a gate rather than waiving it.
+- Baseline error handling: full test crash on live `DISPLAY=:0` must be diagnosed/environment-gated or fixed without masking; Xvfb headless full suite verified 260 pass/1 ignored; display/GPU suite remains a required separate gate component where hardware is available.

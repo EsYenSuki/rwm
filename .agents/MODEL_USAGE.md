@@ -20,11 +20,13 @@ No fabricated token or cost data. Model discovery returned no pricing for the lo
 | W12 Picom transitions/C2/workspace zoom audit | `local/PSU-LLM2/psu-qwen` | `ses_d432d231fffemO6c39DpG28VyJ` | unknown | unknown | Read-only worker; Phase 2 pre-planning. |
 | W13 Framework tradeoff evidence | `local/PSU-LLM2/psu-qwen` | `ses_d432d231cffefmEfWq608cCemW` | unknown | unknown | Read-only worker; system/cache/repo facts only. |
 | W14 Rendering/presentation/DRM/input tradeoffs | `local/PSU-LLM2/psu-qwen` | `ses_d432d2319ffeoZssKARbfg6gRY` | unknown | unknown | Read-only worker; facts only. |
+| Phase 2 architecture planning (single authorized OpenAI invocation) | `openai/gpt-6.1-terra` | `ses_d43253970ffeFk4DQQTdgJXeQ6` | unknown | unknown | Planning only from provided reports; no repo exploration/tools/writes/ops/implementation. Session ended after response. No further OpenAI calls without escalation rule + independent non-OpenAI review. |
+| W15 independent Phase 2 plan review | `local/PSU-LLM2/psu-qwen` | `ses_d432344a3ffeUUvSutD4Y5EYhK` | unknown | unknown | Read-only review; approve-with-changes; all must-fixes integrated. |
 
 ## Policy notes
 
 - No OpenAI model was invoked by this Phase 1 orchestrator or workers.
 - Fallback `opencode/deepseek-v4.1-flash-free` was not needed for workers; orchestrator runs on it.
 - Phase 1 workers W01–W09 completed one read-only dispatch each; Phase 2 pre-planning workers W10–W14 completed one read-only dispatch each on `local/PSU-LLM2/psu-qwen`; no worker follow-ups; all tokens/cost unknown.
-- Single user-authorized OpenAI planning invocation: `openai/gpt-6.1-terra` for Phase 2 planning only; recorded below once invoked. No other OpenAI use is authorized except genuine architectural escalation after attempted resolution + independent non-OpenAI review.
+- Single user-authorized OpenAI planning invocation was used once: `openai/gpt-6.1-terra` session `ses_d43253970ffeFk4DQQTdgJXeQ6` for Phase 2 planning only from concise reports; no tools/repo exploration/writes/ops/implementation; architect session ended after response. No other OpenAI use is authorized except genuine architectural escalation after attempted resolution + independent non-OpenAI review.
 - If any worker is followed up, append a row with its model/session and call count; mark tokens/cost unknown unless explicitly available.
