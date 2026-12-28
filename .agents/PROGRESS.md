@@ -34,3 +34,10 @@
 - Headless Xvfb validation hook: `Xvfb :99 -screen 0 1280x720x24` + `DISPLAY=:99 cargo test --offline --quiet` → 260 passed/0 failed/1 ignored at base. Live desktop test run fails 4 GL/Vk tests and aborts; recorded as baseline issue to handle in Phase 3.0 without masking.
 - Independent non-OpenAI review W15 (`ses_d432344a3ffeUUvSutD4Y5EYhK`, read-only) returned approve-with-changes; all 5 must-fix items integrated into `PHASE2_PLAN.md`/`CONTRACTS.md` plus per-output damage test, unverified-Picom-items gate rule, and corrected transition curve `(0.5,0.0,0.5,1.0)`. Recorded in `workers/W15-plan-review.md`.
 - Next: commit Phase 2 plan + memory, then start Phase 3 on dedicated implementation worktrees (Phase 3.0 baseline/fixtures first).
+
+## 2026-12-28 — Phase 3 start (`refactor/phase3-x11`)
+
+- Phase 2 plan committed on `refactor/phase2-planning` at `356d1e5`; created worktree `/home/hi/Projects/rwm-phase3` on branch `refactor/phase3-x11`; moved orchestrator session there; `main` untouched.
+- Phase 3.0 test race fixed in commit `c400e41`: shared `GPU_TEST_LOCK` across `gl`/`vk`/`vk_render` tests and RAII Vulkan-active guard; full suite now 260 passed/1 ignored both under isolated Xvfb and real `DISPLAY=:0`; debug and release offline builds pass.
+- Created separate worktrees/branches for parallel Phase 3 tasks: W16 fixtures/evidence `/home/hi/Projects/rwm-p3-fixtures` (`refactor/phase3-fixtures`, session `ses_d431f2a1bffewy4h61LVUAEny6`); W17 pure core extraction `/home/hi/Projects/rwm-p3-core` (`refactor/phase3-core`, session `ses_d431f2a18ffeujsn134sfRLoH4`).
+- Next: await W16/W17, independently review/merge, then continue Phase 3.2/3.3 state/service/UI/renderer seam and validation.

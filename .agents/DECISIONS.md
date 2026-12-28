@@ -57,3 +57,9 @@ No work may cross a later gate before the preceding gate is satisfied.
 - Independent non-OpenAI review of `PHASE2_PLAN.md`/`CONTRACTS.md` is dispatched as W15; findings will be integrated before Phase 3 implementation begins.
 - Gate order remains absolute: Phase 3 validation must pass before Phase 4, Phase 4 before Phase 5, Phase 5 before Phase 6. Unavailable required hardware/display evidence blocks a gate rather than waiving it.
 - Baseline error handling: full test crash on live `DISPLAY=:0` must be diagnosed/environment-gated or fixed without masking; Xvfb headless full suite verified 260 pass/1 ignored; display/GPU suite remains a required separate gate component where hardware is available.
+
+## D-009 — Phase 3 baseline test race fixed; no gate waiver
+
+- Root cause of the live-display GL/Vulkan failures/abort was a cross-module test race on process-global GPU state (`gl_api::VULKAN_ACTIVE`, Vulkan renderer singleton, GL loader): `gl` and `vk_render` used module-local mutexes. Fixed with shared `gl_api::GPU_TEST_LOCK` and RAII Vulkan-active restoration (`c400e41`); full suite passes under Xvfb and real display without skips.
+- Phase 3 work uses dedicated branches/worktrees with disjoint ownership (orchestrator `refactor/phase3-x11`; W16 fixtures `refactor/phase3-fixtures`; W17 core `refactor/phase3-core`). Worker commits require independent/orchestrator review before integration; never merge `main`.
+- Gate 3 remains open until extraction, isolated X11 fixtures/performance baseline, external Picom compatibility capture, and independent regression review pass. Live hardware Picom/performance baselines must not disturb the live desktop; use isolated sessions/authorization where required and record gaps honestly.

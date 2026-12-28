@@ -21,6 +21,9 @@ Phase 1 and Phase 2 pre-planning workers (W01–W14) are read-only. No worker ow
 | W08 | `/home/hi/Projects/rwm-bk-2/**`, `/home/hi/llm-wiki/**`, safe read-only local capability probes | none |
 | W09 | `/home/hi/Projects/picom/**`, `/home/hi/.config/AnDWM/scripts/picom.conf` (read-only) | none |
 
-## Future write policy (not started)
+## Phase 3 write ownership (active)
 
-Independent writes, when later gates open, must use separate branches/worktrees and disjoint file ownership. This Phase 1 record does not assign future implementation ownership.
+- Orchestrator: branch `refactor/phase3-x11`, worktree `/home/hi/Projects/rwm-phase3`: GPU test serialization (`src/gl_api.rs`, `src/gl.rs`, `src/vk_render.rs`, `src/vk.rs`), integration, `.agents/**` coordination.
+- W16: branch `refactor/phase3-fixtures`, worktree `/home/hi/Projects/rwm-p3-fixtures`: `scripts/x11_fixtures.py`, `tests/fixtures/x11/**`, `.agents/baseline/**`, `.agents/workers/W16-fixtures.md`; read-only elsewhere; no `src/` edits.
+- W17: branch `refactor/phase3-core`, worktree `/home/hi/Projects/rwm-p3-core`: `src/core/**`, compatibility re-exports in `src/tree.rs`/`src/keys.rs`, `src/main.rs` module declaration, `.agents/workers/W17-core-extract.md`; no other src edits unless minimal and reported.
+- Integration rule: only orchestrator merges/cherry-picks reviewed worker commits into `refactor/phase3-x11`; no worker merges branches or touches `main`.

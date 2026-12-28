@@ -36,7 +36,7 @@ Status legend: pending | in_progress | done | blocked
 | T18 | Single Terra Phase 2 planning invocation (`openai/gpt-6.1-terra`) | orchestrator | `ses_d43253970ffeFk4DQQTdgJXeQ6` | done once; architect session ended |
 | T19 | Persist Phase 2 plan in `.agents/` (`PHASE2_PLAN.md`, `CONTRACTS.md`) | orchestrator | n/a | done |
 | T20 | Independent non-OpenAI review of Phase 2 plan (W15) + integrate findings + commit | W15 `ses_d432344a3ffeUUvSutD4Y5EYhK` / orchestrator | done: approve-with-changes; must-fixes integrated | done (pending commit) |
-| T21 | Phase 3.0 baseline/safety + contracts + pure extraction | Phase 3 workers/orchestrator | pending | pending (blocked until plan commit) |
+| T21 | Phase 3.0 baseline/safety + contracts + pure extraction | orchestrator/W16/W17 | `refactor/phase3-x11` / W16 `ses_d431f2a1bffewy4h61LVUAEny6` / W17 `ses_d431f2a18ffeujsn134sfRLoH4` | in_progress: test race fixed, builds/suite pass; fixtures (W16) and pure core (W17) running |
 | T22 | Phase 3.2–3.4 X11 state/UI/renderer refactor + validation/regression gate 3 | Phase 3 workers/orchestrator | pending | pending |
 | T23 | Phase 4 nested/native Wayland + DRM/planes/cursors/sync/XWayland + gate 4 | Phase 4 workers/orchestrator | pending | blocked by gate 3 |
 | T24 | Phase 5 enabled Picom effects compatibility + gate 5 | Phase 5 workers/orchestrator | pending | blocked by gate 4 |
