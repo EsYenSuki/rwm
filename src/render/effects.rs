@@ -216,7 +216,7 @@ mod tests {
         let e = b.damage_expansion();
         assert_eq!(e.glass_edge, 22);
         assert_eq!(e.extra, 49);
-        assert_eq!(e.total_padding(), 71);
+        assert_eq!(e.total_padding(), 49);
     }
 
     #[test]

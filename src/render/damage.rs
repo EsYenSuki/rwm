@@ -138,10 +138,13 @@ impl DamageExpansion {
     }
 
     /// Total integer padding applied to damage rectangles.
+    ///
+    /// Verified Picom source (`gl/blur.c` `gl_create_blur_context`) resizes the
+    /// intermediate region by `max(blur_expand, ceil(strength*3.6),
+    /// noise_radius)`, not the sum of those terms.
     pub fn total_padding(&self) -> i32 {
-        self.glass_edge
-            .saturating_add(self.noise_radius.ceil().max(0.0) as i32)
-            .saturating_add(self.extra)
+        let noise = self.noise_radius.ceil().max(0.0) as i32;
+        self.extra.max(self.glass_edge).max(noise).max(0)
     }
 }
 
@@ -191,14 +194,21 @@ mod tests {
     }
 
     #[test]
-    fn damage_expansion_matches_contract_formula() {
-        // strength 6 => ceil(21.6) = 22, noise radius 3.5 => ceil 4, extra 0.
+    fn damage_expansion_matches_picom_max_formula() {
+        // strength 6 => ceil(21.6) = 22, noise radius 3.5 => ceil 4, extra 0;
+        // Picom takes the maximum of the expansion terms (blur.c:1507-1513).
         let e = DamageExpansion::new((6.0f32 * 3.6).ceil() as i32, 3.5, 0);
         assert_eq!(e.glass_edge, 22);
-        assert_eq!(e.total_padding(), 26);
+        assert_eq!(e.total_padding(), 22);
         let mut d = DamageRegion::new();
         d.add(r(20, 20, 10, 10));
         let expanded = d.expand(e.total_padding(), None);
-        assert_eq!(expanded.rects[0], r(-6, -6, 62, 62));
+        assert_eq!(expanded.rects[0], r(-2, -2, 54, 54));
+        // Noise radius can dominate the glass term.
+        let e = DamageExpansion::new(22, 30.2, 0);
+        assert_eq!(e.total_padding(), 31);
+        // Method expansion (e.g. dual-kawase 49) can dominate both.
+        let e = DamageExpansion::new(22, 0.0, 49);
+        assert_eq!(e.total_padding(), 49);
     }
 }
