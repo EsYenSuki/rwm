@@ -5618,7 +5618,7 @@ impl Wm {
             let tree = &mut self.monitors[mi].tree;
             match target {
                 Some((target, rect)) => {
-                    let (new_first, side_by_side) = tree::split_for_drop(rect, (mx, my));
+                    let (new_first, side_by_side) = tree::split_for_drop(rect, (mx, my), tree::DWINDLE_SPLIT_WIDTH_MULTIPLIER);
                     if let Some(t) = tree.as_mut() {
                         t.insert(target, win, new_first, side_by_side);
                     }
@@ -12260,7 +12260,7 @@ impl Wm {
             .or_else(|| Self::nearest_tile(&leaves, point).copied());
         match target {
             Some((target, rect)) => {
-                let (new_first, side_by_side) = tree::split_for_drop(rect, point);
+                let (new_first, side_by_side) = tree::split_for_drop(rect, point, tree::DWINDLE_SPLIT_WIDTH_MULTIPLIER);
                 if let Some(t) = self.monitors[tm].tree.as_mut() {
                     t.insert(target, win, new_first, side_by_side);
                 }
