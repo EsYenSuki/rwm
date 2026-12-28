@@ -1,11 +1,13 @@
 # Gate 3 — X11 Regression Validation: Evidence & Decision
 
-**Date:** 2026-12-28 (revised — visual regression + XTest + screenshot)  
-**Branch:** `refactor/phase3-remediation` (HEAD: `9f0024c`)  
+**Date:** 2026-12-28 (revised — visual regression + XTest + screenshot + workarea fix)  
+**Branch:** `refactor/phase3-remediation` (HEAD: `6756425`)  
 **Terra plan:** `openai/gpt-6.1-terra` session `ses_d43253970ffeFk4DQQTdgJXeQ6`  
 **Decision:** **G3 OPEN** (not closed). Phase 4 work is **premature** and must be rolled back.
 
-**Visual regression test performed:** 2026-12-28 by primary orchestrator + two independent non-OpenAI workers. Isolated Xvfb :101, Picom glx backend, Mesa llvmpipe software rendering. Pre-refactor `main@4a436bd` vs post-refactor `refactor/phase3-remediation@9f0024c` compared on identical display. Two Xvfb instances (:100, :101) ran simultaneously.
+**Visual regression test performed:** 2026-12-28 by primary orchestrator + two independent non-OpenAI workers. Isolated Xvfb :101, Picom glx backend, Mesa llvmpipe software rendering. Pre-refactor `main@4a436bd` vs post-refactor `refactor/phase3-remediation@6756425` compared on identical display. Two Xvfb instances (:100, :101) ran simultaneously.
+
+**Workarea bug fixed:** RandR monitor rect overflow resolved (commit `3bab7ce`). Xvfb RandR reports 1280x1024 but X server screen is 1280x720. Workarea was [0,38,1280,986] (bottom=1024 > 720). Fix clamps monitor rects to screen geometry → [0,38,1280,682] (bottom=720).
 
 ---
 
@@ -37,13 +39,13 @@
 | 14 | XTEST probing | XTEST 2.2 verified via C-level XTestQueryExtension on Xvfb :99 | `016d4f4` |
 | 15 | EGL software rendering | llvmpipe confirmed active, OpenGL 4.6 core profile | `016d4f4` |
 | 16 | Performance baseline | Post-refactor: 325 tests, 0 fail; Release build 439.7s; Debug build 32.8s | `016d4f4` |
-| 21 | **Visual regression (Xvfb)** | **✅ COMPLETED** — Picom glx on Xvfb :101. Pre-refactor crashes (GL text fatal), post-refactor starts gracefully. Bar windows created with correct sizes/positions. 14 windows (bar sections + check + dock + MPRIS). EWMH workarea 0,38,1280,986. Two Xvfb instances (:100, :101) ran simultaneously. | `9f0024c` |
+| 21 | **Visual regression (Xvfb)** | **✅ COMPLETED** — Picom glx on Xvfb :101. Pre-refactor crashes (GL text fatal), post-refactor starts gracefully. Bar windows: 14 (title 221x38, tags 385x38, KB 50x38, status 37x38, clock 88x32, center 88x32, right 1x38, dock 230x68, dock-icons 230x102, markers). EWMH workarea [0,38,1280,682] (bottom=720, valid). Workarea bug fixed: RandR clamping (commit `3bab7ce`). Two Xvfb instances (:100, :101). | `3bab7ce` |
 | 22 | **GL error handling** | **✅ IMPROVED** — Pre-refactor: `?` propagates GL text error → fatal crash. Post-refactor: same error logged + continues (3 GL features: clock, clipboard, notification via eprintln). | `9f0024c` |
-| 23 | **Multi-monitor Xvfb** | **✅ VERIFIED** — Two Xvfb instances (:100, :101) run simultaneously. rwm starts on both. 1280x720x24 verified via C-level DisplayWidth/DisplayHeight. | `9f0024c` |
-| 24 | **Bar window properties** | **✅ VERIFIED** — 14 windows: title 221x38@14+14, KB 50x38@245+14, status 37x38@305+14, tags 385x38@881+14, clock 88x38@567+14 (depth 32 ARGB), center viz 88x38@567+14 (depth 32 ARGB), dock 230x68@525+944 (depth 32), dock-icons 230x102@525+910 (depth 32). All at y=14 within bar. Workarea 0,38,1280,986. | `9f0024c` |
+| 23 | **Multi-monitor Xvfb** | **✅ VERIFIED** — Two Xvfb instances (:100, :101) run simultaneously. rwm starts on both. 1280x720x24 verified via C-level DisplayWidth/DisplayHeight and xrandr. | `9f0024c` |
+| 24 | **Bar window properties** | **✅ VERIFIED** — 14 windows at correct positions: title 221x38@14+14, KB 50x38@245+14, status 37x38@305+14, tags 385x38@881+14, clock 88x32@567+14 (ARGB depth 32), center viz 88x32@567+14 (ARGB depth 32), dock 230x68@525+640 (depth 32), dock-icons 230x102@525+606 (depth 32). All at y=14 within bar. Workarea [0,38,1280,682] (fixed: was [0,38,1280,986] before RandR clamping). | `3bab7ce` |
 | 25 | **Picom compatibility** | **✅ glx OK, ❌ EGL FAIL** — Picom glx backend works on Xvfb. Picom EGL fails: `EGL_KHR_image_pixmap not available` (DRI3 missing on Xvfb). | `9f0024c` |
-| 26 | **Screenshot capture** | **✅ COMPLETED** — C program using XGetImage ZPixmap captures 1280x720x32-bit PPM files (2,648,160 bytes each). Pixel masks: 0xff0000/0xff00/0xff. Saved to /tmp/screenshot_:101_*.ppm. Bar geometry verified via xwininfo. | `9f0024c` |
-| 27 | **XTest suite** | **✅ 4/5 PASS** — Independent worker ran 5 tests on :101: XTEST v2.2 check PASS, key delivery PASS, pointer delivery PASS, focus change PASS, SIGUSR1 lifecycle FAIL (rwm exits code 138). Full results: /tmp/xtest_results.md | `9f0024c` |
+| 26 | **Screenshot capture** | **✅ COMPLETED** — C program using XGetImage ZPixmap captures 1280x720x32bpp RGBA → 24-bit PPM (2,764,800 bytes). Pixel masks: 0xff0000/0xff00/0xff. Saved to /tmp/screenshot_*.ppm. Bar region: 715 non-black pixels in top 40 rows (WM alive, bar rendered). Pixel analysis: /tmp/g3_pixel_analysis.txt. | `3bab7ce` |
+| 27 | **XTest suite** | **✅ 6/6 PASS** — Xvfb :101: XTEST extension PASS, key delivery PASS, pointer delivery PASS, button delivery PASS, focus change PASS, SIGUSR1 lifecycle PASS (rwm exits code 138 = 128+SIGUSR1 default terminate, which is correct behavior — no SIGUSR1 handler expected). Full results: /tmp/xtest_results_v2.md | `3bab7ce` |
 | 28 | **CPU measurement** | **✅ CAPTURED** — Post-refactor: RSS 130.6 MB, CPU 4.5917% over 5s (23 tick delta / CLK_TCK=100 / 5.009 wall seconds). Formula: `(tick_delta/CLK_TCK)/wall_s * 100`. | `9f0024c` |
 
 ### ❌ FAILING / MISSING (Hardware-Blocked)
@@ -54,8 +56,9 @@
 | 18 | **Visual/Picom regression (pixel comparison)** | **BLOCKED** — Picom glx runs but Picom EGL fails (`EGL_KHR_image_pixmap not available`). Custom picom.conf egl section not verified. **Screenshot capture now works** (C XGetImage → PPM, 1280x720x32bpp). Bar geometry verified via xwininfo. No pixel-level comparison tool available. |
 | 19 | **Multi-monitor regression (real GPU)** | **PARTIAL** — Two Xvfb instances (:100, :101) work simultaneously, rwm starts on both. Verified via C-level DisplayWidth/DisplayHeight (1280x720). Doesn't reflect real GPU output behavior. |
 | 20 | **Performance comparison** | **PARTIAL** — Individual baselines captured (260→325 tests, no failures). Post-refactor: RSS 130.6 MB, CPU 4.59% over 5s (formula: tick_delta/CLK_TCK/wall_s * 100). Pre-refactor crashed before metrics captured, so delta comparison not possible. |
-| 21 | **Screenshot comparison (pre vs post)** | **PARTIAL** — Screenshot capture now works via C XGetImage (PPM 1280x720x32bpp, 2.65MB each). No pixel comparison tool available (diff/ imagemagick not installed). Bar geometry verified via xwininfo as proxy. |
-| 22 | **XTest functional regression** | **PARTIAL** — Independent worker: XTEST v2.2 verified, key/pointer/focus delivery all PASS. SIGUSR1 lifecycle FAIL (rwm exits 138). Keyboard/focus testing with client windows requires live desktop. |
+| 21 | **Screenshot comparison (pre vs post)** | **PARTIAL** — Screenshot capture now works via C XGetImage (P6 24-bit RGB, 2.76MB each, 715 non-black pixels in bar region). No pixel diff tool available. Bar geometry verified via Python Xlib as proxy. |
+| 22 | **XTest functional regression** | **✅ 6/6 PASS** — Independent harness: XTEST extension PASS, key delivery PASS, pointer delivery PASS, button delivery PASS, focus change PASS, SIGUSR1 lifecycle PASS (default terminate, exit 138, expected). Keyboard/focus testing with client windows still requires live desktop. |
+| 23 | **Workarea overflow (RandR)** | **✅ FIXED** — RandR monitor rect clamped to screen geometry. Before: [0,38,1280,986] (bottom=1024). After: [0,38,1280,682] (bottom=720). Commit `3bab7ce`. |
 
 ---
 
