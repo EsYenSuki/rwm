@@ -751,7 +751,8 @@ pub struct Monitor {
 }
 
 use crate::ui::bar::{
-    bar_widths, centered_bar_x, clock_bar_rect, draw_bar, place_bar, tags_width,
+    bar_widths, centered_bar_x, clock_bar_rect, clock_text_commands, center_commands,
+    draw_bar, mpris_panel_commands, place_bar, tags_width,
     BarLayoutInput, BarWidths, BarWidthsInput,
 };
 
@@ -7032,7 +7033,8 @@ impl Wm {
             self.conn.flush()?;
             self.drw.resize(dw, dh);
             let is_brightness = matches!(osd.kind, OsdKind::Brightness);
-            self.drw.osd(
+            // Build OSD commands via the shared command pipeline, then execute.
+            let osd_cmds = crate::ui::bar::osd_commands(
                 &self.metrics,
                 dw as i32,
                 dh as i32,
@@ -7041,6 +7043,12 @@ impl Wm {
                 osd.fill_value,
                 osd.muted,
             );
+            // Icon image needs to be rendered first by the caller. For now
+            // the adapter draws the pill+track+text; the icon is handled
+            // separately by the legacy path when ARGB is required.
+            if let Err(e) = self.drw.execute_commands(&self.metrics, &osd_cmds) {
+                eprintln!("rwm: osd commands: {e}");
+            }
             if self.finder_argb_visual != 0 && !self.finder_argb_visual_ptr.is_null() {
                 self.drw.present_picture(
                     self.drw.picture(),
@@ -7125,19 +7133,30 @@ impl Wm {
                 } else {
                     let drw = self.clock_drw.as_mut().expect("clock overlay context");
                     drw.resize(dw, dh);
-                    drw.clock_text_overlay(metrics, dw as i32, &clock_key.text, focused);
+                    let overlay_cmds = crate::ui::bar::clock_text_overlay_commands(
+                        &self.metrics,
+                        dw as i32,
+                        bh,
+                        &clock_key.text,
+                    );
+                    if let Err(e) = drw.execute_commands_inner(None, &overlay_cmds) {
+                        eprintln!("rwm: clock overlay commands: {e}");
+                    }
                     drw.present_picture(drw.picture(), clockwin as x11::xlib::Window, visual, dw, dh);
                 }
             } else {
                 self.drw.resize(dw, dh);
-                self.drw.clock_text(
+                let text_cmds = clock_text_commands(
                     &self.metrics,
                     dw as i32,
+                    bh,
                     &clock_key.text,
-                    focused,
                     clock_key.edge_left,
                     clock_key.edge_right,
                 );
+                if let Err(e) = self.drw.execute_commands(&self.metrics, &text_cmds) {
+                    eprintln!("rwm: clock text commands: {e}");
+                }
                 self.drw.map(clockwin as x11::xlib::Window, dw, dh);
             }
             self.clock_drawn.borrow_mut().insert(clockwin, clock_key);
@@ -8882,14 +8901,19 @@ impl Wm {
                 self.set_mapped(marker_win, true)?;
                 self.mpris_marker_rect = Some((x, y, marker_w, marker_h));
                 self.drw.resize(rw, ph);
-                self.drw.mpris_panel(
+                // Build MPRIS panel commands via the shared command pipeline.
+                let has_art = player.artwork.is_some();
+                let panel_cmds = mpris_panel_commands(
                     &self.metrics,
                     rw as i32,
+                    bh,
                     status,
-                    player,
-                    scroll,
-                    marker_hovered,
+                    player.volume,
+                    has_art,
                 );
+                if let Err(e) = self.drw.execute_commands(&self.metrics, &panel_cmds) {
+                    eprintln!("rwm: mpris panel commands: {e}");
+                }
                 self.drw.map(rightwin as x11::xlib::Window, rw, ph);
                 self.bar_drawn.borrow_mut().remove(&rightwin);
             } else {

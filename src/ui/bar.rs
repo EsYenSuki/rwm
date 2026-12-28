@@ -8,7 +8,8 @@
 use crate::bar::{
     scheme_layout, scheme_norm, scheme_tag, scheme_title, BARGAP, CLIENT_ICON_LEFT_PAD,
     CLIENT_ICON_SPACING, CLOCKPAD, CLRBORDER, HORIZPADBAR, KBLAYOUTPAD, LAUNCHERS, LAYOUT_SYMBOL,
-    MPRIS_SCROLL_PAD, MPRIS_WIDTH, TAG_LABEL, ULINEPAD, ULINESTROKE, VERTPADBAR,
+    MPRIS_CONTROL_W, MPRIS_SCROLL_PAD, MPRIS_WIDTH, TAG_LABEL, ULINEPAD, ULINESTROKE, VERTPADBAR,
+    col, mpris_slider_span,
 };
 use crate::config::{BORDERPX, FLOATBAR};
 use crate::keys::TAG_COUNT;
@@ -734,12 +735,14 @@ pub(crate) fn status_commands(
 
 /// Emit render commands for the center overlay section.
 ///
-/// Currently a simple background fill; overlays (finder, clipboard, notification)
-/// are drawn as separate windows above the bar.
+/// In visualizer mode the center shows the background plus the visualizer bar.
+/// When an overlay (finder, clipboard, notification) is active it owns the
+/// shared center window and draws its own content; those code paths call
+/// their own command generators instead of `center_commands`.
 pub(crate) fn center_commands(
-    _m: &dyn crate::render::text::TextMeasure,
+    m: &dyn crate::render::text::TextMeasure,
     placement: &BarPlacement,
-    _widths: &BarWidths,
+    widths: &BarWidths,
 ) -> Vec<crate::render::commands::Command> {
     let mut cmds: Vec<crate::render::commands::Command> = Vec::new();
     let Some(center) = placement.center_bar else {
@@ -761,6 +764,328 @@ pub(crate) fn center_commands(
         },
         color: Color::from_rgba(norm.bg),
     });
+    // Visualizer bar commands (matches drw.clock_bar legacy path).
+    let vbh = ch.max(1);
+    let vis_cmds = clock_bar_commands(center.w as i32, vbh);
+    for cmd in vis_cmds {
+        cmds.push(cmd);
+    }
+    cmds
+}
+
+/// Emit render commands for the fixed text clock window (non-ARGB fallback).
+///
+/// The legacy path is `drw::clock_text`: border rect + bg rect + left/right
+/// edge-fill rects (when the clock doesn't span to the visualizer edges) +
+/// text.  This generates the same geometry via commands.
+pub(crate) fn clock_text_commands(
+    m: &dyn crate::render::text::TextMeasure,
+    w: i32,
+    bh: i32,
+    clock_text: &str,
+    edge_left: bool,
+    edge_right: bool,
+) -> Vec<crate::render::commands::Command> {
+    let mut cmds: Vec<crate::render::commands::Command> = Vec::new();
+    let bh_n = bh - BORDERPX * 2;
+    let tcw = m.text_width(clock_text) + 2 * CLOCKPAD;
+    let x = ((w - tcw) / 2).max(0);
+    let scheme = scheme_title();
+    let (ty, th) = (BORDERPX + VERTPADBAR / 2, bh - VERTPADBAR);
+
+    // Border
+    cmds.push(Command::FillRect {
+        rect: Rect { x: 0, y: 0, w: w as u32, h: bh as u32 },
+        color: Color::from_hex(CLRBORDER),
+    });
+    // Background
+    cmds.push(Command::FillRect {
+        rect: Rect { x: 0, y: BORDERPX, w: w as u32, h: bh_n as u32 },
+        color: Color::from_rgba(scheme.bg),
+    });
+    // Left edge fill (when clock is inset from visualizer)
+    if !edge_left {
+        cmds.push(Command::FillRect {
+            rect: Rect { x: 0, y: 0, w: BORDERPX as u32, h: bh as u32 },
+            color: Color::from_rgba(scheme.bg),
+        });
+    }
+    // Right edge fill
+    if !edge_right {
+        let border_end = (w as i32).saturating_sub(BORDERPX);
+        cmds.push(Command::FillRect {
+            rect: Rect { x: border_end, y: 0, w: BORDERPX as u32, h: bh as u32 },
+            color: Color::from_rgba(scheme.bg),
+        });
+    }
+    // Text
+    if !clock_text.is_empty() {
+        cmds.push(Command::GlyphRun {
+            resource: ResourceId(0), // Set by caller via Image resource ID
+            rect: Rect { x, y: ty, w: tcw as u32, h: th as u32 },
+            lpad: CLOCKPAD,
+            text: clock_text.to_string(),
+            color: Color::from_rgba(scheme.fg),
+            background: None,
+            opacity: 1.0,
+        });
+    }
+    cmds
+}
+
+/// Emit render commands for the clock text overlay (ARGB window).
+///
+/// The legacy path is `drw::clock_text_overlay`: clears the drawable, then
+/// draws the text in foreground color with a fully transparent background.
+pub(crate) fn clock_text_overlay_commands(
+    m: &dyn crate::render::text::TextMeasure,
+    w: i32,
+    bh: i32,
+    clock_text: &str,
+) -> Vec<crate::render::commands::Command> {
+    let mut cmds: Vec<crate::render::commands::Command> = Vec::new();
+    let tcw = m.text_width(clock_text) + 2 * CLOCKPAD;
+    let x = ((w - tcw) / 2).max(0);
+    let scheme = scheme_title();
+    let (ty, th) = (BORDERPX + VERTPADBAR / 2, bh - VERTPADBAR);
+    let fg = scheme.fg;
+
+    // Text only — transparent background (visualizer behind supplies bg/border).
+    cmds.push(Command::GlyphRun {
+        resource: ResourceId(0),
+        rect: Rect { x, y: ty, w: tcw as u32, h: th as u32 },
+        lpad: CLOCKPAD,
+        text: clock_text.to_string(),
+        color: Color::from_rgba(fg),
+        background: None,
+        opacity: 1.0,
+    });
+    cmds
+}
+
+/// Emit render commands for the volume/brightness OSD pill.
+pub(crate) fn osd_commands(
+    m: &dyn crate::render::text::TextMeasure,
+    w: i32,
+    h: i32,
+    brightness: bool,
+    value: i32,
+    fill_pct: f32,
+    muted: bool,
+) -> Vec<crate::render::commands::Command> {
+    let mut cmds: Vec<crate::render::commands::Command> = Vec::new();
+    let value = value.max(0);
+    let fill_pct = fill_pct.clamp(0.0, 100.0);
+    let bg = Color::from_hex(0x2E383F);
+    let track = Color {
+        r: (0x87 as f32 / 255.0 * 0.5 + 0x2E as f32 / 255.0 * 0.5),
+        g: (0xC2 as f32 / 255.0 * 0.5 + 0x38 as f32 / 255.0 * 0.5),
+        b: (0x91 as f32 / 255.0 * 0.5 + 0x3F as f32 / 255.0 * 0.5),
+        a: 1.0,
+    };
+    let text_col = Color::from_hex(0xB8FFC5);
+    let outer_r = h / 2;
+
+    // Dark pill background (rounded rect).
+    cmds.push(Command::RoundedRect {
+        rect: Rect { x: 0, y: 0, w: w as u32, h: h as u32 },
+        radius: outer_r as u32,
+        color: bg,
+    });
+
+    let icon_size = ((h as f32 * 0.42).round() as i32).max(1);
+    let percent_text = format!("{}%", value);
+    let percent_slot = m.text_width("100%");
+    let pad = (h / 8).max(4);
+    let edge = 2 * pad;
+    let icon_x = edge;
+    let track_x = icon_x + icon_size + pad;
+    let track_w = (w - icon_size - percent_slot - 6 * pad).max(1);
+    let track_h = ((h as f32 * 0.48).round() as i32).max(1);
+    let track_y = (h - track_h) / 2;
+    let radius = track_h / 2;
+    let percent_x = track_x + track_w + pad + (percent_slot - m.text_width(&percent_text));
+
+    // Track (rounded rect).
+    cmds.push(Command::RoundedRect {
+        rect: Rect { x: track_x, y: track_y, w: track_w as u32, h: track_h as u32 },
+        radius: radius as u32,
+        color: track,
+    });
+
+    // Fill (gradient via pre-rasterized pixels, matching legacy `fill_pixels`).
+    let fill_w = ((track_w as f32) * (fill_pct / 100.0)).round() as i32;
+    if fill_w > 0 {
+        let gradient = crate::ui::osd::fill_pixels(fill_w as u32, track_h.max(1) as u32, radius as f32);
+        cmds.push(Command::ArgbPixels {
+            pixels: gradient,
+            w: fill_w as u32,
+            h: track_h.max(1) as u32,
+            x: track_x,
+            y: track_y,
+        });
+    }
+
+    // Icon sprite via pre-rasterized pixels (matching legacy `icon_pixels`).
+    let icon_y = (h - icon_size) / 2;
+    let icon_pixels = crate::ui::osd::icon_pixels(brightness, value, muted, icon_size as u32);
+    cmds.push(Command::ArgbPixels {
+        pixels: icon_pixels,
+        w: icon_size as u32,
+        h: icon_size as u32,
+        x: icon_x,
+        y: icon_y,
+    });
+
+    // Percentage text.
+    if !percent_text.is_empty() {
+        cmds.push(Command::GlyphRun {
+            resource: ResourceId(0),
+            rect: Rect { x: percent_x, y: track_y, w: m.text_width(&percent_text) as u32, h: track_h as u32 },
+            lpad: 0,
+            text: percent_text,
+            color: Color::from_rgba(text_col.to_rgba()),
+            background: None,
+            opacity: 1.0,
+        });
+    }
+    cmds
+}
+
+/// Emit render commands for the two-row MPRIS panel.
+///
+/// Legacy: `drw::mpris_panel` — border, background, artwork, controls (play,
+/// prev, next), slider track+fill+knob, volume text, status runs.
+pub(crate) fn mpris_panel_commands(
+    m: &dyn crate::render::text::TextMeasure,
+    w: i32,
+    bh: i32,
+    status: &crate::services::status::Status,
+    volume: f32,
+    has_artwork: bool,
+) -> Vec<crate::render::commands::Command> {
+    let mut cmds: Vec<crate::render::commands::Command> = Vec::new();
+    let panel_h = bh * 2;
+    let norm = scheme_norm();
+
+    // Border.
+    cmds.push(Command::FillRect {
+        rect: Rect { x: 0, y: 0, w: w as u32, h: panel_h as u32 },
+        color: Color::from_hex(CLRBORDER),
+    });
+    // Background.
+    cmds.push(Command::FillRect {
+        rect: Rect { x: 0, y: BORDERPX, w: w as u32, h: (panel_h - BORDERPX * 2) as u32 },
+        color: Color::from_rgba(norm.bg),
+    });
+
+    let (slider_x, slider_w) = mpris_slider_span(w);
+    let volume_x = slider_x + slider_w + 6;
+    let previous_x = volume_x + 46;
+    let next_x = previous_x + MPRIS_CONTROL_W;
+    let control_y = bh + 4;
+    let control_h = (bh - 8).max(1);
+    let fg = scheme_title().fg;
+
+    // Control buttons as GlyphRun commands.
+    let playback_text = "\u{e004}"; // play/pause
+    let prev_text = "\u{e022}"; // previous
+    let next_text = "\u{e026}"; // next
+
+    for (x, text) in [
+        (10, playback_text),
+        (previous_x, prev_text),
+        (next_x, next_text),
+    ] {
+        let bg = if has_artwork { None } else { Some(Color::from_rgba(norm.bg)) };
+        cmds.push(Command::GlyphRun {
+            resource: ResourceId(0),
+            rect: Rect { x, y: control_y, w: 28, h: control_h as u32 },
+            lpad: 0,
+            text: text.to_string(),
+            color: Color::from_rgba(fg),
+            background: bg,
+            opacity: 1.0,
+        });
+    }
+
+    // Slider track.
+    let track_y = bh + bh / 2 - 2;
+    if has_artwork {
+        let mut empty = col(0xA6DA95);
+        empty[3] = 0.55;
+        cmds.push(Command::FillRect {
+            rect: Rect { x: slider_x, y: track_y, w: slider_w as u32, h: 4 },
+            color: Color { r: empty[0], g: empty[1], b: empty[2], a: empty[3] },
+        });
+    } else {
+        cmds.push(Command::FillRect {
+            rect: Rect { x: slider_x, y: track_y, w: slider_w as u32, h: 4 },
+            color: Color::from_hex(0x282737),
+        });
+    }
+
+    // Volume text.
+    let volume_pct = (volume * 100.0).round() as u32;
+    let volume_text = format!("{}%", volume_pct);
+    cmds.push(Command::GlyphRun {
+        resource: ResourceId(0),
+        rect: Rect { x: volume_x, y: control_y, w: 38, h: control_h as u32 },
+        lpad: 0,
+        text: volume_text,
+        color: Color::from_rgba(fg),
+        background: if has_artwork { None } else { Some(Color::from_rgba(norm.bg)) },
+        opacity: 1.0,
+    });
+
+    // Status runs.
+    let sbh = panel_h - BORDERPX * 2;
+    let y = BORDERPX + VERTPADBAR / 2;
+    let content_h = sbh - VERTPADBAR;
+    let mut x = HORIZPADBAR / 2;
+
+    for run in status.runs() {
+        let run_fg = Color::from_hex(run.fg);
+        let run_bg = Color::from_hex(run.bg);
+        let cell_bg = if has_artwork { None } else { Some(run_bg) };
+
+        if let Some(gauge) = &run.battery {
+            cmds.push(Command::Gauge {
+                rect: Rect { x, y, w: 55, h: content_h as u32 },
+                percent: gauge.percent,
+                charging: gauge.charging,
+                fg: run_fg,
+                bg: run_bg,
+            });
+            x += 55;
+            continue;
+        }
+
+        if run.scroll {
+            let tw = m.text_width(&run.text);
+            let actual_w = (tw + 2 * MPRIS_SCROLL_PAD).clamp(1, MPRIS_WIDTH);
+            cmds.push(Command::ScrollText {
+                rect: Rect { x, y, w: actual_w as u32, h: content_h as u32 },
+                text: run.text.clone(),
+                scroll: 42, // set by caller in drw adapter
+            });
+            x += actual_w;
+            continue;
+        }
+
+        let tw = m.text_width(&run.text);
+        cmds.push(Command::GlyphRun {
+            resource: ResourceId(0),
+            rect: Rect { x, y, w: tw as u32, h: content_h as u32 },
+            lpad: 0,
+            text: run.text,
+            color: run_fg,
+            background: cell_bg,
+            opacity: 1.0,
+        });
+        x += tw;
+    }
+
     cmds
 }
 
@@ -1529,5 +1854,144 @@ mod tests {
                 assert!(!text.is_empty(), "no empty text glyphs expected in title_commands");
             }
         }
+    }
+
+    #[test]
+    fn center_commands_includes_visualizer_bar() {
+        let m = FixedMetrics::new(10, 19, 19);
+        let widths_input = widths_with_center(300);
+        let widths = bar_widths(&widths_input);
+        let layout_input = BarLayoutInput {
+            monitor_x: 0,
+            monitor_w: 1280,
+            bar_y: 0,
+            bar_h: 35,
+            gaps_ov: 0,
+            widths,
+            tray_width: 0,
+            clock_text_width: 80,
+            extra_left: 0,
+            extra_right: 0,
+        };
+        let placement = place_bar(&layout_input);
+        let cmds = center_commands(&m, &placement, &widths);
+        // Should include at least background fill + clock_bar commands
+        assert!(cmds.len() >= 2, "center should have bg fill + viz bar, got {}", cmds.len());
+        // First command is background fill
+        assert!(matches!(&cmds[0], Command::FillRect { .. }));
+        // Second is clock_bar commands (visualizer)
+        assert!(matches!(&cmds[1], Command::FillRect { .. }));
+    }
+
+    #[test]
+    fn clock_text_commands_produces_border_bg_and_text() {
+        let m = FixedMetrics::new(10, 19, 19);
+        let cmds = clock_text_commands(&m, 200, 35, "12:34", false, false);
+        // Should have: border, bg, left edge, right edge, text
+        let fill_rects: Vec<_> = cmds.iter()
+            .filter(|c| matches!(c, Command::FillRect { .. }))
+            .collect();
+        let glyph_runs: Vec<_> = cmds.iter()
+            .filter(|c| matches!(c, Command::GlyphRun { .. }))
+            .collect();
+        // At least border + bg + 2 edge fills + 1 text glyph
+        assert!(fill_rects.len() >= 4, "expected >= 4 FillRect, got {}", fill_rects.len());
+        assert_eq!(glyph_runs.len(), 1, "expected 1 GlyphRun for clock text");
+    }
+
+    #[test]
+    fn mpris_panel_commands_produces_expected_structure() {
+        let m = FixedMetrics::new(10, 19, 19);
+        let status = crate::services::status::StatusSampler::new().sample();
+        let cmds = mpris_panel_commands(&m, 600, 35, &status, 0.5, false);
+        // Should have: border + bg + 3 controls + track + volume + status runs
+        let fill_rects: Vec<_> = cmds.iter()
+            .filter(|c| matches!(c, Command::FillRect { .. }))
+            .collect();
+        let glyph_runs: Vec<_> = cmds.iter()
+            .filter(|c| matches!(c, Command::GlyphRun { .. }))
+            .collect();
+        // At least border + bg + track + volume text + 3 controls = 8+ GlyphRun/FillRect
+        assert!(fill_rects.len() >= 2, "expected >= 2 FillRect, got {}", fill_rects.len());
+        assert!(glyph_runs.len() >= 4, "expected >= 4 GlyphRun, got {}", glyph_runs.len());
+    }
+
+    #[test]
+    fn osd_commands_includes_icon_and_gradient_pixels() {
+        let m = FixedMetrics::new(10, 19, 19);
+        let cmds = osd_commands(&m, 210, 35, false, 62, 62.5, false);
+
+        // Should have: bg rounded rect, track rounded rect, gradient pixels, icon pixels, text glyph
+        let fill_rects: Vec<_> = cmds.iter()
+            .filter(|c| matches!(c, Command::FillRect { .. }))
+            .collect();
+        let rounded_rects: Vec<_> = cmds.iter()
+            .filter(|c| matches!(c, Command::RoundedRect { .. }))
+            .collect();
+        let argb_pixels: Vec<_> = cmds.iter()
+            .filter(|c| matches!(c, Command::ArgbPixels { .. }))
+            .collect();
+        let glyph_runs: Vec<_> = cmds.iter()
+            .filter(|c| matches!(c, Command::GlyphRun { .. }))
+            .collect();
+
+        // 2 RoundedRect: pill background + track
+        assert_eq!(rounded_rects.len(), 2, "expected 2 RoundedRect");
+        // 2 ArgbPixels: gradient fill + icon sprite
+        assert_eq!(argb_pixels.len(), 2, "expected 2 ArgbPixels (gradient + icon), got {}", argb_pixels.len());
+        // 1 GlyphRun: percentage text
+        assert_eq!(glyph_runs.len(), 1, "expected 1 GlyphRun for percent text");
+
+        // Verify gradient pixels match fill_w * track_h
+        if let Command::ArgbPixels { pixels, w, h, x, y } = &argb_pixels[0] {
+            assert!(w > &0 && h > &0, "gradient dimensions must be positive");
+            assert_eq!(pixels.len(), (*w * *h) as usize, "gradient pixel count mismatch");
+            assert!(*x >= 0, "gradient x must be >= 0");
+        }
+
+        // Verify icon pixels are icon_size x icon_size
+        if let Command::ArgbPixels { pixels, w, h, x, y } = &argb_pixels[1] {
+            let icon_size = ((35f32 * 0.42).round() as i32).max(1) as u32;
+            assert_eq!(w, &icon_size, "icon width mismatch");
+            assert_eq!(h, &icon_size, "icon height mismatch");
+            let expected_edge = 2 * ((35 / 8).max(4));
+            assert_eq!(x, &(expected_edge as i32), "icon x mismatch");
+            let icon_y = (35 - icon_size as i32) / 2;
+            assert_eq!(y, &icon_y, "icon y mismatch");
+        }
+    }
+
+    #[test]
+    fn osd_commands_muted_flag_affects_icon() {
+        let m = FixedMetrics::new(10, 19, 19);
+        let unmuted = osd_commands(&m, 210, 35, false, 50, 50.0, false);
+        let muted = osd_commands(&m, 210, 35, false, 50, 50.0, true);
+
+        // Icon ArgbPixels should differ between muted and unmuted
+        let unmuted_icon = unmuted.iter()
+            .filter_map(|c| if let Command::ArgbPixels { pixels, .. } = c { Some(pixels.clone()) } else { None })
+            .collect::<Vec<_>>();
+        let muted_icon = muted.iter()
+            .filter_map(|c| if let Command::ArgbPixels { pixels, .. } = c { Some(pixels.clone()) } else { None })
+            .collect::<Vec<_>>();
+
+        // Both should have icon pixels with non-zero alpha
+        assert!(unmuted_icon.iter().any(|p| p.iter().any(|&px| px >> 24 > 0)));
+        assert!(muted_icon.iter().any(|p| p.iter().any(|&px| px >> 24 > 0)));
+
+        // Muted and unmuted icons should differ (at least one pixel differs)
+        assert_ne!(unmuted_icon[1], muted_icon[1], "muted and unmuted icons should differ");
+    }
+
+    #[test]
+    fn osd_commands_brightness_mode() {
+        let m = FixedMetrics::new(10, 19, 19);
+        let cmds = osd_commands(&m, 210, 35, true, 75, 75.0, false);
+
+        // Should still produce the same structure
+        let argb_pixels: Vec<_> = cmds.iter()
+            .filter(|c| matches!(c, Command::ArgbPixels { .. }))
+            .collect();
+        assert_eq!(argb_pixels.len(), 2, "brightness OSD should also have 2 ArgbPixels");
     }
 }

@@ -177,6 +177,15 @@ pub enum Command {
         /// Current scroll pixel offset (0 = not scrolling, > 0 = advance by this many pixels).
         scroll: u32,
     },
+    /// Pre-rasterized ARGB32 pixels (0xAARRGGBB) composited at `x`, `y`.
+    /// Used for icon sprites and gradient fills that require per-pixel alpha.
+    ArgbPixels {
+        pixels: Vec<u32>,
+        w: u32,
+        h: u32,
+        x: i32,
+        y: i32,
+    },
     PushClip(Rect),
     PopClip,
     PushOpacity(f32),

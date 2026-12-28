@@ -133,6 +133,9 @@ pub struct Drw {
     battery: Option<CachedBattery>,
     clock_text: Option<CachedClockText>,
     battery_font: *mut XftFont,
+    /// Push/pop opacity stack for the command model.  Effective opacity is
+    /// the product of all stack entries.
+    current_opacity_stack: Vec<f32>,
 }
 
 impl Drw {
@@ -220,6 +223,7 @@ impl Drw {
                 battery: None,
                 clock_text: None,
                 battery_font: ptr::null_mut(),
+                current_opacity_stack: vec![1.0],
             })
         }
     }
@@ -711,6 +715,13 @@ impl Drw {
                 xrender::XRenderFreePicture(self.dpy, solid);
             }
         }
+        // Reset opacity stack when clearing (like reset_clip resets clip state)
+        self.current_opacity_stack = vec![1.0];
+    }
+
+    /// Current effective opacity from the push/pop stack.
+    pub fn effective_opacity(&self) -> f32 {
+        self.current_opacity_stack.iter().product()
     }
 
     /// Composite premultiplied `0xAARRGGBB` pixels into this drawable with
@@ -1011,7 +1022,7 @@ impl Drw {
         self.execute_commands_inner(Some(m), commands)
     }
 
-    fn execute_commands_inner(
+    pub(crate) fn execute_commands_inner(
         &mut self,
         m: Option<&Metrics>,
         commands: &[crate::render::commands::Command],
@@ -1110,6 +1121,36 @@ impl Drw {
                     // because the built-in status path does not show a progress
                     // bar; the MPRIS panel (mpris_panel) handles progress.
                     self.scroll_text(m, rect.x, rect.y, rect.h as i32, text, [1.0, 1.0, 1.0, 1.0], None, *scroll);
+                }
+                Command::Border { rect, thickness, color } => {
+                    // Draw a border around the rect by drawing four filled rects.
+                    let t = (*thickness as i32).max(0);
+                    // Top
+                    self.rect(rect.x, rect.y, rect.w as i32, t, color.to_rgba());
+                    // Bottom
+                    self.rect(rect.x, rect.y + rect.h as i32 - t, rect.w as i32, t, color.to_rgba());
+                    // Left
+                    self.rect(rect.x, rect.y, t, rect.h as i32, color.to_rgba());
+                    // Right
+                    self.rect(rect.x + rect.w as i32 - t, rect.y, t, rect.h as i32, color.to_rgba());
+                }
+                Command::RoundedRect { rect, radius, color } => {
+                    self.fill_rounded_rect(rect.x, rect.y, rect.w as i32, rect.h as i32, *radius as i32, color.to_rgba());
+                }
+                Command::PushClip(rect) => {
+                    self.set_clip(rect.x, rect.y, rect.w as i32, rect.h as i32);
+                }
+                Command::PopClip => {
+                    self.clear_clip();
+                }
+                Command::PushOpacity(opacity) => {
+                    self.current_opacity_stack.push(*opacity);
+                }
+                Command::PopOpacity => {
+                    self.current_opacity_stack.pop();
+                }
+                Command::ArgbPixels { pixels, w, h, x, y } => {
+                    self.present_argb(pixels, *w, *h, *x, *y);
                 }
                 _ => return Err("X11 bar adapter: unsupported render command"),
             }
