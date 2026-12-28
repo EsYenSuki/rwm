@@ -23,3 +23,17 @@
 ### Verification
 - Before any kill/signal: verify process PID, verify `cmdline` matches expected binary, verify `DISPLAY` env matches test display
 - If uncertain about any process belonging to user session: do NOT touch it, report instead
+
+## Rule 2 — Terminal Safety (2026-12-28)
+
+**Never launch Kitty for tests, even on a private display.** It can forward windows to the user's active tty1 session.
+
+### Required Actions
+- Relay this to all workers and future sessions immediately
+- Persist in `.agents/SAFETY_DIRECTIVE.md` and check all harnesses, autostart, terminal wrappers and keybindings before use
+- Avoid any shortcut or command that could invoke Kitty
+- Never interact with or terminate an existing Kitty process
+
+### Allowed Terminal Alternative
+- If a terminal is needed, use a **fresh standalone Alacritty process** ONLY on the verified private display (`:101`/`:102`) with an isolated environment (no inherited session IPC, no Wayland socket)
+- If Alacritty is unavailable, skip terminal-specific tests safely
