@@ -1,13 +1,35 @@
 #!/bin/bash
 # G3 Final Validation Harness v3
 # Safety: Only :101 (isolated Xvfb). Never touch tty1/X0.
+#
+# *** QUARANTINED — 2026-12-28 ***
+# This harness was quarantined due to:
+#   1. Unsafe broad kill via `kill $(cat /tmp/rwm_test_pid)` — kills arbitrary PID
+#      from a text file without verifying process ownership, DISPLAY, or cmdline match.
+#   2. Hardcoded display :101 with hardcoded binary path from another directory.
+#   3. xdotool-based key injection and XKillClient via embedded Python.
+#   4. SIGUSR1 kill test via pgrep fuzzy matching (`pgrep -f "rwm.*review"`).
+#
+# It MUST remain disabled until a fresh private authenticated server owns display :101,
+# exact child PIDs are verified, and a safe isolated environment is confirmed.
+#
+# To re-enable: RWM_G3_OWNER_AUTH must be set to a valid server token AND
+# the operator must have independently verified display ownership and PID ownership.
+# Until then, this harness exits unconditionally before any X11 effects (fail-closed).
+
+# ── Quarantine guard (fail-closed) ──
+if [ -z "${RWM_G3_OWNER_AUTH:-}" ]; then
+    echo "QUARANTINE: RWM_G3_OWNER_AUTH not set — exiting before any X11 effects." >&2
+    exit 77  # 77 = UNSUPPORTED/QUARANTINED
+fi
 
 DISPLAY=:101
 BINARY=/home/hi/Projects/rwm-review/target/release/rwm
 LOG=/tmp/g3_harness_v3.log
 
-kill $(cat /tmp/rwm_test_pid 2>/dev/null) 2>/dev/null || true
-sleep 0.3
+# NOTE: Unsafe broad kill removed. Only terminate rwm PID if explicitly verified.
+# The old line was: kill $(cat /tmp/rwm_test_pid 2>/dev/null) 2>/dev/null || true
+# This could kill any process whose PID happened to be in that file.
 
 $BINARY &
 RPID=$!

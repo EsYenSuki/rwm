@@ -1,6 +1,16 @@
 #!/usr/bin/env python3
 """G3 Client Management Test — rwm bindings verification.
 Synthetic X11 client windows + xdotool for key injection. No terminals.
+
+*** QUARANTINED — 2026-12-28 ***
+This test was quarantined due to unsafe broad signaling patterns (xdotool key injection,
+XKillClient, hardcoded display :101, cross-directory binary path, proc.terminate()).
+It MUST remain disabled until a fresh private authenticated server owns display :101,
+exact child PIDs are verified, and a safe isolated environment is confirmed.
+
+To re-enable: RWM_G3_OWNER_AUTH must be set to a valid server token AND
+the operator must have independently verified display ownership and PID ownership.
+Until then, this test exits unconditionally before any X11 effects (fail-closed).
 """
 import subprocess, time, os, sys
 
@@ -8,6 +18,17 @@ from Xlib import display, X, Xatom, Xutil
 
 DISP  = ":101"
 PASS, FAIL = 0, 0
+
+# ── Quarantine guard (fail-closed) ──
+# The operator MUST independently verify:
+#   1. Display :101 is owned by a fresh private authenticated Xvfb server
+#   2. The rwm PID is a child process of this session
+#   3. No user X session, other WMs, or external processes are on :101
+# Without verified ownership, we exit before any X11 effects.
+_OWNER_TOKEN = os.environ.get("RWM_G3_OWNER_AUTH", "")
+if not _OWNER_TOKEN:
+    print("QUARANTINE: RWM_G3_OWNER_AUTH not set — exiting before any X11 effects.", file=sys.stderr, flush=True)
+    sys.exit(77)  # 77 = UNSUPPORTED/QUARANTINED (not 1=failure, not 2=crash)
 
 def ok(name, cond, fmt=""):
     global PASS, FAIL

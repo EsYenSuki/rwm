@@ -37,3 +37,23 @@
 ### Allowed Terminal Alternative
 - If a terminal is needed, use a **fresh standalone Alacritty process** ONLY on the verified private display (`:101`/`:102`) with an isolated environment (no inherited session IPC, no Wayland socket)
 - If Alacritty is unavailable, skip terminal-specific tests safely
+
+## Incident Note — Test Quarantine (2026-12-28)
+
+**File:** `tests/g3-client.py`, `tests/harness-g3.sh`  
+**Reason:** Unsafe broad signaling and cleanup patterns detected in test harnesses.  
+**Actions:**
+
+1. **tests/g3-client.py** — Added unconditional fail-closed guard. Test exits with code 77 (QUARANTINED) before any X11 connection when `RWM_G3_OWNER_AUTH` is not set.
+   - Unsafe patterns found: `xdotool` key injection (broad key simulation), `XKillClient` (force-kills client at X server level, can break Xlib connection), `proc.terminate()` (kills rwm without PID ownership verification), hardcoded display `:101`, hardcoded binary path `/home/hi/Projects/rwm-review/target/release/rwm` (cross-directory).
+
+2. **tests/harness-g3.sh** — Added unconditional fail-closed guard. Harness exits with code 77 before any execution when `RWM_G3_OWNER_AUTH` is not set.
+   - Unsafe patterns found: `kill $(cat /tmp/rwm_test_pid)` — broad kill of arbitrary PID from file without ownership verification; embedded Python using `pgrep -f "rwm.*review"` (fuzzy PID match, can target wrong process); `os.kill(rpid, signal.SIGUSR1)` (sends signal without verifying process identity).
+
+3. **G3_EVIDENCE.md item 29** — Changed status from "✅ 32/32 PASS" to "🔒 QUARANTINED" (formerly passing tests, now disabled pending verified ownership).
+
+**Re-enable requirements:** Fresh private authenticated Xvfb server ownership, exact child PID handles verified, and safe isolated environment confirmed. The operator must independently verify display ownership and PID ownership before any re-enablement.
+
+**MD5 hashes (pre-quarantine):**
+- `tests/g3-client.py`: `918cc96404f6c4ff76a727907a88c8bd`
+- `tests/harness-g3.sh`: `ad744d73ef19a7bbf458907aaefae8c9`
