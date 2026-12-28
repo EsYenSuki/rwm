@@ -8,7 +8,7 @@
 use crate::bar::{
     scheme_layout, scheme_norm, scheme_tag, scheme_title, BARGAP, CLIENT_ICON_LEFT_PAD,
     CLIENT_ICON_SPACING, CLOCKPAD, CLRBORDER, HORIZPADBAR, KBLAYOUTPAD, LAUNCHERS, LAYOUT_SYMBOL,
-    TAG_LABEL, ULINEPAD, ULINESTROKE, VERTPADBAR,
+    MPRIS_SCROLL_PAD, MPRIS_WIDTH, TAG_LABEL, ULINEPAD, ULINESTROKE, VERTPADBAR,
 };
 use crate::config::{BORDERPX, FLOATBAR};
 use crate::keys::TAG_COUNT;
@@ -578,52 +578,190 @@ pub fn draw_bar(
     selected: u32,
     title: Option<&str>,
     kb_text: &str,
-) -> (BarPlacement, Vec<crate::render::commands::Command>) {
+    status: Option<&crate::services::status::Status>,
+    icon: Option<crate::ui::bar::BarIcon>,
+    scroll: u32,
+) -> (BarPlacement, BarCommands) {
     let placement = place_bar(input);
 
     // Emit commands for every section in layout order.
-    let mut commands: Vec<crate::render::commands::Command> = Vec::new();
+    let tags = tags_commands(m, input.widths.tw, input.bar_h, occupied, selected);
+    let title = title_commands(m, input.widths.tlw, input.bar_h, title, icon);
+    let kb = kb_commands(m, input.widths.kw, input.bar_h, kb_text);
+    let status = status_commands(m, status, input.widths.rw, input.bar_h, scroll);
+    let clock = clock_bar_commands(input.widths.rw, input.bar_h);
+    let center = if placement.center_bar.is_some() {
+        center_commands(m, &placement, &input.widths)
+    } else {
+        Vec::new()
+    };
 
-    // Tags (always present)
-    commands.extend(tags_commands(m, input.widths.tw, input.bar_h, occupied, selected));
-
-    // Title (always present, empty string when no window)
-    commands.extend(title_commands(m, input.widths.tlw, input.bar_h, title, None));
-
-    // Keyboard layout (always present)
-    commands.extend(kb_commands(m, input.widths.kw, input.bar_h, kb_text));
-
-    // Status (may be empty)
-    commands.extend(status_commands(m, None));
-
-    // Clock (always present)
-    commands.extend(clock_bar_commands(input.widths.rw, input.bar_h));
-
-    // Center (may be absent)
-    if placement.center_bar.is_some() {
-        commands.extend(center_commands(m, &placement, &input.widths));
-    }
-
-    (placement, commands)
+    (placement, BarCommands { tags, title, kb, status, clock, center })
 }
 
+/// Per-section slices of a `draw_bar()` command list.
+///
+/// Each field contains the render commands for that bar section.  The X11
+/// adapter executes each section independently against its own window.
+#[derive(Default)]
+pub struct BarCommands {
+    /// Commands for the tags section.
+    pub tags: Vec<crate::render::commands::Command>,
+    /// Commands for the title section.
+    pub title: Vec<crate::render::commands::Command>,
+    /// Commands for the keyboard layout section.
+    pub kb: Vec<crate::render::commands::Command>,
+    /// Commands for the right / status section.
+    pub status: Vec<crate::render::commands::Command>,
+    /// Commands for the clock section.
+    pub clock: Vec<crate::render::commands::Command>,
+    /// Commands for the center overlay section (empty if absent).
+    pub center: Vec<crate::render::commands::Command>,
+}
 /// Emit render commands for the status section.
+///
+/// Produces a border, a background, and one `GlyphRun` per status run.
+/// Battery gauges become `Gauge` commands that only the X11 adapter interprets.
+/// `scroll` is the current pixel offset for the scrolling MPRIS field (0 when
+/// idle).  Passed through to the `ScrollText` command so the X11 adapter can
+/// render the animated scroll properly.
 pub(crate) fn status_commands(
-    _m: &dyn crate::render::text::TextMeasure,
-    _status: Option<&crate::services::status::Status>,
+    m: &dyn crate::render::text::TextMeasure,
+    status: Option<&crate::services::status::Status>,
+    w: i32,
+    bh: i32,
+    scroll: u32,
 ) -> Vec<crate::render::commands::Command> {
-    // Phase 3 placeholder: status commands wired via X11 adapter.
-    Vec::new()
+    let mut cmds: Vec<crate::render::commands::Command> = Vec::new();
+    let Some(status) = status else {
+        return cmds;
+    };
+    if w <= 0 || bh <= 0 {
+        return cmds;
+    }
+    let sbh = bh - BORDERPX * 2;
+    let norm = scheme_norm();
+
+    // Border rectangle
+    cmds.push(Command::FillRect {
+        rect: Rect {
+            x: 0,
+            y: 0,
+            w: w as u32,
+            h: bh as u32,
+        },
+        color: Color::from_hex(CLRBORDER),
+    });
+
+    // Content background (inside border)
+    if sbh > 0 {
+        cmds.push(Command::FillRect {
+            rect: Rect {
+                x: 0,
+                y: BORDERPX,
+                w: w as u32,
+                h: sbh as u32,
+            },
+            color: Color::from_rgba(norm.bg),
+        });
+    }
+
+    // Each status run becomes a GlyphRun (or Gauge) command.
+    let mut x = HORIZPADBAR / 2;
+    for run in status.runs() {
+        let fg = Color::from_hex(run.fg);
+        let bg_color = Color::from_hex(run.bg);
+        if let Some(gauge) = run.battery {
+            let h = crate::status::battery_height(sbh);
+            let gw = crate::status::battery_width(sbh);
+            cmds.push(Command::Gauge {
+                rect: Rect {
+                    x,
+                    y: BORDERPX + (sbh - h) / 2,
+                    w: gw as u32,
+                    h: h as u32,
+                },
+                percent: gauge.percent,
+                charging: gauge.charging,
+                fg: Color::from_hex(run.fg),
+                bg: Color::from_hex(run.bg),
+            });
+            x += gw;
+            continue;
+        }
+        if run.text.is_empty() && !run.scroll {
+            continue;
+        }
+        // Measure the text to get the cell width.
+        let tw = m.text_width(&run.text);
+        let cell_w = if run.scroll {
+            (tw + 2 * MPRIS_SCROLL_PAD).clamp(1, MPRIS_WIDTH)
+        } else {
+            tw
+        };
+        if run.scroll {
+            cmds.push(Command::ScrollText {
+                rect: Rect {
+                    x,
+                    y: BORDERPX + VERTPADBAR / 2,
+                    w: cell_w as u32,
+                    h: (sbh - VERTPADBAR).max(1) as u32,
+                },
+                text: run.text,
+                scroll,
+            });
+        } else {
+            cmds.push(Command::GlyphRun {
+                resource: crate::render::commands::ResourceId(0),
+                rect: Rect {
+                    x,
+                    y: BORDERPX + VERTPADBAR / 2,
+                    w: cell_w as u32,
+                    h: (sbh - VERTPADBAR).max(1) as u32,
+                },
+                lpad: 0,
+                text: run.text,
+                color: fg,
+                background: Some(bg_color),
+                opacity: 1.0,
+            });
+        }
+        x += cell_w;
+    }
+
+    cmds
 }
 
 /// Emit render commands for the center overlay section.
+///
+/// Currently a simple background fill; overlays (finder, clipboard, notification)
+/// are drawn as separate windows above the bar.
 pub(crate) fn center_commands(
     _m: &dyn crate::render::text::TextMeasure,
-    _placement: &BarPlacement,
+    placement: &BarPlacement,
     _widths: &BarWidths,
 ) -> Vec<crate::render::commands::Command> {
-    // Phase 3 placeholder: center overlay commands wired via X11 adapter.
-    Vec::new()
+    let mut cmds: Vec<crate::render::commands::Command> = Vec::new();
+    let Some(center) = placement.center_bar else {
+        return cmds;
+    };
+    let ch = center.h.max(1) as i32;
+    let sbh = ch - BORDERPX * 2;
+    let norm = scheme_norm();
+    if center.w == 0 || ch == 0 {
+        return cmds;
+    }
+    // Background fill for the center overlay.
+    cmds.push(Command::FillRect {
+        rect: Rect {
+            x: center.x,
+            y: BORDERPX,
+            w: center.w,
+            h: sbh.max(0) as u32,
+        },
+        color: Color::from_rgba(norm.bg),
+    });
+    cmds
 }
 
 #[cfg(test)]
@@ -1046,5 +1184,350 @@ mod tests {
         assert!(placement.center_gap.is_none());
         assert!(placement.center_bar.is_none());
         assert!(placement.clock_text.is_none());
+    }
+
+    // Regression tests for status_commands / Gauge / ScrollText
+
+    #[test]
+    fn status_commands_no_status_returns_empty() {
+        let m = FixedMetrics::new(10, 19, 19);
+        let cmds = status_commands(&m, None, 200, 35, 0);
+        assert!(cmds.is_empty());
+    }
+
+    #[test]
+    fn status_commands_zero_size_returns_empty() {
+        use crate::services::status::Status;
+        let m = FixedMetrics::new(10, 19, 19);
+        let status = Status {
+            custom: None,
+            playing: None,
+            battery_percent: 50,
+            battery_charging: false,
+            cpu_percent: 10.0,
+            mem_icon: "󰍛",
+            mem_text: "4G".into(),
+            mem_warn: false,
+            wifi_icon: "󰤨",
+            wifi_text: "540Mbps".into(),
+        };
+        let cmds = status_commands(&m, Some(&status), 0, 35, 0);
+        assert!(cmds.is_empty());
+
+        let cmds = status_commands(&m, Some(&status), 200, 0, 0);
+        assert!(cmds.is_empty());
+    }
+
+    #[test]
+    fn status_commands_emits_border_and_background() {
+        use crate::render::commands::Command;
+        use crate::services::status::Status;
+        let m = FixedMetrics::new(10, 19, 19);
+        let status = Status {
+            custom: None,
+            playing: None,
+            battery_percent: 50,
+            battery_charging: false,
+            cpu_percent: 10.0,
+            mem_icon: "󰍛",
+            mem_text: "4G".into(),
+            mem_warn: false,
+            wifi_icon: "󰤨",
+            wifi_text: "540Mbps".into(),
+        };
+        let cmds = status_commands(&m, Some(&status), 200, 35, 0);
+        // First two commands must be border FillRect + background FillRect
+        assert!(cmds.len() >= 2);
+        match &cmds[0] {
+            Command::FillRect { rect, .. } => {
+                assert_eq!(rect.w, 200);
+                assert_eq!(rect.h, 35);
+            }
+            _ => panic!("expected FillRect for border"),
+        }
+        match &cmds[1] {
+            Command::FillRect { rect, .. } => {
+                assert_eq!(rect.y, 2); // BORDERPX
+                assert_eq!(rect.h, 31); // 35 - 2*BORDERPX
+            }
+            _ => panic!("expected FillRect for background"),
+        }
+    }
+
+    #[test]
+    fn status_commands_emits_battery_gauge_command() {
+        use crate::render::commands::Command;
+        use crate::services::status::Status;
+        let m = FixedMetrics::new(10, 19, 19);
+        let status = Status {
+            custom: None,
+            playing: None,
+            battery_percent: 72,
+            battery_charging: true,
+            cpu_percent: 10.0,
+            mem_icon: "󰍛",
+            mem_text: "4G".into(),
+            mem_warn: false,
+            wifi_icon: "󰤨",
+            wifi_text: "540Mbps".into(),
+        };
+        let cmds = status_commands(&m, Some(&status), 200, 35, 0);
+        // Find the Gauge command (should be near the start, after border + bg)
+        let gauge = cmds.iter().find_map(|c| match c {
+            Command::Gauge { percent, charging, fg, bg, .. } => {
+                Some((percent, charging, fg, bg))
+            }
+            _ => None,
+        });
+        assert!(gauge.is_some(), "status_commands should emit a Gauge command for battery");
+        let (percent, charging, fg, bg) = gauge.unwrap();
+        assert_eq!(*percent, 72);
+        assert!(*charging);
+        // fg/bg should be non-zero (valid Color)
+        assert!(fg.r > 0.0 || fg.g > 0.0 || fg.b > 0.0);
+        assert!(bg.r >= 0.0 && bg.g >= 0.0 && bg.b >= 0.0);
+    }
+
+    #[test]
+    fn status_commands_emits_scroll_text_when_playing() {
+        use crate::render::commands::Command;
+        use crate::services::status::Status;
+        let m = FixedMetrics::new(10, 19, 19);
+        let status = Status {
+            custom: None,
+            playing: Some("Very Long Song Title That Needs Scrolling".into()),
+            battery_percent: 72,
+            battery_charging: false,
+            cpu_percent: 10.0,
+            mem_icon: "󰍛",
+            mem_text: "4G".into(),
+            mem_warn: false,
+            wifi_icon: "󰤨",
+            wifi_text: "540Mbps".into(),
+        };
+        let cmds = status_commands(&m, Some(&status), 300, 35, 42);
+        // Find the ScrollText command
+        let scroll_cmd = cmds.iter().find_map(|c| match c {
+            Command::ScrollText { text, scroll, .. } => Some((text, *scroll)),
+            _ => None,
+        });
+        assert!(scroll_cmd.is_some(), "status_commands should emit ScrollText when playing");
+        let (text, scroll) = scroll_cmd.unwrap();
+        assert!(text.contains("Very Long Song"), "scroll text should contain playing title");
+        assert_eq!(scroll, 42);
+    }
+
+    #[test]
+    fn status_commands_emits_glyph_run_for_non_scroll_items() {
+        use crate::render::commands::Command;
+        use crate::services::status::Status;
+        let m = FixedMetrics::new(10, 19, 19);
+        let status = Status {
+            custom: None,
+            playing: Some("Song".into()),
+            battery_percent: 72,
+            battery_charging: false,
+            cpu_percent: 10.0,
+            mem_icon: "󰍛",
+            mem_text: "4G".into(),
+            mem_warn: false,
+            wifi_icon: "󰤨",
+            wifi_text: "540Mbps".into(),
+        };
+        let cmds = status_commands(&m, Some(&status), 300, 35, 0);
+        // CPU, mem, wifi are non-scroll GlyphRun commands
+        let glyph_count = cmds.iter().filter(|c| matches!(c, Command::GlyphRun { text, .. } if !text.is_empty() && !text.contains("Song"))).count();
+        // At minimum: CPU label (0) + mem icon + mem text + wifi icon + wifi text
+        assert!(glyph_count >= 3, "status_commands should emit GlyphRun for non-scroll status items");
+    }
+
+    #[test]
+    fn status_commands_preserves_running_separator() {
+        use crate::render::commands::Command;
+        use crate::services::status::Status;
+        let m = FixedMetrics::new(10, 19, 19);
+        let status = Status {
+            custom: None,
+            playing: Some("Running Song".into()),
+            battery_percent: 72,
+            battery_charging: true,
+            cpu_percent: 10.0,
+            mem_icon: "󰍛",
+            mem_text: "4G".into(),
+            mem_warn: false,
+            wifi_icon: "󰤨",
+            wifi_text: "540Mbps".into(),
+        };
+        let cmds = status_commands(&m, Some(&status), 300, 35, 0);
+        // The running separator is an empty string with special colors;
+        // it should be skipped (empty text and no scroll).
+        let empty_glyphs = cmds.iter().filter(|c| {
+            matches!(c, Command::GlyphRun { text, .. } if text.is_empty())
+        }).count();
+        assert_eq!(empty_glyphs, 0, "empty text runs should not emit GlyphRun commands");
+    }
+
+    #[test]
+    fn status_commands_no_center_overlay() {
+        // Verify status_commands does not produce center overlay commands
+        use crate::services::status::Status;
+        let m = FixedMetrics::new(10, 19, 19);
+        let status = Status {
+            custom: None,
+            playing: None,
+            battery_percent: 72,
+            battery_charging: false,
+            cpu_percent: 10.0,
+            mem_icon: "󰍛",
+            mem_text: "4G".into(),
+            mem_warn: false,
+            wifi_icon: "󰤨",
+            wifi_text: "540Mbps".into(),
+        };
+        let cmds = status_commands(&m, Some(&status), 200, 35, 0);
+        // Status commands should only produce FillRect, GlyphRun, Gauge, ScrollText,
+        // not center overlay commands (those come from center_commands).
+        for cmd in &cmds {
+            match cmd {
+                crate::render::commands::Command::FillRect { .. }
+                | crate::render::commands::Command::GlyphRun { .. }
+                | crate::render::commands::Command::Gauge { .. }
+                | crate::render::commands::Command::ScrollText { .. } => {}
+                other => panic!("status_commands produced unexpected command: {:?}", other),
+            }
+        }
+    }
+
+    #[test]
+    fn draw_bar_integration_produces_all_sections() {
+        let m = FixedMetrics::new(10, 19, 19);
+        let input = BarLayoutInput {
+            monitor_x: 0,
+            monitor_w: 1280,
+            bar_y: 0,
+            bar_h: 35,
+            gaps_ov: 0,
+            widths: BarWidths { tw: 150, tlw: 300, cw: 100, kw: 64, rw: 226 },
+            tray_width: 0,
+            clock_text_width: 100,
+            extra_left: 0,
+            extra_right: 0,
+        };
+        let status = crate::services::status::Status {
+            custom: None,
+            playing: None,
+            battery_percent: 50,
+            battery_charging: false,
+            cpu_percent: 5.0,
+            mem_icon: "󰍛",
+            mem_text: "4G".into(),
+            mem_warn: false,
+            wifi_icon: "󰤨",
+            wifi_text: "540Mbps".into(),
+        };
+        let (placement, cmds) = draw_bar(
+            &m,
+            &input,
+            0b00001,
+            0b00001,
+            Some("Test Window"),
+            "us",
+            Some(&status),
+            None,
+            0,
+        );
+        // All sections should have placement rects
+        assert!(placement.tags.w > 0);
+        assert!(placement.title.w > 0);
+        assert!(placement.kb.w > 0);
+        assert!(placement.right.w > 0);
+        // All sections should have commands
+        assert!(!cmds.tags.is_empty());
+        assert!(!cmds.title.is_empty());
+        assert!(!cmds.kb.is_empty());
+        assert!(!cmds.status.is_empty());
+        assert!(!cmds.clock.is_empty());
+        // Center should be present (we have space)
+        assert!(placement.center_bar.is_some());
+    }
+
+    #[test]
+    fn draw_bar_status_with_scroll_produces_scrolltext() {
+        let m = FixedMetrics::new(10, 19, 19);
+        let input = BarLayoutInput {
+            monitor_x: 0,
+            monitor_w: 1280,
+            bar_y: 0,
+            bar_h: 35,
+            gaps_ov: 0,
+            widths: BarWidths { tw: 150, tlw: 300, cw: 100, kw: 64, rw: 226 },
+            tray_width: 0,
+            clock_text_width: 100,
+            extra_left: 0,
+            extra_right: 0,
+        };
+        let status = crate::services::status::Status {
+            custom: None,
+            playing: Some("Long Scrolling Title".into()),
+            battery_percent: 50,
+            battery_charging: false,
+            cpu_percent: 5.0,
+            mem_icon: "󰍛",
+            mem_text: "4G".into(),
+            mem_warn: false,
+            wifi_icon: "󰤨",
+            wifi_text: "540Mbps".into(),
+        };
+        let (_, cmds) = draw_bar(
+            &m,
+            &input,
+            0,
+            0,
+            None,
+            "us",
+            Some(&status),
+            None,
+            17, // non-zero scroll offset
+        );
+        let scroll_cmds: Vec<_> = cmds.status.iter()
+            .filter_map(|c| match c {
+                crate::render::commands::Command::ScrollText { text, scroll, .. } => {
+                    Some((text.clone(), *scroll))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!scroll_cmds.is_empty(), "draw_bar should produce ScrollText commands when playing");
+        let (text, scroll) = &scroll_cmds[0];
+        assert!(text.contains("Long"), "scroll text should contain playing title");
+        assert_eq!(*scroll, 17);
+    }
+
+    #[test]
+    fn bar_commands_default_trait() {
+        use crate::ui::bar::BarCommands;
+        let cmds = BarCommands::default();
+        assert!(cmds.tags.is_empty());
+        assert!(cmds.title.is_empty());
+        assert!(cmds.kb.is_empty());
+        assert!(cmds.status.is_empty());
+        assert!(cmds.clock.is_empty());
+        assert!(cmds.center.is_empty());
+    }
+
+    #[test]
+    fn title_commands_no_icon_or_name_empty_width() {
+        let m = FixedMetrics::new(10, 19, 19);
+        let cmds = title_commands(&m, 5, 35, None, None);
+        // With tiny width, only border should be emitted (no name fits)
+        let glyph_cmds: Vec<_> = cmds.iter()
+            .filter(|c| matches!(c, crate::render::commands::Command::GlyphRun { .. }))
+            .collect();
+        // No name glyph when width is too small; launcher glyphs may still appear
+        for cmd in &glyph_cmds {
+            if let crate::render::commands::Command::GlyphRun { text, .. } = cmd {
+                assert!(!text.is_empty(), "no empty text glyphs expected in title_commands");
+            }
+        }
     }
 }

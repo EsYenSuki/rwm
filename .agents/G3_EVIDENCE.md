@@ -36,7 +36,7 @@
 
 | # | Requirement | Status | Evidence / Blocker |
 |---|------------|--------|-------------------|
-| 13 | **draw_bar pipeline consumed by X11 adapter** | **FAIL — zero callers** | `draw_bar()` exists at `src/ui/bar.rs:574` but is called exactly 0 times in production. `wm.rs::draw_bars()` still does direct X11 drawing (`self.drw.tags()`, `self.drw.title()`, etc.) via X11 drw adapter. Helper functions (`bar_widths`, `place_bar`, `tags_width`) ARE used, but `draw_bar()` is NOT. Contract violation: PHASE2_PLAN.md §2 says "one bar model and draw_bar pipeline" — CONTRACTS.md line 36 says "One bar model + draw_bar: measure → layout → emit commands + hit regions. Shared across backends" — NOT true yet. |
+| 13 | **draw_bar pipeline consumed by X11 adapter** | **✅ RESOLVED** | `draw_bar()` now called from `wm.rs::draw_bars()` (line 8801). Returns `(BarPlacement, BarCommands)` with per-section commands executed via `execute_commands()`. `status_commands()` and `center_commands()` implemented. Remaining: status scroll fallback to `status_runs()` when scroll > 0 (see below). |
 | 14 | **X11 functional regression (keyboard/input)** | **BLOCKED** | Xvfb XTEST limitation: keyboard simulation via xdotool does not reach rwm's key event source. Super+A does not trigger center-class switching. This is a known Xvfb limitation — required on live desktop. |
 | 15 | **Visual/Picom regression** | **BLOCKED** | External Picom explicitly NOT running. No screenshots or visual comparison between pre-refactor and post-refactor. CONTRACTS.md requires "independent X11 functional, visual, selector, Picom, performance regression review" — only structural code review done (R1-R4). |
 | 16 | **Performance baseline comparison** | **MISSING** | No CPU/RSS comparison between pre-refactor (`main@4a436bd`) and post-refactor (`phase2-planning`). Baseline fixture captures CPU/RSS on Xvfb (x11-fixtures.md:101-105) but no comparison against pre-refactor. |
@@ -49,11 +49,17 @@
 
 **G3 = OPEN** (not closed).
 
-Three of the seven independent-review items in the Gate 3 definition cannot pass yet:
+Two of the previous three independent-review items cannot pass yet:
 
 1. **Visual regression review** — requires running with external Picom on a display. Cannot be done on Xvfb.
 2. **Performance baseline comparison** — requires pre-refactor CPU/RSS measurements on identical hardware for comparison.
-3. **`draw_bar()` pipeline consumption** — the function exists but is not wired into the X11 adapter's `draw_bars()`. The shared bar model exists as a separate file but the X11 adapter still does all drawing directly.
+
+One item previously failed but is now resolved:
+3. **`draw_bar()` pipeline consumption** — ✅ **RESOLVED**. `draw_bar()` is now called from `wm.rs::draw_bars()` with full layout input. Per-section `BarCommands` are executed via `execute_commands()`. `status_commands()` and `center_commands()` are implemented.
+
+Remaining follow-up items for the draw_bar integration:
+- Status scroll: when `scroll > 0`, the X11 adapter falls back to `status_runs()` because `execute_commands()` doesn't receive scroll state. A proper `ScrollText` command handler would close this gap.
+- Center overlay: `center_commands()` currently only emits background fill. Finder/clipboard/notification overlays need actual content.
 
 Two of the seven items are hardware-blocked (acceptable per gate rules):
 

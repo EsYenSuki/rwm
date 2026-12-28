@@ -1094,10 +1094,43 @@ impl Drw {
                         );
                     }
                 }
+                Command::Gauge { rect, percent, charging, fg, bg } => {
+                    let Some(m) = m else {
+                        return Err("X11 bar adapter: gauge command requires metrics");
+                    };
+                    self.draw_battery_gauge(m, rect.x, rect.y, rect.w as i32, rect.h as i32, *percent, *charging, fg.to_rgba(), bg.to_rgba());
+                }
+                Command::ScrollText { rect, text, scroll } => {
+                    let Some(m) = m else {
+                        return Err("X11 bar adapter: scroll text requires metrics");
+                    };
+                    // Render with the existing scroll_text path, passing the
+                    // scroll offset so the animated text wrapping matches the
+                    // MPRIS title-scroll behavior.  progress is None here
+                    // because the built-in status path does not show a progress
+                    // bar; the MPRIS panel (mpris_panel) handles progress.
+                    self.scroll_text(m, rect.x, rect.y, rect.h as i32, text, [1.0, 1.0, 1.0, 1.0], None, *scroll);
+                }
                 _ => return Err("X11 bar adapter: unsupported render command"),
             }
         }
         Ok(())
+    }
+
+    /// Execute a command list on a freshly-sized drawable, then map it.
+    pub fn execute_section(
+        &mut self,
+        window: x11::xlib::Window,
+        w: u32,
+        h: u32,
+        m: &Metrics,
+        commands: &[crate::render::commands::Command],
+    ) {
+        self.resize(w, h);
+        if let Err(err) = self.execute_commands(m, commands) {
+            eprintln!("rwm: bar command adapter: {err}");
+        }
+        self.map(window, w, h);
     }
 
     /// Tags row of dwm's `drawbar()` via the shared bar command model.
@@ -1396,6 +1429,23 @@ impl Drw {
 
         // One constant color for the digits, independent of the fill level.
         self.battery_label(m, label_x, by, bh, &label, bg);
+    }
+
+    /// Public entry point for the command-model Gauge variant.
+    fn draw_battery_gauge(
+        &mut self,
+        m: &Metrics,
+        x: i32,
+        y: i32,
+        _w: i32,
+        h: i32,
+        percent: i32,
+        charging: bool,
+        fg: [f32; 4],
+        bg: [f32; 4],
+    ) {
+        let gauge = crate::status::BatteryGauge { percent, charging };
+        self.battery(m, x, y, h, gauge, fg, bg);
     }
 
     /// The animated center visualizer's chrome: border and background only,
@@ -1930,7 +1980,7 @@ impl Drw {
 
     /// The focused client's `_NET_WM_ICON` as an XRender picture. Small icons
     /// are cheap to upload, and `id` changes only when the property changes.
-    fn client_icon_picture(&mut self, icon: &crate::icon::ClientIcon) -> Option<Picture> {
+    pub fn client_icon_picture(&mut self, icon: &crate::icon::ClientIcon) -> Option<Picture> {
         if let Some(cached) = &self.client_icon
             && cached.id == icon.id
             && cached.w == icon.width

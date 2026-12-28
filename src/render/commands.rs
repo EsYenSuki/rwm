@@ -157,6 +157,26 @@ pub enum Command {
         background: Option<Color>,
         opacity: f32,
     },
+    /// Battery gauge icon drawn with Xft/XRender special-casing.
+    /// Only the X11 adapter interprets this variant.
+    Gauge {
+        rect: Rect,
+        percent: i32,
+        charging: bool,
+        /// Foreground color (run-specific, matches legacy paint_runs behavior).
+        fg: Color,
+        /// Background color (run-specific, matches legacy paint_runs behavior).
+        bg: Color,
+    },
+    /// Scrolling text run — the X11 adapter clips to `rect.w` and offsets
+    /// the text by the current `scroll_px` amount, matching the MPRIS
+    /// title-scroll behavior.  Only the X11 adapter interprets this variant.
+    ScrollText {
+        rect: Rect,
+        text: String,
+        /// Current scroll pixel offset (0 = not scrolling, > 0 = advance by this many pixels).
+        scroll: u32,
+    },
     PushClip(Rect),
     PopClip,
     PushOpacity(f32),

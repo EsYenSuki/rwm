@@ -780,8 +780,8 @@ pub struct Monitor {
 }
 
 use crate::ui::bar::{
-    bar_widths, centered_bar_x, clock_bar_rect, place_bar, tags_width, BarLayoutInput, BarWidths,
-    BarWidthsInput,
+    bar_widths, centered_bar_x, clock_bar_rect, draw_bar, place_bar, tags_width,
+    BarLayoutInput, BarWidths, BarWidthsInput,
 };
 
 /// Cache key for pixels drawn into a bar window. `edge_left`/`edge_right` are
@@ -8736,21 +8736,14 @@ impl Wm {
         Ok(on_dock.is_some())
     }
 
-    /// dwm's `drawbar()` for each shown monitor. Every section is drawn into
-    /// the one Xlib `drw` drawable, copied into its window and flushed before
-    /// the next section, exactly like the C version.
+    /// dwm's `drawbar()` for each shown monitor.  Layout is handled by the
+    /// shared `draw_bar()` pipeline which emits per-section render commands.
+    /// The X11 adapter executes those commands into each section's window.
     pub fn draw_bars(&mut self) -> Result {
-        // The geometry changes were queued on the x11rb connection; send them
-        // before the Xlib pixels land so a resized window gets the new frame.
         self.conn.flush()?;
         self.mpris_marker_rect = None;
         let bh = self.bar_h().max(1);
-        // The status half of the right window's cache key is the same on every
-        // monitor; format it once per frame instead of once per monitor.
         let status_key = self.bar_status.key();
-        // Reuse one key buffer across sections and monitors. The key is only
-        // copied into `bar_drawn` when the section actually needs a repaint,
-        // so an unchanged bar frame allocates nothing here.
         let mut key = String::with_capacity(128);
         for mi in 0..self.monitors.len() {
             if !self.monitors[mi].showbar {
@@ -8765,7 +8758,7 @@ impl Wm {
             let title = m.sel.map(|w| self.client_name(w));
             let icon = m.sel.and_then(|w| self.client_icon(w));
             let icon_id = icon.as_ref().map_or(0, |i| i.id);
-            let focused = mi == self.selmon;
+            let _focused = mi == self.selmon;
             let b = self.barwidths(mi);
             let (barwin, titlewin, kbwin, rightwin, marker_win) = (
                 m.barwin,
@@ -8786,49 +8779,95 @@ impl Wm {
                 self.mpris_marker_hovered,
             );
 
-            let tw = b.tw.max(1) as u32;
-            key.clear();
-            let _ = write!(&mut key, "tags:{tw}:{occupied}:{selected}");
-            if self.section_changed(barwin, &key) {
-                self.drw.resize(tw, bh as u32);
-                self.drw.tags(&self.metrics, tw as i32, occupied, selected);
-                self.drw.map(barwin as x11::xlib::Window, tw, bh as u32);
-                self.bar_drawn.borrow_mut().insert(barwin, key.clone());
+            // --- Shared bar layout & commands ---
+            // Upload the client icon so the Image command resolves.
+            if let Some(icon) = &icon {
+                let _ = self.drw.client_icon_picture(icon);
+            }
+            let tray_w = self.tray_width(mi);
+            let clock_text_w = self.metrics.text_width(&self.clock) + 2 * CLOCKPAD;
+            let input = BarLayoutInput {
+                monitor_x: m.wx,
+                monitor_w: m.ww,
+                bar_y: m.by,
+                bar_h: bh,
+                gaps_ov: m.gaps.ov,
+                widths: b,
+                tray_width: tray_w,
+                clock_text_width: clock_text_w,
+                extra_left: self.clock_left_extra(mi),
+                extra_right: self.clock_right_extra(mi),
+            };
+            let (placement, cmds) = draw_bar(
+                &self.metrics,
+                &input,
+                occupied,
+                selected,
+                title.as_deref(),
+                kbstr,
+                Some(status),
+                icon.as_ref().map(|i| crate::ui::bar::BarIcon { resource: crate::render::commands::ResourceId(i.id), width: i.width, height: i.height }),
+                scroll,
+            );
+
+            // Place and map bar windows per the shared placement.
+            self.place_cached(m.barwin, placement.tags.x, placement.tags.y, placement.tags.w as i32, placement.tags.h as i32)?;
+            self.set_mapped(m.barwin, true)?;
+            self.place_cached(m.bartitlewin, placement.title.x, placement.title.y, placement.title.w as i32, placement.title.h as i32)?;
+            self.set_mapped(m.bartitlewin, true)?;
+            self.place_cached(m.barkbwin, placement.kb.x, placement.kb.y, placement.kb.w as i32, placement.kb.h as i32)?;
+            self.set_mapped(m.barkbwin, true)?;
+
+            // Tags section — uses `execute_commands` via `tags()` adapter.
+            {
+                let tw = placement.tags.w.max(1) as u32;
+                key.clear();
+                let _ = write!(&mut key, "tags:{tw}:{occupied}:{selected}");
+                if self.section_changed(barwin, &key) {
+                    self.drw.resize(tw, bh as u32);
+                    if let Err(err) = self.drw.execute_commands(&self.metrics, &cmds.tags) {
+                        eprintln!("rwm: tags bar adapter: {err}");
+                    }
+                    self.drw.map(barwin as x11::xlib::Window, tw, bh as u32);
+                    self.bar_drawn.borrow_mut().insert(barwin, key.clone());
+                }
             }
 
-            let tlw = b.tlw.max(1) as u32;
-            key.clear();
-            let _ = write!(&mut key, "title:{tlw}:{title:?}:{icon_id}");
-            if self.section_changed(titlewin, &key) {
-                self.drw.resize(tlw, bh as u32);
-                self.drw.title(
-                    &self.metrics,
-                    tlw as i32,
-                    title.as_deref(),
-                    focused,
-                    icon.as_ref(),
-                );
-                self.drw.map(titlewin as x11::xlib::Window, tlw, bh as u32);
-                self.bar_drawn.borrow_mut().insert(titlewin, key.clone());
+            // Title section — uses `execute_commands` via `title()` adapter.
+            {
+                let tlw = placement.title.w.max(1) as u32;
+                key.clear();
+                let _ = write!(&mut key, "title:{tlw}:{title:?}:{icon_id}");
+                if self.section_changed(titlewin, &key) {
+                    self.drw.resize(tlw, bh as u32);
+                    if let Err(err) = self.drw.execute_commands(&self.metrics, &cmds.title) {
+                        eprintln!("rwm: title bar adapter: {err}");
+                    }
+                    self.drw.map(titlewin as x11::xlib::Window, tlw, bh as u32);
+                    self.bar_drawn.borrow_mut().insert(titlewin, key.clone());
+                }
             }
 
-            let kw = b.kw.max(1) as u32;
-            key.clear();
-            let _ = write!(&mut key, "kb:{kw}:{kbstr}");
-            if self.section_changed(kbwin, &key) {
-                self.drw.resize(kw, bh as u32);
-                self.drw.kb(&self.metrics, kw as i32, &kbstr, focused);
-                self.drw.map(kbwin as x11::xlib::Window, kw, bh as u32);
-                self.bar_drawn.borrow_mut().insert(kbwin, key.clone());
+            // Keyboard layout section.
+            {
+                let kw = placement.kb.w.max(1) as u32;
+                key.clear();
+                let _ = write!(&mut key, "kb:{kw}:{kbstr}");
+                if self.section_changed(kbwin, &key) {
+                    self.drw.resize(kw, bh as u32);
+                    if let Err(err) = self.drw.execute_commands(&self.metrics, &cmds.kb) {
+                        eprintln!("rwm: kb bar adapter: {err}");
+                    }
+                    self.drw.map(kbwin as x11::xlib::Window, kw, bh as u32);
+                    self.bar_drawn.borrow_mut().insert(kbwin, key.clone());
+                }
             }
 
+            // Right / status section.
             if mi == self.selmon && self.mpris_hovered && self.mpris.present {
-                // The expanded panel covers the row below the bar. Re-assert
-                // it above every window on each frame so a client raised by a
-                // focus change or a layout pass cannot bury it again.
                 self.stack_mpris_bar(mi, true)?;
                 self.mpris_bar_raised.borrow_mut()[mi] = true;
-                let rw = b.rw.max(1) as u32;
+                let rw = placement.right.w.max(1) as u32;
                 let ph = (bh * 2) as u32;
                 let (marker_x, marker_y, marker_w, marker_h) =
                     crate::bar::mpris_knob(rw as i32, bh, player.volume, marker_hovered);
@@ -8847,17 +8886,15 @@ impl Wm {
                     marker_hovered,
                 );
                 self.drw.map(rightwin as x11::xlib::Window, rw, ph);
-                // The panel has state the collapsed cache cannot describe.
                 self.bar_drawn.borrow_mut().remove(&rightwin);
             } else {
-                // Restore the normal stacking when the panel collapses.
                 let was_raised = self.mpris_bar_raised.borrow()[mi];
                 if was_raised {
                     self.stack_mpris_bar(mi, false)?;
                     self.mpris_bar_raised.borrow_mut()[mi] = false;
                 }
                 self.set_mapped(marker_win, false)?;
-                let rw = b.rw.max(1) as u32;
+                let rw = placement.right.w.max(1) as u32;
                 let progress_key = progress.map(|p| (p * 10_000.0) as u32);
                 key.clear();
                 let _ = write!(
@@ -8870,8 +8907,14 @@ impl Wm {
                         self.drw
                             .status(&self.metrics, rw as i32, custom, scroll, progress);
                     } else {
-                        self.drw
-                            .status_runs(&self.metrics, rw as i32, status, scroll, progress);
+                        // Built-in status: use the command pipeline which
+                        // includes Gauge and ScrollText commands that the X11
+                        // adapter interprets via draw_battery_gauge /
+                        // scroll_text.  No fallback needed — the pipeline
+                        // handles both idle and scrolling states.
+                        if let Err(err) = self.drw.execute_commands(&self.metrics, &cmds.status) {
+                            eprintln!("rwm: status bar adapter: {err}");
+                        }
                     }
                     self.drw.map(rightwin as x11::xlib::Window, rw, bh as u32);
                     self.bar_drawn.borrow_mut().insert(rightwin, key.clone());
