@@ -6,8 +6,9 @@
 //! placement, mapping, caching, and pixel drawing stay in the adapter.
 
 use crate::bar::{
-    scheme_layout, scheme_norm, scheme_tag, scheme_title, BARGAP, CLOCKPAD, CLRBORDER,
-    HORIZPADBAR, KBLAYOUTPAD, LAYOUT_SYMBOL, TAG_LABEL, ULINEPAD, ULINESTROKE,
+    scheme_layout, scheme_norm, scheme_tag, scheme_title, BARGAP, CLIENT_ICON_LEFT_PAD,
+    CLIENT_ICON_SPACING, CLOCKPAD, CLRBORDER, HORIZPADBAR, KBLAYOUTPAD, LAUNCHERS, LAYOUT_SYMBOL,
+    TAG_LABEL, ULINEPAD, ULINESTROKE, VERTPADBAR,
 };
 use crate::config::{BORDERPX, FLOATBAR};
 use crate::keys::TAG_COUNT;
@@ -261,6 +262,137 @@ pub fn clock_text_width(m: &dyn TextMeasure, clock: &str) -> i32 {
     m.text_width(clock) + 2 * CLOCKPAD
 }
 
+/// Resolved image resource used by the bar title section.
+///
+/// The backend registers the pixels under `resource` and the command stream
+/// references that opaque ID; layout only needs the decoded size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BarIcon {
+    pub resource: ResourceId,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Emit the ordered render commands for the title section (`Drw::title`).
+///
+/// `icon` must be `None` when the backend could not resolve the icon, so the
+/// launcher fallback matches the legacy branch exactly.
+pub fn title_commands(
+    m: &dyn TextMeasure,
+    w: i32,
+    bh: i32,
+    name: Option<&str>,
+    icon: Option<BarIcon>,
+) -> Vec<Command> {
+    let mut cmds = Vec::new();
+    if w <= 0 || bh <= 0 {
+        return cmds;
+    }
+    let lrpad = m.lrpad();
+    cmds.push(Command::FillRect {
+        rect: Rect {
+            x: 0,
+            y: 0,
+            w: w as u32,
+            h: bh as u32,
+        },
+        color: Color::from_hex(CLRBORDER),
+    });
+    let mut x = BORDERPX;
+    // The icon branch already accounts for its own gap; drw_text's lrpad/2
+    // would add another ~8px of empty space before the window name.
+    let mut title_lpad = lrpad / 2;
+    if let Some(icon) = icon {
+        cmds.push(Command::Image {
+            resource: icon.resource,
+            src: None,
+            dst: Rect {
+                x: x + CLIENT_ICON_LEFT_PAD,
+                y: (bh - icon.height as i32) / 2,
+                w: icon.width,
+                h: icon.height,
+            },
+            opacity: 1.0,
+        });
+        x += CLIENT_ICON_LEFT_PAD + icon.width as i32 + CLIENT_ICON_SPACING;
+        title_lpad = 0;
+    } else {
+        let scheme = scheme_layout();
+        for launcher in LAUNCHERS {
+            let lw = m.textw(launcher).max(0);
+            cmds.push(Command::GlyphRun {
+                resource: ResourceId(0),
+                rect: Rect {
+                    x,
+                    y: 0,
+                    w: lw as u32,
+                    h: bh as u32,
+                },
+                lpad: lrpad / 2,
+                text: launcher.to_string(),
+                color: Color::from_rgba(scheme.fg),
+                background: Some(Color::from_rgba(scheme.bg)),
+                opacity: 1.0,
+            });
+            x += lw;
+        }
+    }
+    if let Some(name) = name {
+        let tw = w - x;
+        if tw > 0 {
+            let scheme = scheme_title();
+            cmds.push(Command::GlyphRun {
+                resource: ResourceId(0),
+                rect: Rect {
+                    x,
+                    y: 0,
+                    w: tw as u32,
+                    h: bh as u32,
+                },
+                lpad: title_lpad,
+                text: name.to_string(),
+                color: Color::from_rgba(scheme.fg),
+                background: Some(Color::from_rgba(scheme.bg)),
+                opacity: 1.0,
+            });
+        }
+    }
+    cmds
+}
+
+/// Emit the ordered render commands for the animated clock visualizer chrome
+/// (`Drw::clock_bar`). The clock text itself is a separate window and command
+/// stream.
+pub fn clock_bar_commands(w: i32, bh: i32) -> Vec<Command> {
+    let mut cmds = Vec::new();
+    if w <= 0 || bh <= 0 {
+        return cmds;
+    }
+    let scheme = scheme_title();
+    cmds.push(Command::FillRect {
+        rect: Rect {
+            x: 0,
+            y: 0,
+            w: w as u32,
+            h: bh as u32,
+        },
+        color: Color::from_hex(CLRBORDER),
+    });
+    let bh_n = bh - BORDERPX * 2;
+    if bh_n > 0 {
+        cmds.push(Command::FillRect {
+            rect: Rect {
+                x: 0,
+                y: BORDERPX,
+                w: w as u32,
+                h: bh_n as u32,
+            },
+            color: Color::from_rgba(scheme.bg),
+        });
+    }
+    cmds
+}
+
 /// Emit the ordered render commands for the tags section (`Drw::tags`).
 ///
 /// The X11 adapter executes these commands with its existing `rect`/`text`
@@ -374,13 +506,13 @@ pub fn kb_commands(_m: &dyn TextMeasure, w: i32, bh: i32, text: &str) -> Vec<Com
             color: Color::from_rgba(scheme.bg),
         });
     }
-    let rh = (bh - crate::bar::VERTPADBAR).max(0);
+    let rh = (bh - VERTPADBAR).max(0);
     if rh > 0 {
         cmds.push(Command::GlyphRun {
             resource: ResourceId(0),
             rect: Rect {
                 x: 0,
-                y: BORDERPX + crate::bar::VERTPADBAR / 2,
+                y: BORDERPX + VERTPADBAR / 2,
                 w: w as u32,
                 h: rh as u32,
             },
@@ -549,6 +681,164 @@ mod tests {
         assert_eq!(placement.tray.unwrap().x, 1280 - 48);
         let cb = placement.center_bar.unwrap();
         assert_eq!(cb.w as i32, widths.cw + 10 + 20);
+    }
+
+    #[test]
+    fn title_commands_match_legacy_launcher_and_name_geometry() {
+        use crate::bar::{scheme_layout, scheme_title};
+        use crate::render::commands::Command;
+        let m = FixedMetrics::new(10, 19, 19);
+        let cmds = title_commands(&m, 300, 35, Some("hi"), None);
+        assert_eq!(cmds.len(), 3);
+        match &cmds[0] {
+            Command::FillRect { rect, color } => {
+                assert_eq!(*rect, Rect { x: 0, y: 0, w: 300, h: 35 });
+                assert_eq!(*color, Color::from_hex(CLRBORDER));
+            }
+            _ => panic!("title background expected first"),
+        }
+        let launcher_w = m.textw(LAUNCHERS[0]);
+        match &cmds[1] {
+            Command::GlyphRun {
+                rect,
+                lpad,
+                text,
+                color,
+                background,
+                ..
+            } => {
+                assert_eq!(
+                    *rect,
+                    Rect {
+                        x: BORDERPX,
+                        y: 0,
+                        w: launcher_w as u32,
+                        h: 35
+                    }
+                );
+                assert_eq!(*lpad, 9);
+                assert_eq!(text, LAUNCHERS[0]);
+                assert_eq!(*color, Color::from_rgba(scheme_layout().fg));
+                assert_eq!(*background, Some(Color::from_rgba(scheme_layout().bg)));
+            }
+            _ => panic!("launcher glyph expected"),
+        }
+        let name_x = BORDERPX + launcher_w;
+        match &cmds[2] {
+            Command::GlyphRun {
+                rect,
+                lpad,
+                text,
+                color,
+                background,
+                ..
+            } => {
+                assert_eq!(
+                    *rect,
+                    Rect {
+                        x: name_x,
+                        y: 0,
+                        w: (300 - name_x) as u32,
+                        h: 35
+                    }
+                );
+                assert_eq!(*lpad, 9);
+                assert_eq!(text, "hi");
+                assert_eq!(*color, Color::from_rgba(scheme_title().fg));
+                assert_eq!(*background, Some(Color::from_rgba(scheme_title().bg)));
+            }
+            _ => panic!("title glyph expected"),
+        }
+    }
+
+    #[test]
+    fn title_commands_place_icon_and_zero_title_padding() {
+        use crate::render::commands::Command;
+        let m = FixedMetrics::new(10, 19, 19);
+        let cmds = title_commands(
+            &m,
+            300,
+            35,
+            Some("hi"),
+            Some(BarIcon {
+                resource: ResourceId(42),
+                width: 19,
+                height: 9,
+            }),
+        );
+        assert_eq!(cmds.len(), 3);
+        match &cmds[1] {
+            Command::Image {
+                resource,
+                src,
+                dst,
+                opacity,
+            } => {
+                assert_eq!(*resource, ResourceId(42));
+                assert_eq!(*src, None);
+                assert_eq!(
+                    *dst,
+                    Rect {
+                        x: BORDERPX + CLIENT_ICON_LEFT_PAD,
+                        y: 13,
+                        w: 19,
+                        h: 9
+                    }
+                );
+                assert_eq!(*opacity, 1.0);
+            }
+            _ => panic!("icon image expected"),
+        }
+        let name_x = BORDERPX + CLIENT_ICON_LEFT_PAD + 19 + CLIENT_ICON_SPACING;
+        match &cmds[2] {
+            Command::GlyphRun { rect, lpad, text, .. } => {
+                assert_eq!(
+                    *rect,
+                    Rect {
+                        x: name_x,
+                        y: 0,
+                        w: (300 - name_x) as u32,
+                        h: 35
+                    }
+                );
+                assert_eq!(*lpad, 0);
+                assert_eq!(text, "hi");
+            }
+            _ => panic!("title name expected"),
+        }
+        // No title/name when it does not fit or is absent.
+        let cmds = title_commands(&m, 10, 35, Some("hi"), None);
+        assert!(cmds
+            .iter()
+            .all(|c| !matches!(c, Command::GlyphRun { text, .. } if text == "hi")));
+        assert_eq!(title_commands(&m, 0, 35, Some("hi"), None), vec![]);
+    }
+
+    #[test]
+    fn clock_bar_commands_preserve_border_and_fill() {
+        use crate::bar::scheme_title;
+        use crate::render::commands::Command;
+        let cmds = clock_bar_commands(120, 35);
+        assert_eq!(cmds.len(), 2);
+        match &cmds[0] {
+            Command::FillRect { rect, color } => {
+                assert_eq!(*rect, Rect { x: 0, y: 0, w: 120, h: 35 });
+                assert_eq!(*color, Color::from_hex(CLRBORDER));
+            }
+            _ => panic!("clock border expected"),
+        }
+        match &cmds[1] {
+            Command::FillRect { rect, color } => {
+                assert_eq!(*rect, Rect { x: 0, y: 2, w: 120, h: 31 });
+                assert_eq!(*color, Color::from_rgba(scheme_title().bg));
+            }
+            _ => panic!("clock background expected"),
+        }
+        assert_eq!(clock_bar_commands(0, 35), vec![]);
+        // A bar shorter than the double border still paints its border fill
+        // only; the inner background rectangle collapses like `Drw::rect`.
+        assert_eq!(clock_bar_commands(120, 2).len(), 1);
+        assert_eq!(clock_bar_commands(120, 0), vec![]);
     }
 
     #[test]

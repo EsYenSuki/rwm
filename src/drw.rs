@@ -18,9 +18,8 @@ use x11::xlib::{self, Display, Drawable, GC, Pixmap, Visual, XImage, XRectangle,
 use x11::xrender::{self, Picture, XGlyphInfo, XLinearGradient, XPointFixed, XRenderColor};
 
 use crate::bar::{
-    BORDERPX, CLIENT_ICON_LEFT_PAD, CLIENT_ICON_SPACING, CLOCKPAD, CLRBORDER, HORIZPADBAR, LAUNCHERS,
-    MPRIS_CONTROL_W, MPRIS_SCROLL_PAD, MPRIS_WIDTH, Metrics, Scheme, VERTPADBAR, col,
-    mpris_slider_span, scheme_layout, scheme_norm, scheme_title,
+    BORDERPX, CLOCKPAD, CLRBORDER, HORIZPADBAR, MPRIS_CONTROL_W, MPRIS_SCROLL_PAD, MPRIS_WIDTH,
+    Metrics, Scheme, VERTPADBAR, col, mpris_slider_span, scheme_norm, scheme_title,
 };
 use crate::status::{Status, StatusToken};
 use crate::text::Op;
@@ -1104,6 +1103,14 @@ impl Drw {
         m: &Metrics,
         commands: &[crate::render::commands::Command],
     ) -> std::result::Result<(), &'static str> {
+        self.execute_commands_inner(Some(m), commands)
+    }
+
+    fn execute_commands_inner(
+        &mut self,
+        m: Option<&Metrics>,
+        commands: &[crate::render::commands::Command],
+    ) -> std::result::Result<(), &'static str> {
         use crate::render::commands::Command;
         for cmd in commands {
             match cmd {
@@ -1116,6 +1123,29 @@ impl Drw {
                         color.to_rgba(),
                     );
                 }
+                Command::Image {
+                    resource,
+                    src,
+                    dst,
+                    opacity,
+                } => {
+                    if *opacity != 1.0 || src.is_some() {
+                        return Err("X11 bar adapter does not support image crop/opacity");
+                    }
+                    let picture = self
+                        .client_icon
+                        .as_ref()
+                        .filter(|cached| {
+                            cached.id == resource.0
+                                && cached.w == dst.w
+                                && cached.h == dst.h
+                        })
+                        .map(|cached| cached.picture);
+                    let Some(picture) = picture else {
+                        return Err("X11 bar adapter: unresolved image resource");
+                    };
+                    self.pic(dst.x, dst.y, dst.w, dst.h, picture);
+                }
                 Command::GlyphRun {
                     rect,
                     lpad,
@@ -1125,6 +1155,9 @@ impl Drw {
                     opacity,
                     ..
                 } => {
+                    let Some(m) = m else {
+                        return Err("X11 bar adapter: glyph command requires metrics");
+                    };
                     if *opacity != 1.0 {
                         return Err("X11 bar adapter does not support glyph opacity");
                     }
@@ -1189,36 +1222,20 @@ impl Drw {
         icon: Option<&crate::icon::ClientIcon>,
     ) {
         let bh = self.h as i32;
-        let lrpad = m.lrpad();
-        self.rect(0, 0, w, bh, col(CLRBORDER));
-        let mut x = BORDERPX;
-        // The icon branch already accounts for its own gap; drw_text's lrpad/2
-        // would add another ~8px of empty space before the window name.
-        let mut title_lpad = lrpad / 2;
-        if let Some(icon) = icon
-            && let Some(picture) = self.client_icon_picture(icon)
-        {
-            self.pic(
-                x + CLIENT_ICON_LEFT_PAD,
-                (bh - icon.height as i32) / 2,
-                icon.width,
-                icon.height,
-                picture,
-            );
-            x += CLIENT_ICON_LEFT_PAD + icon.width as i32 + CLIENT_ICON_SPACING;
-            title_lpad = 0;
-        } else {
-            for launcher in LAUNCHERS {
-                let lw = m.textw(launcher);
-                self.text(m, x, 0, lw, bh, lrpad / 2, launcher, scheme_layout());
-                x += lw;
-            }
-        }
-        if let Some(name) = name {
-            let tw = w - x;
-            if tw > 0 {
-                self.text(m, x, 0, tw, bh, title_lpad, name, scheme_title());
-            }
+        // Resolve/upload the icon first so layout only emits an Image command
+        // when the backend actually has a picture, matching the legacy
+        // fallback-to-launchers branch.
+        let icon = icon.and_then(|icon| {
+            self.client_icon_picture(icon)?;
+            Some(crate::ui::bar::BarIcon {
+                resource: crate::render::commands::ResourceId(icon.id),
+                width: icon.width,
+                height: icon.height,
+            })
+        });
+        let cmds = crate::ui::bar::title_commands(m, w, bh, name, icon);
+        if let Err(err) = self.execute_commands(m, &cmds) {
+            eprintln!("rwm: title bar adapter: {err}");
         }
     }
 
@@ -1600,14 +1617,15 @@ impl Drw {
         self.battery_label(m, label_x, by, bh, &label, bg);
     }
 
-    /// The animated center visualizer's chrome: border and background only.
-    /// The clock text is drawn into a separate window on top of it.
+    /// The animated center visualizer's chrome: border and background only,
+    /// emitted through the shared bar command model. The clock text is drawn
+    /// into a separate window on top of it.
     pub fn clock_bar(&mut self, w: i32, _focused: bool) {
         let bh = self.h as i32;
-        let bh_n = bh - BORDERPX * 2;
-        let scheme = scheme_title();
-        self.rect(0, 0, w, bh, col(CLRBORDER));
-        self.rect(0, BORDERPX, w, bh_n, scheme.bg);
+        let cmds = crate::ui::bar::clock_bar_commands(w, bh);
+        if let Err(err) = self.execute_commands_inner(None, &cmds) {
+            eprintln!("rwm: clock bar adapter: {err}");
+        }
     }
 
     /// The opaque fallback for the fixed text clock, used when the server has
