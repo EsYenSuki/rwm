@@ -9,19 +9,7 @@
 /// Tests here are parity tests — they must produce identical results
 /// to the original `wm.rs` behavior.
 
-use crate::core::geometry::{Gaps, Rect};
-
-// ── config constants re-exported by policy functions ────────────────────────
-
-/// Smart-gaps threshold: when there is only one tiled window, outer gaps
-/// collapse to zero (dwm's `smartgaps`).
-fn smart_gaps_active() -> bool {
-    // This is `config::SMARTGAPS`.  The policy crate cannot import `config`
-    // directly (config may depend on platform-specific DPI queries).  The
-    /// `Wm` that calls policy functions passes the value through, so each
-    /// policy call site remains explicit about which config values it uses.
-    false // placeholder; actual value set via parameters at call site
-}
+use crate::core::geometry::{Gaps};
 
 // ── Floating policy ────────────────────────────────────────────────────────
 
@@ -316,6 +304,14 @@ mod tests {
         assert_eq!(g, Gaps { oh: 10, ov: 20, ih: 5, iv: 5 });
         let g3 = effective_gaps_for(true, true, 5, 10, 20, 5, 5);
         assert_eq!(g3, Gaps { oh: 10, ov: 20, ih: 5, iv: 5 });
+    }
+
+    /// When there are zero tiled windows (all floating), outer gaps remain.
+    /// The smart-gaps collapse only triggers at count == 1.
+    #[test]
+    fn effective_gaps_no_windows_keeps_all_gaps() {
+        let g = effective_gaps_for(true, true, 0, 10, 20, 5, 5);
+        assert_eq!(g, Gaps { oh: 10, ov: 20, ih: 5, iv: 5 });
     }
 
     // ── map_allowed parity tests ──────────────────────────────────────────

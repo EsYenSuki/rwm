@@ -553,20 +553,12 @@ fn wants_floating(
     is_modal: bool,
     hints: &SizeHints,
 ) -> bool {
-    matches!(
+    wants_floating_policy(
         win_type,
-        WinType::Dialog
-            | WinType::Utility
-            | WinType::Toolbar
-            | WinType::Menu
-            | WinType::DropdownMenu
-            | WinType::PopupMenu
-            | WinType::Tooltip
-            | WinType::Notification
-            | WinType::Splash
-    ) || transient_for.is_some()
-        || is_modal
-        || has_fixed_size(hints)
+        transient_for.is_some(),
+        is_modal,
+        policy_has_fixed_size(hints.min_w, hints.min_h, hints.max_w, hints.max_h),
+    )
 }
 
 /// Whether an automatic property update may change a client's floating mode.
@@ -2276,7 +2268,7 @@ impl Wm {
     /// geometry, but take no tile, cannot be focused and stay unmapped.
     /// Sticky windows are visible on all tags (like live wallpaper).
     fn is_visible(&self, c: &Client) -> bool {
-        (c.sticky || c.tags & self.tags_of(c.mon) != 0) && !c.hidden
+        policy_is_visible(c.sticky, c.tags, self.tags_of(c.mon), c.hidden)
     }
 
     /// Visible windows on `mi` in stack order, like dwm's `ISVISIBLE` walk.
@@ -3072,16 +3064,15 @@ impl Wm {
     /// `effective_gaps` when the caller already counted the tiled windows.
     fn effective_gaps_for(&self, mi: usize, n: usize) -> Gaps {
         let m = &self.monitors[mi];
-        if !self.gaps_enabled {
-            return Gaps::default();
-        }
-        let outer = !(config::SMARTGAPS && n == 1);
-        Gaps {
-            oh: if outer { m.gaps.oh } else { 0 },
-            ov: if outer { m.gaps.ov } else { 0 },
-            ih: m.gaps.ih,
-            iv: m.gaps.iv,
-        }
+        effective_gaps_for(
+            self.gaps_enabled,
+            config::SMARTGAPS,
+            n,
+            m.gaps.oh,
+            m.gaps.ov,
+            m.gaps.ih,
+            m.gaps.iv,
+        )
     }
 
     /// The area tiled windows are laid out in: `work` inside the outer gaps.
