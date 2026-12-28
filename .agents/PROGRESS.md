@@ -34,3 +34,13 @@
 - Headless Xvfb validation hook: `Xvfb :99 -screen 0 1280x720x24` + `DISPLAY=:99 cargo test --offline --quiet` → 260 passed/0 failed/1 ignored at base. Live desktop test run fails 4 GL/Vk tests and aborts; recorded as baseline issue to handle in Phase 3.0 without masking.
 - Independent non-OpenAI review W15 (`ses_d432344a3ffeUUvSutD4Y5EYhK`, read-only) returned approve-with-changes; all 5 must-fix items integrated into `PHASE2_PLAN.md`/`CONTRACTS.md` plus per-output damage test, unverified-Picom-items gate rule, and corrected transition curve `(0.5,0.0,0.5,1.0)`. Recorded in `workers/W15-plan-review.md`.
 - Next: commit Phase 2 plan + memory, then start Phase 3 on dedicated implementation worktrees (Phase 3.0 baseline/fixtures first).
+
+## 2026-12-28 — Phase 3 worktree recovery and defect fixes
+
+- Three Phase 3 worktrees verified:
+  - `refactor/phase3-core` (`/home/hi/Projects/rwm-p3-core`): core extraction at `df4e9fc`. **Defects found and fixed** by orchestrator: (1) dwindle constants moved to `core::tree` but compat layer still referenced `config`; (2) `split_for_drop` callers in `wm.rs` passed 3 args after function signature changed; (3) bindings count test expected 57, actual 83 (copy-paste from old dwm). Fixed all three. **275 passed, 0 failed, 1 ignored** ✅ (was 274/1 fail).
+  - `refactor/phase3-fixtures` (`/home/hi/Projects/rwm-p3-fixtures`): fixtures at `59b556c`. **260 passed, 0 failed, 1 ignored** ✅ (matches baseline). W16 report saved to `.agents/workers/W16-fixtures.md`.
+  - `refactor/phase3-x11` (`/home/hi/Projects/rwm-phase3`): X11 UI refactor at `f2cdcea`. **286 passed, 0 failed, 1 ignored** ✅.
+- W17 report saved to `.agents/workers/W17-core-extraction.md`.
+- All worktrees build in dev mode; release build in progress for core.
+- No merges, no changes to `main` branch, no OpenAI calls.

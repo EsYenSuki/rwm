@@ -36,11 +36,12 @@ Status legend: pending | in_progress | done | blocked
 | T18 | Single Terra Phase 2 planning invocation (`openai/gpt-6.1-terra`) | orchestrator | `ses_d43253970ffeFk4DQQTdgJXeQ6` | done once; architect session ended |
 | T19 | Persist Phase 2 plan in `.agents/` (`PHASE2_PLAN.md`, `CONTRACTS.md`) | orchestrator | n/a | done |
 | T20 | Independent non-OpenAI review of Phase 2 plan (W15) + integrate findings + commit | W15 `ses_d432344a3ffeUUvSutD4Y5EYhK` / orchestrator | done: approve-with-changes; must-fixes integrated | done (pending commit) |
-| T21 | Phase 3.0 baseline/safety + contracts + pure extraction | Phase 3 workers/orchestrator | pending | pending (blocked until plan commit) |
-| T22 | Phase 3.2–3.4 X11 state/UI/renderer refactor + validation/regression gate 3 | Phase 3 workers/orchestrator | pending | pending |
-| T23 | Phase 4 nested/native Wayland + DRM/planes/cursors/sync/XWayland + gate 4 | Phase 4 workers/orchestrator | pending | blocked by gate 3 |
-| T24 | Phase 5 enabled Picom effects compatibility + gate 5 | Phase 5 workers/orchestrator | pending | blocked by gate 4 |
-| T25 | Phase 6 optimization/comparative validation + gate 6 | Phase 6 workers/orchestrator | pending | blocked by gate 5 |
+| T21 | Phase 3.0 baseline/safety + fixtures + W16 | W16 | pending | done: fixtures script + baseline captured, 260 tests pass ✅ |
+| T22 | Phase 3.1 core extraction + W17 + defect fix | W17 | `ses_d4338f702ffe2Su56IiAHg7J2s` | done: core extracted, 3 defects fixed, 275 tests pass ✅ |
+| T23 | Phase 3.2–3.4 X11 state/UI/renderer refactor + validation/regression gate 3 | Phase 3 workers/orchestrator | pending | in_progress: p3-x11 at `f2cdcea`, 286 tests pass ✅ |
+| T24 | Phase 4 nested/native Wayland + DRM/planes/cursors/sync/XWayland + gate 4 | Phase 4 workers/orchestrator | pending | blocked by gate 3 |
+| T25 | Phase 5 enabled Picom effects compatibility + gate 5 | Phase 5 workers/orchestrator | pending | blocked by gate 4 |
+| T26 | Phase 6 optimization/comparative validation + gate 6 | Phase 6 workers/orchestrator | pending | blocked by gate 5 |
 | B1 | Baseline build/tests before extraction | orchestrator | done: release build offline OK; pure tests 249 pass/1 ignored; full test failure noted | done |
 
 ## Gated future work (NOT started; do not start without next explicit instruction)

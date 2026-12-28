@@ -19,3 +19,5 @@ Each file records scope, explicit model, session ID, read-only constraint, and i
 | W13 | Framework tradeoff evidence | ses_d432d231cffefmEfWq608cCemW | completed/integrated |
 | W14 | Rendering/presentation/DRM/input tradeoff evidence | ses_d432d2319ffeoZssKARbfg6gRY | completed/integrated |
 | W15 | Independent non-OpenAI review of Phase 2 plan | ses_d432344a3ffeUUvSutD4Y5EYhK | completed/integrated (approve-with-changes; all must-fixes applied; curve typo corrected) |
+| W16 | X11 compatibility fixtures + baseline evidence | (worker session) | completed (fixtures script + baseline + 260 tests pass) |
+| W17 | Pure backend-neutral core extraction + defect fix | ses_d4338f702ffe2Su56IiAHg7J2s | completed/integrated (3 defects found and fixed; 275 tests pass) |
