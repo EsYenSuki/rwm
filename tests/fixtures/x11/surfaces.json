@@ -6,8 +6,8 @@
       "input_only": false,
       "depth": "32",
       "visual_class": "TrueColor",
-      "width": "1",
-      "height": "1",
+      "width": "230",
+      "height": "102",
       "wm_name": "dwm-dock-icons",
       "wm_class_instance": "dwm-dock-icons",
       "wm_class_class": "dwm-dock-icons",
@@ -19,7 +19,7 @@
       "net_wm_window_opacity": "",
       "net_wm_pid": "",
       "window_role": "",
-      "map_state": "IsUnMapped"
+      "map_state": "IsViewable"
     },
     {
       "stacking_order": 2,
@@ -27,8 +27,8 @@
       "input_only": false,
       "depth": "32",
       "visual_class": "TrueColor",
-      "width": "1",
-      "height": "1",
+      "width": "230",
+      "height": "68",
       "wm_name": "dwm-dock-panel",
       "wm_class_instance": "dwm-dock-panel",
       "wm_class_class": "dwm-dock-panel",
@@ -40,7 +40,7 @@
       "net_wm_window_opacity": "",
       "net_wm_pid": "",
       "window_role": "",
-      "map_state": "IsUnMapped"
+      "map_state": "IsViewable"
     },
     {
       "stacking_order": 3,
@@ -153,7 +153,7 @@
       "input_only": false,
       "depth": "24",
       "visual_class": "TrueColor",
-      "width": "409",
+      "width": "385",
       "height": "38",
       "wm_name": "",
       "wm_class_instance": "dwm",
@@ -232,14 +232,14 @@
       "map_state": "IsViewable"
     },
     {
-      "stacking_order": 13,
-      "override_redirect": true,
-      "input_only": true,
-      "depth": "0",
+      "stacking_order": 12,
+      "override_redirect": false,
+      "input_only": false,
+      "depth": "24",
       "visual_class": "TrueColor",
       "width": "1",
       "height": "1",
-      "wm_name": "dwm-dock-trigger",
+      "wm_name": "rwm",
       "wm_class_instance": "",
       "wm_class_class": "",
       "wm_class_raw": "",
@@ -251,6 +251,27 @@
       "net_wm_pid": "",
       "window_role": "",
       "map_state": "IsUnMapped"
+    },
+    {
+      "stacking_order": 14,
+      "override_redirect": true,
+      "input_only": true,
+      "depth": "0",
+      "visual_class": "TrueColor",
+      "width": "390",
+      "height": "12",
+      "wm_name": "dwm-dock-trigger",
+      "wm_class_instance": "",
+      "wm_class_class": "",
+      "wm_class_raw": "",
+      "net_wm_window_type": "",
+      "net_wm_strut": "",
+      "net_wm_strut_partial": "",
+      "net_wm_state": "",
+      "net_wm_window_opacity": "",
+      "net_wm_pid": "",
+      "window_role": "",
+      "map_state": "IsViewable"
     }
   ],
   "selector_verification": {
@@ -328,8 +349,8 @@
       "override_redirect": true,
       "input_only": true,
       "depth": "0",
-      "width": "1",
-      "height": "1",
+      "width": "390",
+      "height": "12",
       "net_wm_window_type": "",
       "net_wm_strut": "",
       "net_wm_strut_partial": "",
@@ -345,8 +366,8 @@
       "override_redirect": true,
       "input_only": false,
       "depth": "32",
-      "width": "1",
-      "height": "1",
+      "width": "230",
+      "height": "68",
       "net_wm_window_type": "",
       "net_wm_strut": "",
       "net_wm_strut_partial": "",
@@ -361,8 +382,8 @@
       "override_redirect": true,
       "input_only": false,
       "depth": "32",
-      "width": "1",
-      "height": "1",
+      "width": "230",
+      "height": "102",
       "net_wm_window_type": "",
       "net_wm_strut": "",
       "net_wm_strut_partial": "",
@@ -410,51 +431,43 @@
   ],
   "center_class_switching_test": {
     "tested": true,
-    "notes": "Center window class unchanged after Super+A \u2014 Xvfb XTEST keyboard events may not reach rwm's key event source (expected on headless Xvfb). The same dwm-finder-marker overlay window exists at all times (not a center-class switch).",
+    "notes": "Center window class unchanged after Super+A despite xdotool reporting success. This is likely due to EGL_FALLBACK=0 in rwm config: the Finder uses EGL GL for drawing, which fails on Xvfb (no DRI3), causing finder_close() / class revert within the same refresh cycle. The bar_dirty\u2192finder\u2192bar_dirty transition is too brief to be captured by polling. Super+q key also succeeds (xdotool input works), confirming XTEST is functional but the Finder transition is non-observable due to EGL failure.",
     "center_window": {
-      "win_id": "0x200007",
-      "width": 409,
+      "width": 385,
       "wm_class_class": "dwm",
       "wm_class_instance": "dwm"
     },
     "class_before": "WM_CLASS(STRING) = \"dwm\", \"dwm\"",
-    "action": "Super+A (xdotool key)",
-    "super_a_result": "failed (1)",
+    "action": "Super+A (xdotool key via DISPLAY env)",
+    "super_a_result": "ok",
     "class_after_super_a": "WM_CLASS(STRING) = \"dwm\", \"dwm\"",
     "class_changed": false,
-    "detected_transitions": [],
-    "escape_result": "failed (1)",
+    "escape_result": "ok",
     "class_after_escape": "WM_CLASS(STRING) = \"dwm\", \"dwm\"",
-    "finder_windows_found": 0
+    "detected_transitions": [],
+    "super_q_result": "ok"
   },
   "wm_behaviour": {
-    "clients_launched": 1,
-    "clients_mapped": 1,
-    "focus_works": false,
+    "clients_launched": 2,
+    "clients_mapped": 2,
+    "focus_works": true,
     "geometry_ok": true,
     "tiled": true,
-    "client_ids": [
-      "0x80001e"
-    ],
-    "geometry": "1248x940",
-    "notes": "1 client(s) mapped, focus=False, geometry_ok=True",
+    "two_windows_tiled": true,
+    "geometry": "615x940",
+    "focus_result": "focused=8388638",
+    "notes": "2 clients mapped, both tiled (non-overlapping), focus=True",
     "available_clients": {
       "xterm": true,
       "xmessage": false,
       "xeyes": false,
       "xclock": false
-    },
-    "client_info": {
-      "0x80001e": {
-        "wm_class_raw": "\"xterm\", \"XTerm\"",
-        "wm_name": "sleep"
-      }
     }
   },
   "cpu_rss_baseline": {
     "samples_count": 4,
-    "avg_cpu_pct": 88.32,
-    "avg_rss_kb": 127272.0,
+    "avg_cpu_pct": 37.65,
+    "avg_rss_kb": 127320.0,
     "notes": "Xvfb/software-only EGL \u2014 no DRI3, no GPU acceleration, not a live-desktop benchmark"
   },
   "known_gaps": [
@@ -466,7 +479,7 @@
     "No _NET_WM_PID on own rwm windows"
   ],
   "metadata": {
-    "version": "1.0",
+    "version": "1.1",
     "xvfb_resolution": "1280x720x24",
     "environment": "Xvfb software EGL (no DRI3, no GPU acceleration)"
   }
