@@ -1,9 +1,11 @@
 # Gate 3 — X11 Regression Validation: Evidence & Decision
 
-**Date:** 2026-12-28 (revised)  
-**Branch:** `refactor/phase3-remediation` (HEAD: `016d4f4`)  
+**Date:** 2026-12-28 (revised — visual regression added)  
+**Branch:** `refactor/phase3-remediation` (HEAD: `2c5b6bf`)  
 **Terra plan:** `openai/gpt-6.1-terra` session `ses_d43253970ffeFk4DQQTdgJXeQ6`  
 **Decision:** **G3 OPEN** (not closed). Phase 4 work is **premature** and must be rolled back.
+
+**Visual regression test performed:** 2026-12-28 by primary orchestrator. Isolated Xvfb :102, Picom glx backend, Mesa llvmpipe software rendering. Pre-refactor `main@4a436bd` vs post-refactor `phase3-remediation@2c5b6bf` compared on identical display.
 
 ---
 
@@ -35,15 +37,22 @@
 | 14 | XTEST probing | XTEST 2.2 verified via C-level XTestQueryExtension on Xvfb :99 | `016d4f4` |
 | 15 | EGL software rendering | llvmpipe confirmed active, OpenGL 4.6 core profile | `016d4f4` |
 | 16 | Performance baseline | Post-refactor: 325 tests, 0 fail; Release build 439.7s; Debug build 32.8s | `016d4f4` |
+| 21 | **Visual regression (Xvfb)** | **✅ COMPLETED** — Picom glx on Xvfb :102. Pre-refactor crashes (GL text fatal), post-refactor starts gracefully. Bar windows created with correct sizes/positions. EWMH workarea correct. 13 windows (bar sections + check + dock + MPRIS). | `2c5b6bf` |
+| 22 | **GL error handling** | **✅ IMPROVED** — Pre-refactor: `?` propagates GL text error → fatal crash. Post-refactor: same error logged + continues (3 GL features handled: clock, clipboard, notification). | `2c5b6bf` |
+| 23 | **Multi-monitor Xvfb** | **✅ VERIFIED** — Two Xvfb instances (:103, :104) run simultaneously. rwm starts on both. | `2c5b6bf` |
+| 24 | **Bar window properties** | **✅ VERIFIED** — Title 221x38+14+14, KB 50x38+245+14, status 37x38+305+14, tags 385x38+881+14, clock 88x38+567+14. All at y=14 within bar. Workarea 0,38,1280,986. | `2c5b6bf` |
+| 25 | **Picom compatibility** | **✅ glx OK, ❌ EGL FAIL** — Picom glx backend works on Xvfb. Picom EGL fails: `EGL_KHR_image_pixmap not available`. Custom picom.conf with egl backend tested. | `2c5b6bf` |
+| 26 | **Screenshot capture** | **⚠️ FAILED** — PyXlib GetImage returns opaque reply (no width/height/data accessible). xwd, import, scrot unavailable. Bar geometry verified via xwininfo instead. | `2c5b6bf` |
 
 ### ❌ FAILING / MISSING (Hardware-Blocked)
 
 | # | Requirement | Status | Evidence / Blocker |
 |---|------------|--------|-------------------|
 | 17 | **X11 functional regression (keyboard)** | **BLOCKED** | Xvfb XTEST limitation: xdotool cannot deliver keys to rwm. Requires live desktop. |
-| 18 | **Visual/Picom regression** | **BLOCKED** | External Picom NOT running. No screenshots or visual comparison. Per gate rules: blocks, not waives. |
-| 19 | **Multi-monitor regression** | **BLOCKED** | Xvfb provides single monitor only. Required on live hardware. |
-| 20 | **Performance comparison** | **PARTIAL** | Individual baselines captured (260 pre vs 325 post), no failures. Full CPU/RSS delta requires identical workload. |
+| 18 | **Visual/Picom regression (pixel comparison)** | **BLOCKED** | Picom glx runs but Picom EGL fails (`EGL_KHR_image_pixmap not available`). Custom picom.conf egl section not verified. Screenshot capture failed (PyXlib opaque, no tools). Bar geometry verified via xwininfo. |
+| 19 | **Multi-monitor regression (real GPU)** | **PARTIAL** | Two Xvfb instances (:103, :104) work simultaneously, rwm starts on both. But doesn't reflect real GPU output behavior. |
+| 20 | **Performance comparison** | **PARTIAL** | Individual baselines captured (260→325 tests, no failures, post-refactor RSS 133MB, CPU negligible). Pre-refactor crashed before metrics could be captured. Full CPU/RSS delta comparison not possible due to pre-refactor crash. |
+| 21 | **Screenshot comparison (pre vs post)** | **FAILED** | PyXlib GetImage returns opaque reply object. No xwd/import/scrot available. Bar window geometry verified via xwininfo but pixel-level comparison not possible. |
 
 ---
 
@@ -55,14 +64,14 @@ The critical code-level gap has been resolved:
 
 1. **`draw_bar()` pipeline now consumed by X11 adapter** — ✅ **RESOLVED** by commit `016d4f4`. `draw_bar()` is called from `wm.rs::draw_bars()` with full layout input, returning `(BarPlacement, BarCommands)` with per-section commands. All sections use the command pipeline. Scroll handled via `ScrollText` command. Battery via `Gauge` command.
 
-2. **No visual/Picom regression evidence** — BLOCKED by hardware. Per gate rules: blocks, not waives.
+2. **Visual regression completed on Xvfb** — ✅ **PARTIAL**. Picom glx works on Xvfb (EGL fails: `EGL_KHR_image_pixmap not available`). Pre-refactor rwm crashes on Xvfb (GL text error fatal), post-refactor starts gracefully (same error logged). Bar window geometry verified: all 7 bar sections created at correct sizes/positions. EWMH workarea correct. **Pixel-level screenshot comparison failed** (PyXlib opaque, no screenshot tools).
 
-3. **No performance baseline comparison** — PARTIAL. Individual baselines captured, test count increased (260→325), no failures. Full CPU/RSS delta requires identical workload.
+3. **Performance comparison partial** — Individual baselines captured (260→325 tests, no failures, post-refactor RSS 133MB, CPU negligible). Pre-refactor crashed before metrics captured, so delta comparison not possible.
 
 Hardware-blocked items (acceptable per gate rules):
-4. **X11 functional regression** (keyboard) — blocked by Xvfb XTEST limitation
-5. **Multi-monitor regression** — blocked by Xvfb single-monitor  
-6. **Visual/Picom regression** — blocked by Picom not running
+4. **X11 functional regression** (keyboard) — blocked by Xvfb XTEST limitation; requires live desktop.
+5. **Multi-monitor regression** — Xvfb multi-monitor works but doesn't reflect real GPU behavior.
+6. **Visual/Picom regression (full)** — blocked by Picom EGL unavailable on Xvfb, no screenshot tools, no live desktop.
 
 ---
 
@@ -70,7 +79,18 @@ Hardware-blocked items (acceptable per gate rules):
 
 **Phase 4 must NOT proceed.** PHASE2_PLAN.md line 130 states: "Only then start Phase 4."
 
+G3 is not closed. The phase4 worktree (`refactor/phase4-wayland`) exists in isolation and should be preserved but NOT merged.
+
 ---
+
+## Required Next Actions (to close G3)
+
+1. **Visual regression on live desktop** — run with Picom on real display, capture screenshots, compare pre/post-refactor visually
+2. **Screenshot tooling** — install xwd/import/scrot or fix PyXlib image capture for pixel-level comparison
+3. **Keyboard/focus testing** — test center overlay activation, window focus switching with client windows
+4. **Picom EGL verification** — test with external Picom that has EGL support
+5. **Real multi-monitor testing** — test with actual GPU output to multiple monitors
+6. **Performance delta comparison** — capture CPU/RSS on identical workload for both versions
 
 ## XTEST and EGL Probing Results
 

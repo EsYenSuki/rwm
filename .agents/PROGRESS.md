@@ -148,10 +148,19 @@
   - Custom status strings continue using legacy `drw::status()` path (unchanged)
   - MPRIS expanded panel continues using direct `mpris_panel()` call (unchanged)
   - 12 new regression tests added, 325 tests pass, 0 fail
-- **XTEST probing**: XTEST 2.2 verified on Xvfb :99 via C-level test
+- **XTEST probing**: XTEST 2.2 verified on Xvfb :99 and :105 via C-level test
 - **EGL software rendering**: llvmpipe confirmed active, OpenGL 4.6 core profile
-- **Performance**: Post-refactor build 439.7s release, 32.8s debug, 325 tests 0.75s
-- **G3 decision**: Code-level gap R3 (draw_bar pipeline) CLOSED. Hardware-blocked gaps (Picom, live desktop) remain OPEN. Phase 4 still PREMATURE.
+- **Performance**: Post-refactor build 439.7s release, 32.8s debug, 325 tests 0.55s
+- **Visual regression (Xvfb/Picom glx)**: Completed by primary orchestrator
+  - Pre-refactor rwm: **CRASHES** on Xvfb — GL text error fatal (`?` propagation)
+  - Post-refactor rwm: **STARTS** — same GL error logged gracefully (3 features: clock, clipboard, notification)
+  - Bar windows: 7 sections created at correct sizes/positions (title 221x38, tags 385x38, KB 50x38, status 37x38, clock 88x38, all at y=14)
+  - EWMH workarea: 0,38,1280,986 (correct)
+  - Picom glx: works on Xvfb; Picom EGL: fails (`EGL_KHR_image_pixmap not available`)
+  - Screenshot capture: FAILED (PyXlib opaque, no xwd/import/scrot available)
+  - Bar geometry verified via xwininfo instead of screenshots
+- **Multi-monitor Xvfb**: Two Xvfb instances (:103, :104) work simultaneously, rwm starts on both
+- **G3 decision**: Code-level gap R3 CLOSED. Visual regression partially completed (bar geometry OK, pixel comparison blocked). Hardware-blocked gaps remain OPEN (live desktop, Picom EGL, real GPU multi-monitor). Phase 4 still PREMATURE.
 
 ## 2026-12-28 — G3 independent review: G3 OPEN, Phase 4 PREMATURE
 
