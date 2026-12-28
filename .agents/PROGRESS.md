@@ -35,7 +35,6 @@
 - Independent non-OpenAI review W15 (`ses_d432344a3ffeUUvSutD4Y5EYhK`, read-only) returned approve-with-changes; all 5 must-fix items integrated into `PHASE2_PLAN.md`/`CONTRACTS.md` plus per-output damage test, unverified-Picom-items gate rule, and corrected transition curve `(0.5,0.0,0.5,1.0)`. Recorded in `workers/W15-plan-review.md`.
 - Next: commit Phase 2 plan + memory, then start Phase 3 on dedicated implementation worktrees (Phase 3.0 baseline/fixtures first).
 
-<<<<<<< HEAD
 ## 2026-12-28 — Phase 3 worktree recovery and defect fixes
 
 - Three Phase 3 worktrees verified:
@@ -45,7 +44,7 @@
 - W17 report saved to `.agents/workers/W17-core-extraction.md`.
 - All worktrees build in dev mode; release build in progress for core.
 - No merges, no changes to `main` branch, no OpenAI calls.
-=======
+
 ## 2026-12-28 — Phase 3 start (`refactor/phase3-x11`)
 
 - Phase 2 plan committed on `refactor/phase2-planning` at `356d1e5`; created worktree `/home/hi/Projects/rwm-phase3` on branch `refactor/phase3-x11`; moved orchestrator session there; `main` untouched.
@@ -63,7 +62,6 @@
   - `drw.rs`/`ui/bar.rs`: tags and keyboard-layout sections emitted as ordered shared commands and executed by X11 adapter (`676f7fa`); title and clock visualizer chrome shared, preserving client-icon XRender cache/fallback-to-launchers and window identities (`f2cdcea`).
 - Validation: debug build clean; isolated Xvfb `:95` full suite **286 passed, 0 failed, 1 ignored** after shared UI changes; no test skips.
 - W16 fixture follow-up and W17 core extraction still in progress on their own worktrees; W16 commit not yet integrated.
->>>>>>> x11_merge
 
 ## 2026-12-28 — Phase 3 integration (current session)
 
