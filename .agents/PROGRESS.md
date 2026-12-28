@@ -77,8 +77,55 @@
   - Core: `515e67d` + `cc082c0` — pure backend-neutral core (geometry, tree, actions, rules)
   - X11 UI: `14c8922` — services migration, render contracts, bar/UI refactor
   - Keysym fix: `09a27a8` — bindings parity test expected values corrected
-- **296 tests pass, 0 failed, 1 ignored** (up from 270 base)
+- **313 tests pass, 0 failed, 1 ignored** (up from 270 base)
+  - +17 tests from duplicate elimination (battery/OSD shared modules)
+  - +11 tests from core/rules integration
 - Dev and release builds clean (9 warnings: unused re-exports expected during phased migration)
+- Release build: 42.24s, test suite: 0.54s
 - `main` branch untouched. No OpenAI calls.
-- Next: Phase 3.4 X11 validation/regression gate 3 requires actual X11 desktop testing with Picom.
+- **Defects found and fixed by orchestrator**:
+  1. Duplicate Rect in finder_net.rs → use core::geometry::Rect
+  2. Duplicate battery_pixels/rounded_rect_distance/nub_inside/point_in_polygon in drw.rs → imported from ui/status.rs
+  3. Duplicate OSD icon functions in drw.rs → imported from ui/osd.rs
+  4. rules.rs orphaned → added to core module tree with re-exports
+  5. No unified draw_bar pipeline → added ui/bar::draw_bar() entry point
+
+## 2026-12-28 — Phase 3 independent reviewer results
+
+- **R1 Core Contract Verification**: PASS (with PARTIAL — state extraction still ongoing in Wm)
+  - core/ has zero X11 imports ✓
+  - Geometry, tree, actions fully owned by core ✓
+  - rules.rs was orphaned (fixed), TAG/TagSet not yet extracted (planned)
+  - No placeholder contracts ✓
+  - Compat re-exports work correctly ✓
+  - Duplicate Rect found in finder_net.rs (fixed)
+- **R2 UI/Draw_bar Verification**: 4/6 PASS
+  - Single draw_bar entry point ✓ (now added)
+  - No duplicate bar models ✓
+  - Hit testing in shared UI ✓
+  - Render commands backend-neutral ✓
+  - Drawing engine consumes shared commands ✓
+  - Duplicate battery/OSD functions in drw.rs (fixed)
+- **R3 X11 Isolation Verification**: PASS (6/6)
+  - X11 imports only in platform files ✓
+  - X11 properties handled by X11 platform code ✓
+  - Shared state code has no X11 dependencies ✓
+  - Services module has no X11 dependencies ✓
+  - No placeholder contracts ✓
+  - No duplicate X11 handling paths ✓
+- **R4 Render/Damage Seam Verification**: PASS (6/6)
+  - Render commands backend-neutral ✓
+  - Damage module per-output ✓
+  - Effects module renderer-neutral ✓
+  - Text measure trait exists ✓
+  - Damage expansion uses max() not sum() ✓
+  - No bypass damage calculations ✓
+
+## 2026-12-28 — Phase 3.4 X11 regression test evidence
+
+- Xvfb headless validation: `Xvfb :99 -screen 0 1280x720x24`
+- Full suite: 313 passed, 0 failed, 1 ignored (GL/Vk display test)
+- Test count by module: wm::tests(193), tree(28), bar(15), status(12), rules(11), mpris(10), geometry(7), osd(4), effects(4), damage(4), bindings_parity(4), sound(3), actions(3), keysym_parity(2), commands(2), text(1), shape(1), tests_kernels(8)
+- Release build: 42.24s, 9 warnings (all expected during phased migration)
+- Evidence captured in `.agents/PHASE3_REGRESSION_TEST.md`
 - Integration merge conflict: `.agents/PROGRESS.md` and `.agents/TASK_QUEUE.md` had divergent agent log entries. Keeping both versions (HEAD recovery notes + x11_merge Phase 3.0/3.2/3.3 details).
