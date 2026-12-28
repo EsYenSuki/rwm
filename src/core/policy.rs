@@ -185,6 +185,72 @@ pub fn should_keep_selection(
     }
 }
 
+// ── Selection fallback policy ──────────────────────────────────────────────
+
+/// Client state needed by selection/fullscreen policy functions.
+/// Policy does not depend on wm.rs's `Client` type directly.
+/// Callers in wm.rs extract these fields and pass them to policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientState {
+    /// The X11 window ID.
+    pub win: u64,
+    /// Monitor index.
+    pub mon: usize,
+    /// Whether this is a PiP wallpaper (must not be selected).
+    pub pip_wallpaper: bool,
+    /// Whether this client is fullscreen.
+    pub fullscreen: bool,
+}
+
+/// Whether the current selection on a monitor should be kept.
+/// Returns true when `current` is the window ID of a client that is:
+/// - on the correct monitor (`mi`),
+/// - not a PiP wallpaper,
+/// - and visible (tags match, not hidden).
+///
+/// The closure receives the client's index into the `clients` slice and
+/// the `ClientState`, so the caller can do indexed lookups (e.g., into
+/// a parallel visibility vector).
+///
+/// **parity test:** returns the same value as `ensure_sel()`'s `keep`
+/// variable in `wm.rs` for identical inputs.
+pub fn should_keep_current_selection(
+    current: Option<u64>,
+    clients: &[ClientState],
+    mi: usize,
+    visible_fn: impl Fn(usize, &ClientState) -> bool,
+) -> bool {
+    current.is_some_and(|w| {
+        clients.iter().enumerate().any(|(idx, s)| {
+            s.win == w && s.mon == mi && !s.pip_wallpaper && visible_fn(idx, s)
+        })
+    })
+}
+
+// ── Fullscreen filtering policy ────────────────────────────────────────────
+
+/// Fullscreen windows on a monitor: list of (index, window_id) for
+/// clients that are fullscreen and visible on the given monitor.
+///
+/// `visible_fn` is the result of calling `policy::is_visible` on each client.
+/// The caller iterates the client list and passes each client's visibility
+/// result via the `visible_fn`.
+///
+/// **parity test:** returns the same list as `fullscreen_windows()`
+/// in `wm.rs` for identical inputs.
+pub fn fullscreen_windows_on_monitor(
+    clients: &[ClientState],
+    mi: usize,
+    visible_fn: impl Fn(usize, &ClientState) -> bool,
+) -> Vec<(usize, u64)> {
+    clients
+        .iter()
+        .enumerate()
+        .filter(|(idx, s)| s.fullscreen && s.mon == mi && visible_fn(*idx, s))
+        .map(|(idx, s)| (idx, s.win))
+        .collect()
+}
+
 // ── WinType ────────────────────────────────────────────────────────────────
 
 /// EWMH window type.  Copied from `wm.rs` as an opaque enumeration so that
@@ -459,5 +525,113 @@ mod tests {
             9,
             "ALWAYS_FLOAT_TYPES must have exactly 9 entries"
         );
+    }
+
+    // ── should_keep_current_selection parity tests ─────────────────────────
+
+    #[test]
+    fn keep_current_selection_all_conditions_met() {
+        let clients = vec![
+            ClientState { win: 1, mon: 0, pip_wallpaper: false, fullscreen: false },
+            ClientState { win: 2, mon: 0, pip_wallpaper: false, fullscreen: false },
+        ];
+        // visible_fn returns true for both clients at their indices
+        assert!(should_keep_current_selection(Some(1), &clients, 0, |_idx, _s| true));
+    }
+
+    #[test]
+    fn keep_current_selection_wrong_monitor_blocks() {
+        let clients = vec![
+            ClientState { win: 1, mon: 1, pip_wallpaper: false, fullscreen: false },
+        ];
+        // Client is on mon 1, but we check mon 0
+        assert!(!should_keep_current_selection(Some(1), &clients, 0, |_idx, _s| true));
+        // Client is on mon 1, we check mon 1 — should keep
+        assert!(should_keep_current_selection(Some(1), &clients, 1, |_idx, _s| true));
+    }
+
+    #[test]
+    fn keep_current_selection_hidden_blocks() {
+        let clients = vec![
+            ClientState { win: 1, mon: 0, pip_wallpaper: false, fullscreen: false },
+        ];
+        assert!(should_keep_current_selection(Some(1), &clients, 0, |_idx, _s| true));
+        assert!(!should_keep_current_selection(Some(1), &clients, 0, |_idx, _s| false));
+    }
+
+    #[test]
+    fn keep_current_selection_none_current_returns_false() {
+        let clients = vec![
+            ClientState { win: 1, mon: 0, pip_wallpaper: false, fullscreen: false },
+        ];
+        assert!(!should_keep_current_selection(None, &clients, 0, |_idx, _s| true));
+    }
+
+    #[test]
+    fn keep_current_selection_finds_client_in_stack() {
+        let clients = vec![
+            ClientState { win: 1, mon: 0, pip_wallpaper: true, fullscreen: false }, // pip
+            ClientState { win: 2, mon: 0, pip_wallpaper: false, fullscreen: false }, // first real
+            ClientState { win: 3, mon: 0, pip_wallpaper: false, fullscreen: false }, // second
+        ];
+        // Selection on pip is lost (pip blocks internally)
+        assert!(!should_keep_current_selection(Some(1), &clients, 0, |_idx, _s| true));
+        // Selection on win 2 is kept
+        assert!(should_keep_current_selection(Some(2), &clients, 0, |_idx, _s| true));
+        // Selection on win 3 is kept
+        assert!(should_keep_current_selection(Some(3), &clients, 0, |_idx, _s| true));
+        // Selection on non-existent win 99 is not kept
+        assert!(!should_keep_current_selection(Some(99), &clients, 0, |_idx, _s| true));
+    }
+
+    // ── fullscreen_windows_on_monitor parity tests ─────────────────────────
+
+    #[test]
+    fn fullscreen_windows_returns_only_visible_fullscreen() {
+        let clients = vec![
+            ClientState { win: 1, mon: 0, pip_wallpaper: false, fullscreen: true },
+            ClientState { win: 2, mon: 0, pip_wallpaper: false, fullscreen: true },
+            ClientState { win: 3, mon: 0, pip_wallpaper: false, fullscreen: false },
+            ClientState { win: 4, mon: 1, pip_wallpaper: false, fullscreen: true }, // different monitor
+        ];
+        // All on mon 0 visible except win 3 (not fullscreen)
+        let result = fullscreen_windows_on_monitor(&clients, 0, |_idx, s| {
+            s.win != 1 // simulate win 1 is hidden
+        });
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0, 1); // index 1 = win 2
+        assert_eq!(result[0].1, 2);
+
+        // All fullscreen on mon 0 visible
+        let result2 = fullscreen_windows_on_monitor(&clients, 0, |_idx, _s| true);
+        assert_eq!(result2.len(), 2);
+        assert_eq!(result2[0].0, 0); assert_eq!(result2[0].1, 1);
+        assert_eq!(result2[1].1, 2);
+    }
+
+    #[test]
+    fn fullscreen_windows_on_monitor_empty_when_none_fullscreen() {
+        let clients = vec![
+            ClientState { win: 1, mon: 0, pip_wallpaper: false, fullscreen: false },
+            ClientState { win: 2, mon: 0, pip_wallpaper: false, fullscreen: false },
+        ];
+        let result = fullscreen_windows_on_monitor(&clients, 0, |_idx, _s| true);
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn fullscreen_windows_on_monitor_cross_monitor() {
+        let clients = vec![
+            ClientState { win: 1, mon: 0, pip_wallpaper: false, fullscreen: true },
+            ClientState { win: 2, mon: 1, pip_wallpaper: false, fullscreen: true },
+            ClientState { win: 3, mon: 1, pip_wallpaper: false, fullscreen: true },
+        ];
+        let result0 = fullscreen_windows_on_monitor(&clients, 0, |_idx, _s| true);
+        assert_eq!(result0.len(), 1);
+        assert_eq!(result0[0].1, 1);
+        let result1 = fullscreen_windows_on_monitor(&clients, 1, |_idx, _s| true);
+        assert_eq!(result1.len(), 2);
+        assert_eq!(result1[0].1, 2);
+        assert_eq!(result1[1].1, 3);
     }
 }

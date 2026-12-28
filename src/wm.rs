@@ -503,7 +503,8 @@ use crate::core::policy::{
     map_allowed as policy_map_allowed,
     requests_fullscreen_size as policy_requests_fullscreen_size,
     should_apply_float_policy as policy_should_apply_float_policy,
-    should_keep_selection, wants_floating_policy,
+    should_keep_current_selection,
+    fullscreen_windows_on_monitor, wants_floating_policy,
 };
 
 /// Menus, context popups and tooltips. These are the windows a tray app maps
@@ -516,31 +517,20 @@ fn is_popup_win_type(t: WinType) -> bool {
     )
 }
 
-/// ICCCM `WM_NORMAL_HINTS` with min == max on both axes leave the WM no legal
-/// resize: tiling such a window would only fight its hints. Zero means "not
-/// specified", so it is not a fixed size. This is deliberately app-agnostic:
-/// any client publishing the same hints gets the same treatment.
-fn has_fixed_size(hints: &SizeHints) -> bool {
-    config::FLOAT_FIXED_SIZE
-        && hints.min_w > 0
-        && hints.min_h > 0
-        && hints.max_w == hints.min_w
-        && hints.max_h == hints.min_h
-}
 
 /// True when the hints request a window that covers most of the work area,
 /// like a fullscreen window that forgot to set `_NET_WM_STATE_FULLSCREEN`.
 /// Such windows are tiled instead of floating so they do not cover the bar
 /// and the whole monitor.
 fn requests_fullscreen_size(hints: &SizeHints, work_w: i32, work_h: i32) -> bool {
-    let rw = hints.requested_size.map(|(w, _)| w).unwrap_or(0);
-    let rh = hints.requested_size.map(|(_, h)| h).unwrap_or(0);
-    let w = rw.max(hints.min_w);
-    let h = rh.max(hints.min_h);
-    w > 0
-        && h > 0
-        && w as f64 >= work_w as f64 * 0.9
-        && h as f64 >= work_h as f64 * 0.9
+    policy_requests_fullscreen_size(
+        hints.requested_size.map(|(w, _)| w),
+        hints.requested_size.map(|(_, h)| h),
+        hints.min_w,
+        hints.min_h,
+        work_w,
+        work_h,
+    )
 }
 
 /// Floating policy shared by map time and later property updates. EWMH
@@ -567,7 +557,7 @@ fn wants_floating(
 /// a resize, and re-running the policy on that notification would immediately
 /// undo the user's choice. Without a manual choice, only apply a real change.
 fn should_apply_float_policy(user_choice: Option<bool>, policy: bool, current: bool) -> bool {
-    user_choice.is_none() && policy != current
+    policy_should_apply_float_policy(user_choice, policy, current)
 }
 
 /// The map state we last told X to put a client in. `pending_unmaps` counts
@@ -2293,12 +2283,24 @@ impl Wm {
     /// every one of them mapped and covers the monitor with each, so a new
     /// fullscreen window sits above an older one instead of unmapping it.
     fn fullscreen_windows(&self, mi: usize) -> Vec<(usize, Window)> {
-        self.clients
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.fullscreen && c.mon == mi && self.is_visible(c))
-            .map(|(idx, c)| (idx, c.win))
-            .collect()
+        // Build a parallel ClientState slice with pre-computed visibility
+        let client_count = self.clients.len();
+        let mut states = Vec::with_capacity(client_count);
+        let mut visibilities = Vec::with_capacity(client_count);
+        for c in &self.clients {
+            states.push(crate::core::policy::ClientState {
+                win: c.win as u64,
+                mon: c.mon,
+                pip_wallpaper: c.pip_wallpaper,
+                fullscreen: c.fullscreen,
+            });
+            visibilities.push(policy_is_visible(c.sticky, c.tags, self.tags_of(c.mon), c.hidden));
+        }
+        let results: Vec<(usize, u64)> = fullscreen_windows_on_monitor(&states, mi, |idx, _s| {
+            visibilities[idx]
+        });
+        // Map back to (index, Window) using the index from policy result
+        results.into_iter().map(|(idx, _)| (idx, self.clients[idx].win)).collect()
     }
 
     /// Whether `win` may be mapped while `fs_owner` owns its monitor. Every
@@ -2312,9 +2314,7 @@ impl Wm {
         _fs_hidden: bool,
         fs_owner: Option<Window>,
     ) -> bool {
-        fs_owner.is_none_or(|owner| {
-            owner == win || fullscreen
-        })
+        policy_map_allowed(fullscreen, fs_owner.map(|o| o as u64), win as u64)
     }
 
     fn is_managed(&self, win: Window) -> bool {
@@ -4560,13 +4560,23 @@ impl Wm {
 
     /// Picks the first visible client on `mi` when the selection is hidden.
     fn ensure_sel(&mut self, mi: usize) {
-        let keep = self.monitors[mi].sel.is_some_and(|w| {
-            self.clients
-                .iter()
-                .any(|c| {
-                    c.win == w && c.mon == mi && !c.pip_wallpaper && self.is_visible(c)
-                })
-        });
+        let current = self.monitors[mi].sel.map(|w| w as u64);
+        // Build ClientState slice with pre-computed visibility
+        let client_count = self.clients.len();
+        let mut states = Vec::with_capacity(client_count);
+        let mut visibilities = Vec::with_capacity(client_count);
+        for c in &self.clients {
+            states.push(crate::core::policy::ClientState {
+                win: c.win as u64,
+                mon: c.mon,
+                pip_wallpaper: c.pip_wallpaper,
+                fullscreen: c.fullscreen,
+            });
+            visibilities.push(policy_is_visible(c.sticky, c.tags, self.tags_of(c.mon), c.hidden));
+        }
+        let keep = should_keep_current_selection(
+            current, &states, mi, |idx, _s| visibilities[idx]
+        );
         if !keep {
             self.monitors[mi].sel = self.stack_order(mi).first().copied();
         }
@@ -14017,18 +14027,11 @@ mod tests {
             max_h: 350,
             ..Default::default()
         };
-        assert!(has_fixed_size(&fixed));
-        assert!(!has_fixed_size(&SizeHints {
-            max_w: 0,
-            max_h: 0,
-            ..fixed
-        }));
-        assert!(!has_fixed_size(&SizeHints {
-            max_w: 600,
-            ..fixed
-        }));
+        assert!(policy_has_fixed_size(fixed.min_w, fixed.min_h, fixed.max_w, fixed.max_h));
+        assert!(!policy_has_fixed_size(0, 350, 0, 350));
+        assert!(!policy_has_fixed_size(300, 350, 600, 350));
         // Zero means "unspecified" in ICCCM, not a fixed size.
-        assert!(!has_fixed_size(&SizeHints::default()));
+        assert!(!policy_has_fixed_size(0, 0, 0, 0));
     }
 
     #[test]
