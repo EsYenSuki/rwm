@@ -68,11 +68,30 @@ fn monitor_rects(conn: &RustConnection, root: Window, screen: Rect) -> Result<Ve
     let mut rects: Vec<Rect> = reply
         .monitors
         .iter()
-        .map(|m| Rect {
-            x: m.x as i32,
-            y: m.y as i32,
-            w: m.width as u32,
-            h: m.height as u32,
+        .map(|m| {
+            // Clamp RandR monitor rect to the actual screen geometry.
+            // Xvfb RandR may report a larger mode (e.g. 1280x1024) than
+            // the X server's configured screen (e.g. 1280x720).  Without
+            // this clamp the workarea overflows the visible area.
+            let sx = screen.x;
+            let sy = screen.y;
+            let sw = screen.w as i32;
+            let sh = screen.h as i32;
+            let mx = m.x as i32;
+            let my = m.y as i32;
+            let mw = m.width as i32;
+            let mh = m.height as i32;
+            // Intersection: max(start), min(end)
+            let rx = mx.max(sx);
+            let ry = my.max(sy);
+            let re = (mx + mw).min(sx + sw);
+            let be = (my + mh).min(sy + sh);
+            Rect {
+                x: rx,
+                y: ry,
+                w: (re - rx).max(0) as u32,
+                h: (be - ry).max(0) as u32,
+            }
         })
         .collect();
     if rects.is_empty() {

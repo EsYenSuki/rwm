@@ -4412,11 +4412,27 @@ impl Wm {
         let mut rects: Vec<Rect> = reply
             .monitors
             .iter()
-            .map(|m| Rect {
-                x: m.x as i32,
-                y: m.y as i32,
-                w: m.width as u32,
-                h: m.height as u32,
+            .map(|m| {
+                // Clamp RandR monitor rect to actual screen geometry
+                // (same fix as monitor_rects() in main.rs)
+                let sx = screen.x as i32;
+                let sy = screen.y as i32;
+                let sw = screen.w as i32;
+                let sh = screen.h as i32;
+                let mx = m.x as i32;
+                let my = m.y as i32;
+                let mw = m.width as i32;
+                let mh = m.height as i32;
+                let rx = mx.max(sx);
+                let ry = my.max(sy);
+                let re = (mx + mw).min(sx + sw);
+                let be = (my + mh).min(sy + sh);
+                Rect {
+                    x: rx,
+                    y: ry,
+                    w: (re - rx).max(0) as u32,
+                    h: (be - ry).max(0) as u32,
+                }
             })
             .collect();
         if rects.is_empty() {
