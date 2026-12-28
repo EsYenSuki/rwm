@@ -2569,12 +2569,14 @@ impl Drop for GlFont {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use super::*;
 
-    // All tests share the global `gl` loader and a single X display.
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    // All GPU/display tests share global state across modules; use the
+    // process-wide test lock so Vulkan tests cannot flip gl_api dispatch
+    // underneath EGL tests.
+    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::gl_api::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn font_hinting_uses_xft_properties() {
@@ -2663,7 +2665,7 @@ mod tests {
     /// readback target.
     #[test]
     fn fallback_can_be_disabled() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_lock();
         unsafe {
             let dpy = xlib::XOpenDisplay(ptr::null());
             if dpy.is_null() {
@@ -2688,7 +2690,7 @@ mod tests {
     /// Exercises the real EGL path when a display and an ARGB32 visual exist.
     #[test]
     fn creates_binds_and_resizes_egl_surface() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_lock();
         unsafe {
             let Some((dpy, mut gl)) = open_surface(300, 40) else {
                 return;
@@ -2711,7 +2713,7 @@ mod tests {
     /// composites ARGB32 pixels from the surface picture.
     #[test]
     fn egl_surface_is_visible_to_xrender() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_lock();
         unsafe {
             let Some((dpy, mut gl)) = open_surface(64, 64) else {
                 return;
@@ -2762,7 +2764,7 @@ mod tests {
     /// the same compatibility context used by the finder.
     #[test]
     fn glfont_measures_and_draws_text() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_lock();
         unsafe {
             let Some((dpy, gl)) = open_surface(320, 40) else {
                 return;
@@ -2822,7 +2824,7 @@ mod tests {
     /// and reads back a visible pixel from the default EGL pixmap framebuffer.
     #[test]
     fn bloom_compiles_blurs_and_composites() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_lock();
         unsafe {
             let Some((dpy, gl)) = open_surface(300, 40) else {
                 return;

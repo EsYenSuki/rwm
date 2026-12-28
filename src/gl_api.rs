@@ -22,6 +22,12 @@ use gl::types::{GLboolean, GLchar, GLdouble, GLenum, GLfloat, GLint, GLsizei, GL
 
 static VULKAN_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Tests in `gl`, `vk`, and `vk_render` mutate process-global display/GPU
+/// state (`VULKAN_ACTIVE`, the Vulkan renderer singleton, and the GL loader).
+/// They must serialize across modules, not just within each module.
+#[cfg(test)]
+pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub(crate) fn set_vulkan_active(active: bool) {
     VULKAN_ACTIVE.store(active, Ordering::SeqCst);
 }
