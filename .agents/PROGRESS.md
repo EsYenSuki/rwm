@@ -41,3 +41,14 @@
 - Phase 3.0 test race fixed in commit `c400e41`: shared `GPU_TEST_LOCK` across `gl`/`vk`/`vk_render` tests and RAII Vulkan-active guard; full suite now 260 passed/1 ignored both under isolated Xvfb and real `DISPLAY=:0`; debug and release offline builds pass.
 - Created separate worktrees/branches for parallel Phase 3 tasks: W16 fixtures/evidence `/home/hi/Projects/rwm-p3-fixtures` (`refactor/phase3-fixtures`, session `ses_d431f2a1bffewy4h61LVUAEny6`); W17 pure core extraction `/home/hi/Projects/rwm-p3-core` (`refactor/phase3-core`, session `ses_d431f2a18ffeujsn134sfRLoH4`).
 - Next: await W16/W17, independently review/merge, then continue Phase 3.2/3.3 state/service/UI/renderer seam and validation.
+
+## 2026-12-28 — Phase 3.2/3.3 shared seams (orchestrator)
+
+- Services moved under `src/services/**` with compatibility re-exports at legacy paths (`c46a697`): audio/MPRIS/status/bridge modules are display-neutral; no X11 references in `src/services`; status has local color helper to avoid legacy bar dependency.
+- Added shared renderer-neutral contracts `src/render/**` (`commands`, `text`, `damage`, `effects`) and shared bar model/layout `src/ui/bar.rs` (`1158bf4`): `Rect`/`ResourceId`/`Color` straight-alpha conventions, ordered `Command` enum, `TextMeasure` trait with `Metrics` implementation, pure `bar_widths`/`tags_width`/`centered_bar_x`/`clock_bar_rect`/`place_bar`, and effect/damage descriptions verified against Picom source.
+- Corrected damage expansion seam to Picom's verified `max(blur_expand, ceil(strength*3.6), noise_radius)` semantics (`3417b65`, `dbb476f`); recorded in `CONTRACTS.md`/`PICOM_COMPATIBILITY.md`; no X11 rendering change.
+- Rewired X11 adapters incrementally through shared commands:
+  - `wm.rs`: bar section placement via shared `place_bar` (`2292a37`); tag and MPRIS transport hit regions via shared `ui::bar` helpers (`e6218e3`).
+  - `drw.rs`/`ui/bar.rs`: tags and keyboard-layout sections emitted as ordered shared commands and executed by X11 adapter (`676f7fa`); title and clock visualizer chrome shared, preserving client-icon XRender cache/fallback-to-launchers and window identities (`f2cdcea`).
+- Validation: debug build clean; isolated Xvfb `:95` full suite **286 passed, 0 failed, 1 ignored** after shared UI changes; no test skips.
+- W16 fixture follow-up and W17 core extraction still in progress on their own worktrees; W16 commit not yet integrated.

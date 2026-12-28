@@ -36,8 +36,8 @@ Status legend: pending | in_progress | done | blocked
 | T18 | Single Terra Phase 2 planning invocation (`openai/gpt-6.1-terra`) | orchestrator | `ses_d43253970ffeFk4DQQTdgJXeQ6` | done once; architect session ended |
 | T19 | Persist Phase 2 plan in `.agents/` (`PHASE2_PLAN.md`, `CONTRACTS.md`) | orchestrator | n/a | done |
 | T20 | Independent non-OpenAI review of Phase 2 plan (W15) + integrate findings + commit | W15 `ses_d432344a3ffeUUvSutD4Y5EYhK` / orchestrator | done: approve-with-changes; must-fixes integrated | done (pending commit) |
-| T21 | Phase 3.0 baseline/safety + contracts + pure extraction | orchestrator/W16/W17 | `refactor/phase3-x11` / W16 `ses_d431f2a1bffewy4h61LVUAEny6` / W17 `ses_d431f2a18ffeujsn134sfRLoH4` | in_progress: test race fixed, builds/suite pass; fixtures (W16) and pure core (W17) running |
-| T22 | Phase 3.2–3.4 X11 state/UI/renderer refactor + validation/regression gate 3 | Phase 3 workers/orchestrator | pending | pending |
+| T21 | Phase 3.0 baseline/safety + contracts + pure extraction | orchestrator/W16/W17 | `refactor/phase3-x11` / W16 `ses_d431f2a1bffewy4h61LVUAEny6` / W17 `ses_d431f2a18ffeujsn134sfRLoH4` | in_progress: test race fixed, builds/suite pass; W16 fixture fixes and W17 pure core running on separate worktrees |
+| T22 | Phase 3.2–3.4 X11 state/UI/renderer refactor + validation/regression gate 3 | Phase 3 workers/orchestrator | `refactor/phase3-x11` | in_progress: services extracted; shared render/text/damage/effects contracts, bar layout/hit regions, shared tag/kb/title/clock command adapters with 286 passing tests; fixtures/Picom/performance validation and gate review pending |
 | T23 | Phase 4 nested/native Wayland + DRM/planes/cursors/sync/XWayland + gate 4 | Phase 4 workers/orchestrator | pending | blocked by gate 3 |
 | T24 | Phase 5 enabled Picom effects compatibility + gate 5 | Phase 5 workers/orchestrator | pending | blocked by gate 4 |
 | T25 | Phase 6 optimization/comparative validation + gate 6 | Phase 6 workers/orchestrator | pending | blocked by gate 5 |

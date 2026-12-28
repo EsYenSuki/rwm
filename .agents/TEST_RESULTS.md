@@ -30,6 +30,16 @@
   - `DISPLAY=:0 cargo test --offline --quiet` (non-destructive GPU/XRender tests; no windows mapped): **ok — 260 passed, 0 failed, 1 ignored** (0.56 s); targeted `gl::tests` 6 passed, `vk_render::tests` 4 passed. Previous 4 failures/abort resolved as test race, not environment failure; no tests skipped.
 - Baseline fixture capture and isolated Xvfb performance/surface evidence are delegated to W16 in worktree `rwm-p3-fixtures`; core extraction delegated to W17 in worktree `rwm-p3-core`.
 
+## Phase 3.1–3.3 incremental refactor checks (2026-12-28, branch `refactor/phase3-x11`)
+
+- Services extraction (`c46a697`): `src/services/{mod,mpris,sound,status,bridge}.rs`; compatibility re-exports preserve legacy paths; `rg` confirms no X11 references under `src/services`.
+- Shared render/UI seams (`1158bf4`, `3417b65`, `dbb476f`, `e6218e3`, `676f7fa`, `f2cdcea`):
+  - `cargo build --offline`: **ok** (clean dev build; no warnings after final title/clock edit).
+  - `Xvfb :95 -screen 0 1280x720x24` + `DISPLAY=:95 cargo test --offline --quiet`: **ok — 286 passed, 0 failed, 1 ignored** (0.54 s) after tags/kb/title/clock adapters and shared hit-region tests; Mesa DRI3 warnings only on Xvfb, no failures/skips.
+  - Independent isolated Xvfb run was used (not live `DISPLAY=:0`); no destructive desktop tests.
+- `src/wm.rs` clipboard handling from W16 is not yet integrated/reviewed; W16 fixture script/baseline and W17 core extraction remain under review.
+- Shared command tests cover exact order/geometry/colors/lpad/scheme values for tags, keyboard layout, title (launcher/icon/no-name) and clock chrome; `render::damage` tests cover Picom max expansion semantics; `render::effects` tests cover strength-6 expansion, glass parameter invalidation, stage ordering, and authoritative curves.
+
 ## Strict gate
 
 - X11 refactor validation (G2) is required before native Wayland/effects/optimization work; those gates remain blocked and no tests for them were started in Phase 1. Phase 3.0 baseline test race fixed; Phase 3 extraction/refactor/validation gate not yet complete.

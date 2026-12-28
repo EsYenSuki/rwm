@@ -24,6 +24,7 @@ No fabricated token or cost data. Model discovery returned no pricing for the lo
 | W15 independent Phase 2 plan review | `local/PSU-LLM2/psu-qwen` | `ses_d432344a3ffeUUvSutD4Y5EYhK` | unknown | unknown | Read-only review; approve-with-changes; all must-fixes integrated. |
 | W16 Phase 3.0 X11 fixtures/evidence | `local/PSU-LLM2/psu-qwen` | `ses_d431f2a1bffewy4h61LVUAEny6` | unknown | unknown | Implementation worker on `refactor/phase3-fixtures`; isolated Xvfb only. |
 | W17 Phase 3.1 pure core extraction | `local/PSU-LLM2/psu-qwen` | `ses_d431f2a18ffeujsn134sfRLoH4` | unknown | unknown | Implementation worker on `refactor/phase3-core`. |
+| W16 fixture follow-up review fixes | `local/PSU-LLM2/psu-qwen` | `ses_d431f2a1bffewy4h61LVUAEny6` (call 2) | unknown | unknown | Follow-up on same worker session after orchestrator review found selector/parse/drift-check defects in `d28a3ee`. |
 
 ## Policy notes
 

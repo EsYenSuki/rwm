@@ -23,7 +23,7 @@ Phase 1 and Phase 2 pre-planning workers (W01–W14) are read-only. No worker ow
 
 ## Phase 3 write ownership (active)
 
-- Orchestrator: branch `refactor/phase3-x11`, worktree `/home/hi/Projects/rwm-phase3`: GPU test serialization (`src/gl_api.rs`, `src/gl.rs`, `src/vk_render.rs`, `src/vk.rs`), integration, `.agents/**` coordination.
+- Orchestrator: branch `refactor/phase3-x11`, worktree `/home/hi/Projects/rwm-phase3`: GPU test serialization (`src/gl_api.rs`, `src/gl.rs`, `src/vk_render.rs`, `src/vk.rs`), services extraction (`src/services/**`, legacy re-exports), shared render/UI seams (`src/render/**`, `src/ui/**`), X11 bar adapter rewiring (`src/bar.rs`, `src/drw.rs`, `src/wm.rs`), integration, `.agents/**` coordination. W16/W17 commits are integrated only after independent/orchestrator review; neither worker writes to `refactor/phase3-x11` directly.
 - W16: branch `refactor/phase3-fixtures`, worktree `/home/hi/Projects/rwm-p3-fixtures`: `scripts/x11_fixtures.py`, `tests/fixtures/x11/**`, `.agents/baseline/**`, `.agents/workers/W16-fixtures.md`; read-only elsewhere; no `src/` edits.
 - W17: branch `refactor/phase3-core`, worktree `/home/hi/Projects/rwm-p3-core`: `src/core/**`, compatibility re-exports in `src/tree.rs`/`src/keys.rs`, `src/main.rs` module declaration, `.agents/workers/W17-core-extract.md`; no other src edits unless minimal and reported.
 - Integration rule: only orchestrator merges/cherry-picks reviewed worker commits into `refactor/phase3-x11`; no worker merges branches or touches `main`.
