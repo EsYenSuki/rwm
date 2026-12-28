@@ -9205,15 +9205,7 @@ impl Wm {
     }
 
     fn mpris_transport_hit(&self, mi: usize, x: i32) -> bool {
-        let control_w = 34;
-        let slider_x = control_w + 12;
-        let slider_w = (self.barwidths(mi).rw - slider_x - 120).max(1);
-        let volume_x = slider_x + slider_w + 6;
-        let previous_x = volume_x + 46;
-        let next_x = previous_x + control_w;
-        x < control_w
-            || (x >= previous_x && x < next_x)
-            || (x >= next_x && x < next_x + control_w)
+        crate::ui::bar::mpris_transport_hit(self.barwidths(mi).rw, x)
     }
 
     /// A left click on a workspace cell switches to that workspace on the
@@ -9226,19 +9218,14 @@ impl Wm {
         if !self.monitors.iter().any(|m| m.barwin == e.event) {
             return Ok(false);
         }
-        let x = e.event_x as i32 - BORDERPX;
         let cell = self.metrics.textw(TAG_LABEL);
-        if x < 0 || cell <= 0 {
+        let Some(tagbit) = crate::ui::bar::tag_at(e.event_x as i32, cell) else {
             return Ok(false);
-        }
-        let idx = (x / cell) as usize;
-        if idx >= TAGS {
-            return Ok(false);
-        }
+        };
         // A click also selects the monitor under the pointer, so a strip on a
         // non-focused monitor switches that monitor's workspace.
         self.activate_monitor_at(e.root_x as i32, e.root_y as i32)?;
-        self.view(1u32 << idx)?;
+        self.view(tagbit)?;
         self.bar_dirty = true;
         Ok(true)
     }

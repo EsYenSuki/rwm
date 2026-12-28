@@ -10,6 +10,6 @@ pub mod bar;
 
 #[allow(unused_imports)]
 pub use bar::{
-    bar_widths, centered_bar_x, clock_bar_rect, place_bar, BarLayoutInput, BarPlacement,
-    BarWidths,
+    bar_widths, centered_bar_x, clock_bar_rect, clock_text_width, mpris_transport_hit, place_bar,
+    tag_at, tags_width, BarLayoutInput, BarPlacement, BarWidths, BarWidthsInput,
 };

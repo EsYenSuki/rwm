@@ -257,6 +257,40 @@ pub fn clock_text_width(m: &dyn TextMeasure, clock: &str) -> i32 {
     m.text_width(clock) + 2 * CLOCKPAD
 }
 
+/// Workspace tag bit hit-tested at `x` inside the tags section.
+///
+/// Matches `Drw::tags`: the row starts at `BORDERPX` and each tag is
+/// `tag_cell_width` pixels (`textw(TAG_LABEL)`) wide.
+pub fn tag_at(x: i32, tag_cell_width: i32) -> Option<u32> {
+    let x = x - BORDERPX;
+    if x < 0 || tag_cell_width <= 0 {
+        return None;
+    }
+    let idx = (x / tag_cell_width) as usize;
+    if idx >= TAG_COUNT as usize {
+        None
+    } else {
+        Some(1u32 << idx)
+    }
+}
+
+/// Whether `x` within the MPRIS panel is on a transport button.
+///
+/// Matches the X11 panel layout: play/pause occupies the first `control_w`
+/// pixels, volume/previous/next follow the slider. Kept here so the native
+/// backend reuses the same hit regions.
+pub fn mpris_transport_hit(panel_width: i32, x: i32) -> bool {
+    let control_w = 34;
+    let slider_x = control_w + 12;
+    let slider_w = (panel_width - slider_x - 120).max(1);
+    let volume_x = slider_x + slider_w + 6;
+    let previous_x = volume_x + 46;
+    let next_x = previous_x + control_w;
+    x < control_w
+        || (x >= previous_x && x < next_x)
+        || (x >= next_x && x < next_x + control_w)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,6 +412,35 @@ mod tests {
         assert_eq!(placement.tray.unwrap().x, 1280 - 48);
         let cb = placement.center_bar.unwrap();
         assert_eq!(cb.w as i32, widths.cw + 10 + 20);
+    }
+
+    #[test]
+    fn tag_hit_matches_drw_tag_cells() {
+        // BORDERPX = 2; cell width 27.
+        assert_eq!(tag_at(0, 27), None);
+        assert_eq!(tag_at(1, 27), None);
+        assert_eq!(tag_at(2, 27), Some(1 << 0));
+        assert_eq!(tag_at(28, 27), Some(1 << 0));
+        assert_eq!(tag_at(29, 27), Some(1 << 1));
+        assert_eq!(tag_at(2 + 27 * 4, 27), Some(1 << 4));
+        assert_eq!(tag_at(2 + 27 * 5, 27), None);
+        assert_eq!(tag_at(10, 0), None);
+    }
+
+    #[test]
+    fn mpris_transport_hit_regions() {
+        let w = 320;
+        // control_w=34, slider_x=46, slider_w=320-46-120=154, volume=206,
+        // previous=252, next=286.
+        assert!(mpris_transport_hit(w, 0));
+        assert!(mpris_transport_hit(w, 33));
+        assert!(!mpris_transport_hit(w, 34));
+        assert!(!mpris_transport_hit(w, 251));
+        assert!(mpris_transport_hit(w, 252));
+        assert!(mpris_transport_hit(w, 285));
+        assert!(mpris_transport_hit(w, 286));
+        assert!(mpris_transport_hit(w, 319));
+        assert!(!mpris_transport_hit(w, 320));
     }
 
     #[test]
