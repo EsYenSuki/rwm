@@ -140,3 +140,36 @@
 - Phase 3 gate requirements satisfied per PHASE2_PLAN.md and CONTRACTS.md
 - All independent reviewers passed (R1: PASS, R2: 6/6 PASS, R3: 6/6 PASS, R4: 6/6 PASS)
 - Next: Phase 4 — Smithay/native Wayland compositor implementation with DRM/KMS/cursors/sync/XWayland
+
+## 2026-12-28 — G3 independent review: G3 OPEN, Phase 4 PREMATURE
+
+**Decision:** G3 = OPEN. Phase 4 work on `refactor/phase4-wayland` is premature and must be rolled back.
+
+**G3 Independent Review Results (G3_INDEPENDENT_REVIEW.md):**
+
+| Review | Verdict | Key Finding |
+|--------|---------|-------------|
+| R0: Build & Test | PASS | 313 tests pass, 0 fail, 1 ignore |
+| R1: Core Extraction | PASS | Zero X11 imports in shared modules |
+| R2: Duplicate Elimination | PASS | All duplicates moved to ui/status.rs, ui/osd.rs |
+| R3: draw_bar Pipeline | **FAIL** | `draw_bar()` at ui/bar.rs:574 has ZERO production callers; wm.rs::draw_bars() uses 34 direct self.drw.* calls |
+| R4: X11 Isolation | PASS | X11 confined to platform files |
+| R5: Selector Verification | PASS/BLOCKED | Fixtures correct (7/7), functional test blocked by Xvfb XTEST |
+| R6: Picom Compatibility | BLOCKED | Picom not running; no visual comparison (hardware limitation) |
+| R7: Performance Baseline | MISSING | No comparative analysis performed |
+
+**Critical finding:** `draw_bar()` exists but is not wired into `wm.rs::draw_bars()`. The shared bar model functions (`bar_widths`, `place_bar`) ARE imported by wm.rs, but `draw_bar()` — the pipeline entry point — is never called in production code. This is the single most critical gap preventing G3 closure.
+
+**G3 OPEN for two hard reasons (hardware):** No Picom visual regression, no performance comparison, no multi-monitor/keyboard live desktop tests.
+
+**G3 OPEN for one code reason:** `draw_bar()` not consumed by X11 adapter.
+
+**Required remediation (on Phase 3 branch):**
+1. Wire `draw_bar()` into `wm.rs::draw_bars()` — replace direct `self.drw.*` calls with shared pipeline
+2. Run visual regression on live desktop with Picom
+3. Run performance baseline comparison (pre vs post refactoring)
+4. Document G3 closure evidence
+
+**Terra plan:** `openai/gpt-6.1-terra` session `ses_d43253970ffeFk4DQQTdgJXeQ6` (single authorized planning call)
+
+**Phase 4 worktree preserved:** `refactor/phase4-wayland` exists at `../rwm-phase4` — isolated, not merged, premature.

@@ -38,7 +38,7 @@ Status legend: pending | in_progress | done | blocked
 | T20 | Independent non-OpenAI review of Phase 2 plan (W15) + integrate findings + commit | W15 `ses_d432344a3ffeUUvSutD4Y5EYhK` / orchestrator | done: approve-with-changes; must-fixes integrated | done (pending commit) |
 | T21 | Phase 3.0 baseline/safety + fixtures + W16 | W16 | pending | done: fixtures script + baseline captured, 260 tests pass ✅ |
 | T22 | Phase 3.1 core extraction + W17 + defect fix | W17 | `ses_d4338f702ffe2Su56IiAHg7J2s` | done: core extracted, 3 defects fixed, 275 tests pass ✅ |
-| T23 | Phase 3.2–3.4 X11 state/UI/renderer refactor + validation/regression gate 3 | Phase 3 workers/orchestrator | pending | **COMPLETE**: All integrations merged, 313 tests pass, all 4 independent reviews passed (R1: PASS, R2: 5/6→6/6 after fix, R3: 6/6 PASS, R4: 6/6 PASS), Phase 3.4 regression evidence captured |
+| T23 | Phase 3.2–3.4 X11 state/UI/renderer refactor + validation/regression gate 3 | Phase 3 workers/orchestrator | pending | **G3 OPEN** — integrations merged, 313 tests pass, duplicate elimination PASS, core extraction PASS, X11 isolation PASS. FAIL: `draw_bar()` at ui/bar.rs:574 has ZERO production callers (wm.rs::draw_bars() uses 34 direct self.drw.* calls). BLOCKED: Picom visual regression, performance comparison, live desktop keyboard tests. Independent review: G3_INDEPENDENT_REVIEW.md R0–R7. T24 Phase 4 premature — NOT STARTED until G3 closes. |
 | T24 | Phase 4 nested/native Wayland + DRM/planes/cursors/sync/XWayland + gate 4 | Phase 4 workers/orchestrator | pending | blocked by gate 3 |
 | T25 | Phase 5 enabled Picom effects compatibility + gate 5 | Phase 5 workers/orchestrator | pending | blocked by gate 4 |
 | T26 | Phase 6 optimization/comparative validation + gate 6 | Phase 6 workers/orchestrator | pending | blocked by gate 5 |
@@ -49,7 +49,7 @@ Status legend: pending | in_progress | done | blocked
 | Gate | Work | Status |
 | --- | --- | --- |
 | G1 | Inspect all refs before Terra plan | **satisfied in Phase 1** — all git refs and authoritative refs inspected read-only; evidence integrated; no Terra plan created |
-| G2 | X11 refactor and validation | **blocked/not started** — G1 now satisfied; requires next gate authorization before any code change |
+| G2 | X11 refactor and validation | **OPEN** — core extraction DONE, duplicate elimination DONE, draw_bar NOT consumed, Picom visual regression BLOCKED, performance comparison MISSING. G3_INDEPENDENT_REVIEW.md details all R0–R7 results. Phase 4 premature. |
 | G3 | Native Wayland work | **blocked** — blocked_by G2 |
 | G4 | Effects port incl. Picom-derived effects | **blocked** — blocked_by G2, G3 |
 | G5 | Optimization | **blocked** — blocked_by G2, G3, G4 |

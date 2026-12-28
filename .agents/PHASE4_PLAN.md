@@ -1,0 +1,117 @@
+# Phase 4: Smithay/Native Wayland Compositor Plan
+
+## Objective
+Implement native Wayland compositor using Smithay 0.7.x with calloop, replacing the X11 adapter with a dual-mode architecture that supports both X11 and Wayland backends from the same shared core/state/UI/commands.
+
+## Contracts (from PHASE2_PLAN.md, CONTRACTS.md)
+
+### Core Requirements
+- One Rust repository, one application, shared core + platform adapters
+- Smithay 0.7.x with calloop for native Wayland compositor
+- GLES as initial renderer (renderer-neutral command boundary for later Vulkan)
+- Preserve existing X11 paths; do not force through new GPU implementation
+- Both backends feed same shared event/action interfaces
+
+### Wayland Contract (Gate 4)
+- xdg-shell, outputs, seats/XKB, selection/primary/DND, layer-shell
+- XWayland support
+- Native DRM/KMS per-output compositor
+- Atomic test/submit, primary/overlay plane eligibility
+- Hardware cursor + software fallback
+- DMA-BUF, explicit sync, async/tearing with safe fallback
+- Damage/buffer-age, frame callbacks/presentation feedback
+- Nonblocking configure/commit
+- Hotplug/VT/session recovery
+
+### Non-negotiable Sequence
+- Phase 3 must be completely verified before Phase 4 starts ✓
+- No implementation of native Wayland precedes Phase 3 gate ✓
+- Never merge main; use dedicated branches/worktrees ✓
+
+## Phase 4 Structure
+
+### 4.0: Smithay baseline + session management
+- Add Smithay 0.7.x + calloop to Cargo.toml
+- Create `src/platform/wayland/` module tree
+- Implement session management (logind/D-Bus)
+- Implement DRM device selection and Vulkan/OpenGL compatibility
+
+### 4.1: Output management + XDG-Shell
+- Implement output management (physical + logical)
+- Implement XDG-Shell surface handling
+- Implement configure/commit lifecycle
+- Test: headless Xvfb with wayland compositor test client
+
+### 4.2: Input handling (seats, XKB, pointer, keyboard, touch)
+- Implement seat with XKB keyboard handling
+- Implement pointer, keyboard, touch protocols
+- Implement selection (wl_data_device), primary selection, DND
+- Test: input event routing through shared actions
+
+### 4.3: Damage/buffer-age + frame callbacks
+- Per-output damage tracking via render::damage
+- Buffer age tracking and damage diffing
+- Frame callbacks and presentation feedback
+- Gate 4 test: independently damage two outputs with differing client sizes, verify no cross-output damage bleed
+
+### 4.4: XWayland
+- XWayland integration via Smithay's xwayland integration
+- Preserve X11 compatibility (selectors, quirks)
+- Test: XWayland clients run alongside native Wayland clients
+
+### 4.5: DRM/KMS + atomic commits
+- DRM/KMS device enumeration and selection
+- Atomic test/submit plane operations
+- Primary/overlay plane eligibility
+- Hardware cursor + software fallback
+- DMA-BUF buffer import
+
+### 4.6: Layer-shell + decoration protocols
+- Layer-shell implementation
+- Decorations protocol (server-side or client-requested)
+- Test: layer-shell clients (dock, top panels, bottom panels)
+
+## Implementation Approach
+
+1. **Worktree-based**: Create separate worktree for Phase 4 (`refactor/phase4-wayland`)
+2. **Incremental commits**: Each subphase commits to its own branch
+3. **Testing**: Headless tests first, real hardware tests last
+4. **Code reuse**: Shared core/state/UI/commands from Phase 3; only platform adapters are new
+
+## Dependencies
+
+- Smithay 0.7.x (offline cache required)
+- calloop (event loop)
+- logind/D-Bus for session management
+- libdrm/libgbm/libEGL/libGLESv2
+- Mesa GL/Vulkan drivers
+
+## Risks
+
+1. **Smithay offline availability**: Must verify Smithay crates are cached locally
+2. **DRM/KMS requires physical GPU**: Testing may be limited in headless environments
+3. **XWayland complexity**: Requires both X11 server and Wayland compositor running
+4. **GLES compatibility**: Must work on systems with only GLES (no full GL)
+
+## Timeline (estimated)
+- 4.0: 1-2 workers
+- 4.1: 2 workers
+- 4.2: 2 workers
+- 4.3: 1 worker (shared with Gate 4)
+- 4.4: 1 worker
+- 4.5: 1 worker
+- 4.6: 1 worker
+- Total: ~8-9 workers, ~2-3 weeks
+
+## Gate 4 Criteria
+
+1. XDG-Shell clients can be created, managed, and closed
+2. Outputs are correctly reported (EDID + logical + physical dimensions)
+3. Input routing works (keyboard, pointer, touch)
+4. Selection/primary/DND functional
+5. Damage tracking: no cross-output damage bleed with independent damage
+6. Frame callbacks/presentation feedback working
+7. XWayland clients run alongside native Wayland
+8. DRM/KMS atomic commits working (on hardware)
+9. All existing shared core/state/UI/commands contract tests pass
+10. Independent review: no X11 type leaks into shared code
