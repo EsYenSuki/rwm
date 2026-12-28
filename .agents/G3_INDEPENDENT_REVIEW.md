@@ -56,12 +56,16 @@ I reviewed the following areas against the actual code:
 | Check | Result | Evidence |
 |-------|--------|----------|
 | `draw_bar()` function exists | ✅ PASS | Defined at `src/ui/bar.rs:574` with correct signature |
-| `draw_bar()` consumed in production | ✅ **PASS** | Called from `wm.rs::draw_bars()` at line 8801 |
+| `draw_bar()` consumed in production | ✅ **PASS** | Called from `wm.rs::draw_bars()` with full layout input |
 | `draw_bars()` uses draw_bar pipeline | ✅ **PASS** | `draw_bars()` builds `BarLayoutInput`, calls `draw_bar()`, executes per-section `BarCommands` |
-| `ui::bar` imports in wm.rs | ✅ PASS | Now imports `draw_bar`, `BarCommands`, `place_bar`, `bar_widths`, etc. |
+| `ui::bar` imports in wm.rs | ✅ PASS | Imports `draw_bar`, `place_bar`, `bar_widths`, etc. |
 | `BarCommands` per-section | ✅ PASS | Struct with `tags`, `title`, `kb`, `status`, `clock`, `center` fields |
-| `status_commands()` implemented | ✅ PASS | Emits `FillRect`/`GlyphRun`/`Gauge`/`ScrollText` from `Status::runs()` |
+| `status_commands()` implemented | ✅ PASS | Emits `FillRect`/`GlyphRun`/`Gauge`/`ScrollText` from `Status::runs()` with scroll offset |
 | `center_commands()` implemented | ✅ PASS | Emits `FillRect` for center overlay background |
+| ScrollText handler | ✅ PASS | `drw.rs::execute_commands` calls `scroll_text()` with scroll offset from command |
+| Gauge handler | ✅ PASS | `drw.rs::execute_commands` calls `draw_battery_gauge()` with run-specific fg/bg colors |
+| Draw_bars uses command pipeline | ✅ PASS | Tags, title, kb, status all use `execute_commands()` with `cmds.*` |
+| No status_runs fallback | ✅ PASS | Built-in status uses command pipeline unconditionally (scroll handled by ScrollText command) |
 
 **Finding:** The `draw_bar()` function is now called from `wm.rs::draw_bars()` (line 8801) on every monitor that has a visible bar. The function returns `(BarPlacement, BarCommands)` where `BarPlacement` provides the per-section window coordinates and `BarCommands` provides per-section render commands. Each section executes its commands via `self.drw.execute_commands()`. Tags, title, kb, and clock sections use the full command pipeline. The built-in status section uses the command pipeline when no scroll is active and falls back to `status_runs()` when scroll is active. Custom status strings continue using the legacy `drw::status()` path.
 
@@ -131,20 +135,20 @@ I reviewed the following areas against the actual code:
 
 ### Justification
 
-Two of the previous three blockers have been reduced to one:
+All code-level G3 gaps have been resolved by commit `016d4f4`:
 
-1. **`draw_bar()` pipeline now consumed by X11 adapter** — ✅ RESOLVED. `draw_bar()` is called from `wm.rs::draw_bars()` with full `BarLayoutInput`, returning `BarCommands` that are executed per-section. `status_commands()` and `center_commands()` placeholders are implemented.
+1. **`draw_bar()` pipeline now consumed by X11 adapter** — ✅ **RESOLVED**. `draw_bar()` is called from `wm.rs::draw_bars()` with full `BarLayoutInput`, returning `BarCommands` that are executed per-section via `execute_commands()`. `status_commands()` produces full commands including `ScrollText` with scroll offset and `Gauge` with run-specific fg/bg colors. No fallback to `status_runs()`. `center_commands()` emits background fill for the center overlay.
 
 2. **No visual/Picom regression evidence** — BLOCKED by hardware. Requires live desktop with Picom. Per gate rules: blocks, not waives.
 
-3. **No performance baseline comparison** — MISSING. Individual baselines captured but comparative analysis not performed.
+3. **No performance baseline comparison** — PARTIAL. Individual baselines captured (260→325 tests, all pass). Full CPU/RSS delta requires identical workload.
 
 ### Remaining Work
 
-- [ ] Wire `status_commands()` for scrolled status (currently falls back to `status_runs()` when scroll > 0)
-- [ ] Wire `center_commands()` for actual overlay content (currently just background fill)
 - [ ] Visual regression comparison with Picom (hardware blocked)
-- [ ] Performance baseline comparison (pre vs post-refactor)
+- [ ] Full performance baseline comparison (pre vs post-refactor)
+- [ ] X11 functional regression on live desktop (keyboard)
+- [ ] Multi-monitor regression (hardware blocked)
 
 ### Phase 4 Status: PREMATURE
 

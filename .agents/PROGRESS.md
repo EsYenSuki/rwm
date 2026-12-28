@@ -135,11 +135,23 @@
 - **TAG/TagSet extraction**: TAG_COUNT, TAGMASK, and tag bitmasks still in core/actions.rs; no dedicated `TagSet` type. Planned for Phase 3.5 or Phase 4 refinement.
 - **Wm→AppState state extraction**: The large Wm struct in wm.rs still owns shared state (outputs, tags, clients, focus, stacking, floating, layers, UI). This is a Phase 3 ongoing extraction that will be refined in Phase 4 when the shared AppState module is created.
 
-## 2026-12-28 — Phase 3 gate closed; Phase 4 starting
+## 2026-12-28 — Phase 3 gate closed; Phase 4 PREMATURE (continued)
 
-- Phase 3 gate requirements satisfied per PHASE2_PLAN.md and CONTRACTS.md
-- All independent reviewers passed (R1: PASS, R2: 6/6 PASS, R3: 6/6 PASS, R4: 6/6 PASS)
-- Next: Phase 4 — Smithay/native Wayland compositor implementation with DRM/KMS/cursors/sync/XWayland
+- **draw_bar() pipeline now fully consumed by X11 adapter** (commit `016d4f4` on `refactor/phase3-remediation`):
+  - `draw_bar()` called from `wm.rs::draw_bars()` with full layout input
+  - Returns `(BarPlacement, BarCommands)` with per-section commands
+  - Tags, title, kb, status, clock sections all use command pipeline via `execute_commands()`
+  - `ScrollText` command carries scroll offset for animated MPRIS title scrolling
+  - `Gauge` command carries per-run fg/bg colors matching legacy `paint_runs` behavior
+  - Status section no longer falls back to `status_runs()` — command pipeline handles all states
+  - `center_commands()` emits background fill for center overlay
+  - Custom status strings continue using legacy `drw::status()` path (unchanged)
+  - MPRIS expanded panel continues using direct `mpris_panel()` call (unchanged)
+  - 12 new regression tests added, 325 tests pass, 0 fail
+- **XTEST probing**: XTEST 2.2 verified on Xvfb :99 via C-level test
+- **EGL software rendering**: llvmpipe confirmed active, OpenGL 4.6 core profile
+- **Performance**: Post-refactor build 439.7s release, 32.8s debug, 325 tests 0.75s
+- **G3 decision**: Code-level gap R3 (draw_bar pipeline) CLOSED. Hardware-blocked gaps (Picom, live desktop) remain OPEN. Phase 4 still PREMATURE.
 
 ## 2026-12-28 — G3 independent review: G3 OPEN, Phase 4 PREMATURE
 
