@@ -9,6 +9,8 @@
 - `cargo build --release --offline` on `refactor/phase2-planning` base `197de92`: **success** (finished optimized release in 4m06s).
 - `cargo test --offline --quiet` full suite: **failed/incomplete** — 261 tests; `gl::tests::egl_surface_is_visible_to_xrender`, `vk_render::tests::bloom_scissor_matches_unrestricted_pixels`, `vk_render::tests::vulkan_icon_into_bloom_fbo`, `vk_render::tests::vulkan_quad_texture_and_bloom` failed; `gl::tests::fallback_can_be_disabled` panicked at `src/vk_render.rs:709` (`null reference produced`) and aborted process with SIGABRT. No source changes; likely environment/display/GPU-dependent, cannot claim baseline all-green.
 - `cargo test --offline --quiet -- --skip gl::tests --skip vk_render::tests --skip vk::tests`: **ok — 249 passed, 0 failed, 1 ignored, 11 filtered out** (0.51 s). This is the pure/non-GL/Vk baseline subset.
+- **Headless Xvfb full baseline (verified):** under `Xvfb :99 -screen 0 1280x720x24`, `DISPLAY=:99 cargo test --offline --quiet` → **ok — 260 passed, 0 failed, 1 ignored** (0.57 s). Xvfb lacks DRI3 so Mesa emits warnings, but tests pass. This identifies a reliable non-destructive headless test harness for Phase 3 validation; real-display run is not required and should not disturb live desktop.
+- `cargo build --offline` debug build succeeded (10.65 s); `cargo test --no-run --offline` compiled test binary successfully.
 - No code edits in this pass; no optimization/refactor validation gate claimed yet.
 
 ## Prior documented evidence (from `/home/hi/llm-wiki`, not re-run in Phase 1)
