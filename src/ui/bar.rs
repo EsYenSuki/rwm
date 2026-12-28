@@ -5,9 +5,13 @@
 //! functions so layout is identical across backends; backend-specific window
 //! placement, mapping, caching, and pixel drawing stay in the adapter.
 
-use crate::bar::{BARGAP, CLOCKPAD, HORIZPADBAR, KBLAYOUTPAD};
+use crate::bar::{
+    scheme_layout, scheme_norm, scheme_tag, scheme_title, BARGAP, CLOCKPAD, CLRBORDER,
+    HORIZPADBAR, KBLAYOUTPAD, LAYOUT_SYMBOL, TAG_LABEL, ULINEPAD, ULINESTROKE,
+};
 use crate::config::{BORDERPX, FLOATBAR};
 use crate::keys::TAG_COUNT;
+use crate::render::commands::{Color, Command, ResourceId};
 use crate::render::text::TextMeasure;
 use crate::tree::Rect;
 
@@ -257,6 +261,139 @@ pub fn clock_text_width(m: &dyn TextMeasure, clock: &str) -> i32 {
     m.text_width(clock) + 2 * CLOCKPAD
 }
 
+/// Emit the ordered render commands for the tags section (`Drw::tags`).
+///
+/// The X11 adapter executes these commands with its existing `rect`/`text`
+/// primitives, so text metrics, colors, ordering, and pixel behavior match
+/// the legacy implementation while other backends consume the same commands.
+pub fn tags_commands(
+    m: &dyn TextMeasure,
+    w: i32,
+    bh: i32,
+    occupied: u32,
+    selected: u32,
+) -> Vec<Command> {
+    let mut cmds = Vec::new();
+    if w <= 0 || bh <= 0 {
+        return cmds;
+    }
+    let bh_n = bh - BORDERPX * 2;
+    let lrpad = m.lrpad();
+    cmds.push(Command::FillRect {
+        rect: Rect {
+            x: 0,
+            y: 0,
+            w: w as u32,
+            h: bh as u32,
+        },
+        color: Color::from_hex(CLRBORDER),
+    });
+    let mut x = BORDERPX;
+    let tw = m.textw(TAG_LABEL);
+    for i in 0..TAG_COUNT as usize {
+        let scheme = if occupied & 1 << i != 0 {
+            scheme_tag(i)
+        } else {
+            scheme_norm()
+        };
+        if tw > 0 && bh_n > 0 {
+            cmds.push(Command::GlyphRun {
+                resource: ResourceId(0),
+                rect: Rect {
+                    x,
+                    y: BORDERPX,
+                    w: tw as u32,
+                    h: bh_n as u32,
+                },
+                lpad: lrpad / 2,
+                text: TAG_LABEL.to_string(),
+                color: Color::from_rgba(scheme.fg),
+                background: Some(Color::from_rgba(scheme.bg)),
+                opacity: 1.0,
+            });
+        }
+        if selected & 1 << i != 0 {
+            cmds.push(Command::FillRect {
+                rect: Rect {
+                    x: x + ULINEPAD,
+                    y: bh_n - ULINESTROKE,
+                    w: (tw - ULINEPAD * 2).max(0) as u32,
+                    h: ULINESTROKE as u32,
+                },
+                color: Color::from_rgba(scheme.fg),
+            });
+        }
+        x += tw;
+    }
+    let lw = m.textw(LAYOUT_SYMBOL);
+    if lw > 0 {
+        let scheme = scheme_layout();
+        cmds.push(Command::GlyphRun {
+            resource: ResourceId(0),
+            rect: Rect {
+                x,
+                y: 0,
+                w: lw as u32,
+                h: bh as u32,
+            },
+            lpad: lrpad / 2,
+            text: LAYOUT_SYMBOL.to_string(),
+            color: Color::from_rgba(scheme.fg),
+            background: Some(Color::from_rgba(scheme.bg)),
+            opacity: 1.0,
+        });
+    }
+    cmds
+}
+
+/// Emit commands for the keyboard-layout section (`Drw::kb`).
+pub fn kb_commands(_m: &dyn TextMeasure, w: i32, bh: i32, text: &str) -> Vec<Command> {
+    let mut cmds = Vec::new();
+    if w <= 0 || bh <= 0 {
+        return cmds;
+    }
+    let bh_n = bh - BORDERPX * 2;
+    let scheme = scheme_title();
+    cmds.push(Command::FillRect {
+        rect: Rect {
+            x: 0,
+            y: 0,
+            w: w as u32,
+            h: bh as u32,
+        },
+        color: Color::from_hex(CLRBORDER),
+    });
+    if bh_n > 0 {
+        cmds.push(Command::FillRect {
+            rect: Rect {
+                x: 0,
+                y: BORDERPX,
+                w: w as u32,
+                h: bh_n as u32,
+            },
+            color: Color::from_rgba(scheme.bg),
+        });
+    }
+    let rh = (bh - crate::bar::VERTPADBAR).max(0);
+    if rh > 0 {
+        cmds.push(Command::GlyphRun {
+            resource: ResourceId(0),
+            rect: Rect {
+                x: 0,
+                y: BORDERPX + crate::bar::VERTPADBAR / 2,
+                w: w as u32,
+                h: rh as u32,
+            },
+            lpad: KBLAYOUTPAD,
+            text: text.to_string(),
+            color: Color::from_rgba(scheme.fg),
+            background: Some(Color::from_rgba(scheme.bg)),
+            opacity: 1.0,
+        });
+    }
+    cmds
+}
+
 /// Workspace tag bit hit-tested at `x` inside the tags section.
 ///
 /// Matches `Drw::tags`: the row starts at `BORDERPX` and each tag is
@@ -412,6 +549,96 @@ mod tests {
         assert_eq!(placement.tray.unwrap().x, 1280 - 48);
         let cb = placement.center_bar.unwrap();
         assert_eq!(cb.w as i32, widths.cw + 10 + 20);
+    }
+
+    #[test]
+    fn tags_commands_preserve_order_geometry_and_colors() {
+        use crate::bar::{scheme_norm, scheme_tag};
+        use crate::render::commands::Command;
+        let m = FixedMetrics::new(10, 19, 19);
+        let cmds = tags_commands(&m, 200, 35, 1, 1);
+        assert_eq!(cmds.len(), 8);
+        match &cmds[0] {
+            Command::FillRect { rect, color } => {
+                assert_eq!(*rect, Rect { x: 0, y: 0, w: 200, h: 35 });
+                assert_eq!(*color, Color::from_hex(CLRBORDER));
+            }
+            _ => panic!("first command must be bar background"),
+        }
+        match &cmds[1] {
+            Command::GlyphRun {
+                rect,
+                lpad,
+                text,
+                color,
+                background,
+                ..
+            } => {
+                assert_eq!(*rect, Rect { x: 2, y: 2, w: 29, h: 31 });
+                assert_eq!(*lpad, 9);
+                assert_eq!(text, TAG_LABEL);
+                assert_eq!(*color, Color::from_rgba(scheme_tag(0).fg));
+                assert_eq!(*background, Some(Color::from_rgba(scheme_tag(0).bg)));
+            }
+            _ => panic!("tag 0 glyph expected"),
+        }
+        match &cmds[2] {
+            Command::FillRect { rect, color } => {
+                assert_eq!(*rect, Rect { x: 7, y: 29, w: 19, h: 2 });
+                assert_eq!(*color, Color::from_rgba(scheme_tag(0).fg));
+            }
+            _ => panic!("selected tag underline expected"),
+        }
+        match &cmds[3] {
+            Command::GlyphRun { rect, color, background, .. } => {
+                assert_eq!(*rect, Rect { x: 31, y: 2, w: 29, h: 31 });
+                assert_eq!(*color, Color::from_rgba(scheme_norm().fg));
+                assert_eq!(*background, Some(Color::from_rgba(scheme_norm().bg)));
+            }
+            _ => panic!("tag 1 glyph expected"),
+        }
+        match cmds.last().unwrap() {
+            Command::GlyphRun { rect, text, .. } => {
+                assert_eq!(*rect, Rect { x: 147, y: 0, w: 49, h: 35 });
+                assert_eq!(text, LAYOUT_SYMBOL);
+            }
+            _ => panic!("layout glyph expected last"),
+        }
+    }
+
+    #[test]
+    fn kb_commands_preserve_background_and_text_rect() {
+        use crate::render::commands::Command;
+        let m = FixedMetrics::new(10, 19, 19);
+        let cmds = kb_commands(&m, 120, 35, "us");
+        assert_eq!(cmds.len(), 3);
+        assert!(matches!(
+            cmds[0],
+            Command::FillRect {
+                rect: Rect { x: 0, y: 0, w: 120, h: 35 },
+                ..
+            }
+        ));
+        assert!(matches!(
+            cmds[1],
+            Command::FillRect {
+                rect: Rect { x: 0, y: 2, w: 120, h: 31 },
+                ..
+            }
+        ));
+        match &cmds[2] {
+            Command::GlyphRun {
+                rect,
+                lpad,
+                text,
+                ..
+            } => {
+                assert_eq!(*rect, Rect { x: 0, y: 8, w: 120, h: 23 });
+                assert_eq!(*lpad, 17);
+                assert_eq!(text, "us");
+            }
+            _ => panic!("kb text expected"),
+        }
     }
 
     #[test]

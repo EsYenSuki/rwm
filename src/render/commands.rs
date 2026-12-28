@@ -78,6 +78,22 @@ impl Color {
         }
     }
 
+    /// From the legacy normalized `[r, g, b, a]` arrays used by UI schemes.
+    pub const fn from_rgba(c: [f32; 4]) -> Color {
+        Color {
+            r: c[0],
+            g: c[1],
+            b: c[2],
+            a: c[3],
+        }
+    }
+
+    /// Back to the normalized `[r, g, b, a]` array adapters pass to legacy
+    /// drawing helpers without changing their rounding/caching behavior.
+    pub const fn to_rgba(self) -> [f32; 4] {
+        [self.r, self.g, self.b, self.a]
+    }
+
     pub fn with_alpha(self, a: f32) -> Color {
         Color {
             a: a.clamp(0.0, 1.0),
@@ -127,17 +143,18 @@ pub enum Command {
         dst: Rect,
         opacity: f32,
     },
-    /// A single-line shaped text run. `x`/`y` is the top-left of the run's
-    /// allocated box, `max_width` is the clipping width if any, and `color` is
-    /// multiplied by `opacity`. The adapter shapes/measures with the same
-    /// measurement contract used during layout.
+    /// A single-line shaped text run inside `rect`. `lpad` is the fontset
+    /// left-padding rule (`drw_text`), `color` is multiplied by `opacity`, and
+    /// `background` optionally fills the glyph boxes/background cell the way
+    /// the X11 `drw_text` adapter does. The adapter shapes/measures with the
+    /// same measurement contract used during layout.
     GlyphRun {
         resource: ResourceId,
-        x: i32,
-        y: i32,
-        max_width: Option<i32>,
+        rect: Rect,
+        lpad: i32,
         text: String,
         color: Color,
+        background: Option<Color>,
         opacity: f32,
     },
     PushClip(Rect),
@@ -213,11 +230,11 @@ mod tests {
         f.push(Command::PushClip(rect(0, 0, 50, 20)));
         f.push(Command::GlyphRun {
             resource: ResourceId(7),
-            x: 4,
-            y: 2,
-            max_width: Some(40),
+            rect: rect(4, 2, 40, 16),
+            lpad: 2,
             text: "hello".into(),
             color: Color::WHITE,
+            background: Some(Color::BLACK),
             opacity: 1.0,
         });
         f.push(Command::PopClip);

@@ -18,10 +18,9 @@ use x11::xlib::{self, Display, Drawable, GC, Pixmap, Visual, XImage, XRectangle,
 use x11::xrender::{self, Picture, XGlyphInfo, XLinearGradient, XPointFixed, XRenderColor};
 
 use crate::bar::{
-    BORDERPX, CLIENT_ICON_LEFT_PAD, CLIENT_ICON_SPACING, CLOCKPAD, CLRBORDER, HORIZPADBAR,
-    KBLAYOUTPAD, LAUNCHERS, LAYOUT_SYMBOL, MPRIS_CONTROL_W, MPRIS_SCROLL_PAD, MPRIS_WIDTH, Metrics,
-    Scheme, TAG_LABEL, TAGS, ULINEPAD, ULINESTROKE, VERTPADBAR, col, mpris_slider_span,
-    scheme_layout, scheme_norm, scheme_tag, scheme_title,
+    BORDERPX, CLIENT_ICON_LEFT_PAD, CLIENT_ICON_SPACING, CLOCKPAD, CLRBORDER, HORIZPADBAR, LAUNCHERS,
+    MPRIS_CONTROL_W, MPRIS_SCROLL_PAD, MPRIS_WIDTH, Metrics, Scheme, VERTPADBAR, col,
+    mpris_slider_span, scheme_layout, scheme_norm, scheme_title,
 };
 use crate::status::{Status, StatusToken};
 use crate::text::Op;
@@ -1095,34 +1094,87 @@ impl Drw {
         }
     }
 
-    /// Tags row of dwm's `drawbar()`.
+    /// Execute shared renderer-neutral UI commands with the X11 primitives.
+    ///
+    /// Phase 3 adapts the bar sections rewritten so far (tags, keyboard
+    /// layout). Unsupported command kinds return an error rather than
+    /// silently changing output.
+    pub fn execute_commands(
+        &mut self,
+        m: &Metrics,
+        commands: &[crate::render::commands::Command],
+    ) -> std::result::Result<(), &'static str> {
+        use crate::render::commands::Command;
+        for cmd in commands {
+            match cmd {
+                Command::FillRect { rect, color } => {
+                    self.rect(
+                        rect.x,
+                        rect.y,
+                        rect.w as i32,
+                        rect.h as i32,
+                        color.to_rgba(),
+                    );
+                }
+                Command::GlyphRun {
+                    rect,
+                    lpad,
+                    text,
+                    color,
+                    background,
+                    opacity,
+                    ..
+                } => {
+                    if *opacity != 1.0 {
+                        return Err("X11 bar adapter does not support glyph opacity");
+                    }
+                    if let Some(bg) = background {
+                        let scheme = Scheme {
+                            fg: color.to_rgba(),
+                            bg: bg.to_rgba(),
+                        };
+                        self.text(
+                            m,
+                            rect.x,
+                            rect.y,
+                            rect.w as i32,
+                            rect.h as i32,
+                            *lpad,
+                            text,
+                            scheme,
+                        );
+                    } else {
+                        self.text_transparent(
+                            m,
+                            rect.x,
+                            rect.y,
+                            rect.w as i32,
+                            rect.h as i32,
+                            *lpad,
+                            text,
+                            color.to_rgba(),
+                        );
+                    }
+                }
+                _ => return Err("X11 bar adapter: unsupported render command"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Tags row of dwm's `drawbar()` via the shared bar command model.
     pub fn tags(&mut self, m: &Metrics, w: i32, occ: u32, selected: u32) {
         let bh = self.h as i32;
-        let bh_n = bh - BORDERPX * 2;
-        let lrpad = m.lrpad();
-        self.rect(0, 0, w, bh, col(CLRBORDER));
-        let mut x = BORDERPX;
-        for i in 0..TAGS {
-            let tw = m.textw(TAG_LABEL);
-            let scheme = if occ & 1 << i != 0 {
-                scheme_tag(i)
-            } else {
-                scheme_norm()
-            };
-            self.text(m, x, BORDERPX, tw, bh_n, lrpad / 2, TAG_LABEL, scheme);
-            if selected & 1 << i != 0 {
-                self.rect(
-                    x + ULINEPAD,
-                    bh_n - ULINESTROKE,
-                    tw - ULINEPAD * 2,
-                    ULINESTROKE,
-                    scheme.fg,
-                );
-            }
-            x += tw;
+        let cmds = crate::ui::bar::tags_commands(
+            m,
+            w,
+            bh,
+            occ,
+            selected,
+        );
+        if let Err(err) = self.execute_commands(m, &cmds) {
+            eprintln!("rwm: tags bar adapter: {err}");
         }
-        let lw = m.textw(LAYOUT_SYMBOL);
-        self.text(m, x, 0, lw, bh, lrpad / 2, LAYOUT_SYMBOL, scheme_layout());
     }
 
     /// Title row of dwm's `drawbar()`. The focused window's application icon
@@ -1170,23 +1222,13 @@ impl Drw {
         }
     }
 
-    /// Keyboard layout section.
+    /// Keyboard layout section via the shared bar command model.
     pub fn kb(&mut self, m: &Metrics, w: i32, text: &str, _focused: bool) {
         let bh = self.h as i32;
-        let bh_n = bh - BORDERPX * 2;
-        let scheme = scheme_title();
-        self.rect(0, 0, w, bh, col(CLRBORDER));
-        self.rect(0, BORDERPX, w, bh_n, scheme.bg);
-        self.text(
-            m,
-            0,
-            BORDERPX + VERTPADBAR / 2,
-            w,
-            bh - VERTPADBAR,
-            KBLAYOUTPAD,
-            text,
-            scheme,
-        );
+        let cmds = crate::ui::bar::kb_commands(m, w, bh, text);
+        if let Err(err) = self.execute_commands(m, &cmds) {
+            eprintln!("rwm: kb bar adapter: {err}");
+        }
     }
 
     /// Status2d bar for a custom root-window string. The built-in cells use
