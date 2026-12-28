@@ -200,6 +200,20 @@ impl Metrics {
     }
 }
 
+impl crate::render::text::TextMeasure for Metrics {
+    fn font_height(&self) -> i32 {
+        self.font_h
+    }
+
+    fn lrpad(&self) -> i32 {
+        self.lrpad()
+    }
+
+    fn text_width(&self, text: &str) -> i32 {
+        self.text_width(text)
+    }
+}
+
 pub use crate::config::BORDERPX;
 pub const VERTPADBAR: i32 = 12;
 

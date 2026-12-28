@@ -38,6 +38,26 @@
 - W08/W09 documented-vs-unverified distinctions: see `ARCHITECTURE.md` and `BLOCKERS.md` (multi-output on-screen, VT resume/hotplug, live DBusMenu refresh, game/Vulkan direct scanout, input-to-photon latency, effects mapping remain unverified).
 - Phase 0 probe in `/home/hi/Projects/rwm-bk/docs/wayland-phase0.md` reported i915 capabilities and connectors (read-only source doc; not re-run).
 
+## Phase 3.0 baseline (2026-12-28, branch `refactor/phase3-x11`, worktree `/home/hi/Projects/rwm-phase3`)
+
+- **Fixed baseline test race (commit `c400e41`):** `gl`, `vk`, and `vk_render` tests used module-local locks while mutating process-global `gl_api::VULKAN_ACTIVE`, the Vulkan renderer singleton, and GL loader. Concurrent modules caused cross-dispatch into `vk_render::current_target` with a null surface (panic/abort) and flaky GPU test failures under real `DISPLAY=:0`. Added process-wide `gl_api::GPU_TEST_LOCK` shared by all three modules and an RAII `VulkanTestGuard` restoring EGL dispatch even on unwind.
+- After fix:
+  - `cargo build --offline`: **ok** (dev, 10.61 s).
+  - `cargo build --release --offline`: **ok** (56.40 s warm; first full dependency build was interrupted externally by SIGTERM, retry succeeded).
+  - `cargo test --offline --quiet` under isolated `Xvfb :99 -screen 0 1280x720x24` (`DISPLAY=:99`): **ok — 260 passed, 0 failed, 1 ignored** (0.59 s).
+  - `DISPLAY=:0 cargo test --offline --quiet` (non-destructive GPU/XRender tests; no windows mapped): **ok — 260 passed, 0 failed, 1 ignored** (0.56 s); targeted `gl::tests` 6 passed, `vk_render::tests` 4 passed. Previous 4 failures/abort resolved as test race, not environment failure; no tests skipped.
+- Baseline fixture capture and isolated Xvfb performance/surface evidence are delegated to W16 in worktree `rwm-p3-fixtures`; core extraction delegated to W17 in worktree `rwm-p3-core`.
+
+## Phase 3.1–3.3 incremental refactor checks (2026-12-28, branch `refactor/phase3-x11`)
+
+- Services extraction (`c46a697`): `src/services/{mod,mpris,sound,status,bridge}.rs`; compatibility re-exports preserve legacy paths; `rg` confirms no X11 references under `src/services`.
+- Shared render/UI seams (`1158bf4`, `3417b65`, `dbb476f`, `e6218e3`, `676f7fa`, `f2cdcea`):
+  - `cargo build --offline`: **ok** (clean dev build; no warnings after final title/clock edit).
+  - `Xvfb :95 -screen 0 1280x720x24` + `DISPLAY=:95 cargo test --offline --quiet`: **ok — 286 passed, 0 failed, 1 ignored** (0.54 s) after tags/kb/title/clock adapters and shared hit-region tests; Mesa DRI3 warnings only on Xvfb, no failures/skips.
+  - Independent isolated Xvfb run was used (not live `DISPLAY=:0`); no destructive desktop tests.
+- `src/wm.rs` clipboard handling from W16 is not yet integrated/reviewed; W16 fixture script/baseline and W17 core extraction remain under review.
+- Shared command tests cover exact order/geometry/colors/lpad/scheme values for tags, keyboard layout, title (launcher/icon/no-name) and clock chrome; `render::damage` tests cover Picom max expansion semantics; `render::effects` tests cover strength-6 expansion, glass parameter invalidation, stage ordering, and authoritative curves.
+
 ## Strict gate
 
-- X11 refactor validation (G2) is required before native Wayland/effects/optimization work; those gates remain blocked and no tests for them were started in Phase 1.
+- X11 refactor validation (G2) is required before native Wayland/effects/optimization work; those gates remain blocked and no tests for them were started in Phase 1. Phase 3.0 baseline test race fixed; Phase 3 extraction/refactor/validation gate not yet complete.

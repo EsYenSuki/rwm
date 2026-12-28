@@ -23,14 +23,17 @@ mod icon;
 mod keys;
 mod mpris;
 mod notification;
+mod render;
 mod simd;
 mod sound;
 mod status;
 mod text;
 mod tray;
 mod tree;
+mod ui;
 mod wm;
 mod rwm_bridge;
+mod services;
 
 use std::env;
 use std::error::Error;

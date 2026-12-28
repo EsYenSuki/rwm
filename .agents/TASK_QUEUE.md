@@ -38,7 +38,7 @@ Status legend: pending | in_progress | done | blocked
 | T20 | Independent non-OpenAI review of Phase 2 plan (W15) + integrate findings + commit | W15 `ses_d432344a3ffeUUvSutD4Y5EYhK` / orchestrator | done: approve-with-changes; must-fixes integrated | done (pending commit) |
 | T21 | Phase 3.0 baseline/safety + fixtures + W16 | W16 | pending | done: fixtures script + baseline captured, 260 tests pass ✅ |
 | T22 | Phase 3.1 core extraction + W17 + defect fix | W17 | `ses_d4338f702ffe2Su56IiAHg7J2s` | done: core extracted, 3 defects fixed, 275 tests pass ✅ |
-| T23 | Phase 3.2–3.4 X11 state/UI/renderer refactor + validation/regression gate 3 | Phase 3 workers/orchestrator | pending | in_progress: p3-x11 at `f2cdcea`, 286 tests pass ✅ |
+| T23 | Phase 3.2–3.4 X11 state/UI/renderer refactor + validation/regression gate 3 | Phase 3 workers/orchestrator | pending | in_progress: p3-x11 at `f2cdcea`, 286 tests pass ✅; integration in progress |
 | T24 | Phase 4 nested/native Wayland + DRM/planes/cursors/sync/XWayland + gate 4 | Phase 4 workers/orchestrator | pending | blocked by gate 3 |
 | T25 | Phase 5 enabled Picom effects compatibility + gate 5 | Phase 5 workers/orchestrator | pending | blocked by gate 4 |
 | T26 | Phase 6 optimization/comparative validation + gate 6 | Phase 6 workers/orchestrator | pending | blocked by gate 5 |
