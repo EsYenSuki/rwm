@@ -551,6 +551,9 @@ mod tests {
         let cname = CString::new(name).unwrap();
         let dpy = unsafe { xlib::XOpenDisplay(cname.as_ptr()) };
         assert!(!dpy.is_null(), "cannot open X display");
+        let _guard = crate::gl_api::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut surface = VkSurface::new(dpy, ptr::null_mut(), 64, 64)
             .expect("Vulkan zero-copy DRI3 surface creation");
         assert_eq!(surface.size(), (64, 64));

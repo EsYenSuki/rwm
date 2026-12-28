@@ -1629,14 +1629,16 @@ impl Wm {
             (Drw::new(dpy, screen, root as x11::xlib::Window)?, false)
         };
         let mut clipboard = crate::clipboard::Clipboard::new(&conn, root)?;
-        clipboard.prepare(
+        if let Err(err) = clipboard.prepare(
             dpy,
             screen,
             root as x11::xlib::Window,
             finder_argb_visual_ptr,
             finder_argb_colormap as u64,
             finder_argb_depth as u32,
-        )?;
+        ) {
+            eprintln!("rwm: clipboard GL unavailable: {err}");
+        }
         let clock_level = if config::CLOCK_ANIMATE {
             Some(crate::sound::start())
         } else {

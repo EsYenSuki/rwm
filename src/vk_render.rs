@@ -2339,9 +2339,27 @@ mod tests {
     use ash::vk::Handle;
     use crate::gl_api;
     use ash::vk;
-    use std::sync::Mutex;
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::gl_api::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Activates Vulkan dispatch for a test and always restores EGL dispatch
+    /// on drop, including when an assertion unwinds.
+    struct VulkanTestGuard;
+
+    impl VulkanTestGuard {
+        fn new() -> Self {
+            gl_api::set_vulkan_active(true);
+            Self
+        }
+    }
+
+    impl Drop for VulkanTestGuard {
+        fn drop(&mut self) {
+            gl_api::set_vulkan_active(false);
+        }
+    }
 
     /// Headless Vulkan surface (no DRI3/X11 pixmap) for testing the render
     /// pipelines and verifying pixels via a test-only copy to host memory.
@@ -2660,14 +2678,14 @@ mod tests {
 
     #[test]
     fn vulkan_quad_texture_and_bloom() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_lock();
         if core().is_err() {
             eprintln!("skipping Vulkan renderer test: no Vulkan driver available");
             return;
         }
         let headless = HeadlessSurface::new(64, 64).unwrap();
         let surface = headless.surface(std::ptr::null_mut());
-        gl_api::set_vulkan_active(true);
+        let _vulkan = VulkanTestGuard::new();
         set_surface(&surface);
         let c = gl_api::compat().unwrap();
 
@@ -2757,20 +2775,19 @@ mod tests {
         // The test-owned HeadlessSurface frees the Vulkan objects; don't let
         // VkSurface::drop destroy the same handles a second time.
         std::mem::forget(surface);
-        gl_api::set_vulkan_active(false);
         headless.destroy();
     }
 
     #[test]
     fn vulkan_icon_into_bloom_fbo() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_lock();
         if core().is_err() {
             eprintln!("skipping Vulkan test: no Vulkan driver available");
             return;
         }
         let headless = HeadlessSurface::new(64, 64).unwrap();
         let surface = headless.surface(std::ptr::null_mut());
-        gl_api::set_vulkan_active(true);
+        let _vulkan = VulkanTestGuard::new();
         set_surface(&surface);
         let c = gl_api::compat().unwrap();
 
@@ -2852,7 +2869,6 @@ mod tests {
         }
         end_frame_before_surface_drop();
         std::mem::forget(surface);
-        gl_api::set_vulkan_active(false);
         headless.destroy();
     }
     #[test]
@@ -2999,7 +3015,7 @@ mod tests {
     /// support-radius math and the bounded source clear against visual drift.
     #[test]
     fn bloom_scissor_matches_unrestricted_pixels() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = test_lock();
         if core().is_err() {
             eprintln!("skipping Vulkan test: no Vulkan driver available");
             return;
@@ -3007,7 +3023,7 @@ mod tests {
         let w = 128u32;
         let headless = HeadlessSurface::new(w, w).unwrap();
         let surface = headless.surface(std::ptr::null_mut());
-        gl_api::set_vulkan_active(true);
+        let _vulkan = VulkanTestGuard::new();
         set_surface(&surface);
         let c = gl_api::compat().unwrap();
 
@@ -3141,7 +3157,6 @@ mod tests {
         }
         end_frame_before_surface_drop();
         std::mem::forget(surface);
-        gl_api::set_vulkan_active(false);
         headless.destroy();
     }
 
