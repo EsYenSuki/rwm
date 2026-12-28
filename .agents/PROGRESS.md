@@ -68,5 +68,17 @@
 - All three worktrees committed and integrated into `refactor/phase2-planning`:
   - Fixtures merged via `fc92ebd`: scripts/x11_fixtures.py, surfaces.json, EGL non-fatal path
   - Core merged via `515e67d`: src/core/ directory, compat re-exports
-  - X11 UI merge in progress: resolving conflicts in .agents/ files
+  - X11 UI merge via `14c8922`: services migration, render contracts, bar model, UI adapters
+
+## 2026-12-28 — Phase 3 integration complete (current session)
+
+- All three Phase 3 worktrees fully integrated into `refactor/phase2-planning`:
+  - Fixtures: `fc92ebd` — X11 compatibility fixtures, script, baseline surface data
+  - Core: `515e67d` + `cc082c0` — pure backend-neutral core (geometry, tree, actions, rules)
+  - X11 UI: `14c8922` — services migration, render contracts, bar/UI refactor
+  - Keysym fix: `09a27a8` — bindings parity test expected values corrected
+- **296 tests pass, 0 failed, 1 ignored** (up from 270 base)
+- Dev and release builds clean (9 warnings: unused re-exports expected during phased migration)
+- `main` branch untouched. No OpenAI calls.
+- Next: Phase 3.4 X11 validation/regression gate 3 requires actual X11 desktop testing with Picom.
 - Integration merge conflict: `.agents/PROGRESS.md` and `.agents/TASK_QUEUE.md` had divergent agent log entries. Keeping both versions (HEAD recovery notes + x11_merge Phase 3.0/3.2/3.3 details).
