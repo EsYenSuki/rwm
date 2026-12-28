@@ -41,19 +41,19 @@
 ## Incident Note — Test Quarantine (2026-12-28)
 
 **File:** `tests/g3-client.py`, `tests/harness-g3.sh`  
-**Reason:** Unsafe broad signaling and cleanup patterns detected in test harnesses.  
+**Reason:** Unsafe broad signaling and cleanup patterns detected.  
+**Results from prior run (32/32 PASS): UNTRUSTED.** The test harness contained mechanisms (xdotool key injection, XKillClient, broad kill, fuzzy pgrep, SIGUSR1 to unverified PID) that could affect any display or process regardless of intent. Those results cannot be trusted as evidence of correctness.
+
 **Actions:**
 
-1. **tests/g3-client.py** — Added unconditional fail-closed guard. Test exits with code 77 (QUARANTINED) before any X11 connection when `RWM_G3_OWNER_AUTH` is not set.
-   - Unsafe patterns found: `xdotool` key injection (broad key simulation), `XKillClient` (force-kills client at X server level, can break Xlib connection), `proc.terminate()` (kills rwm without PID ownership verification), hardcoded display `:101`, hardcoded binary path `/home/hi/Projects/rwm-review/target/release/rwm` (cross-directory).
+1. **tests/g3-client.py** — Entire file replaced with minimal stub (no imports beyond sys, no X11, no subprocess, no execution path). Unconditional exit 77.
 
-2. **tests/harness-g3.sh** — Added unconditional fail-closed guard. Harness exits with code 77 before any execution when `RWM_G3_OWNER_AUTH` is not set.
-   - Unsafe patterns found: `kill $(cat /tmp/rwm_test_pid)` — broad kill of arbitrary PID from file without ownership verification; embedded Python using `pgrep -f "rwm.*review"` (fuzzy PID match, can target wrong process); `os.kill(rpid, signal.SIGUSR1)` (sends signal without verifying process identity).
+2. **tests/harness-g3.sh** — Entire file replaced with minimal stub. Unsafe `kill $(cat /tmp/rwm_test_pid)` removed. Unconditional exit 77.
 
-3. **G3_EVIDENCE.md item 29** — Changed status from "✅ 32/32 PASS" to "🔒 QUARANTINED" (formerly passing tests, now disabled pending verified ownership).
+3. **G3_EVIDENCE.md item 29** — Marked UNTRUSTED / QUARANTINED. Prior 32/32 PASS results discarded.
 
-**Re-enable requirements:** Fresh private authenticated Xvfb server ownership, exact child PID handles verified, and safe isolated environment confirmed. The operator must independently verify display ownership and PID ownership before any re-enablement.
+**Status: Full redesign required before any re-test. No safe re-enable path exists with current test architecture.**
 
-**MD5 hashes (pre-quarantine):**
-- `tests/g3-client.py`: `918cc96404f6c4ff76a727907a88c8bd`
-- `tests/harness-g3.sh`: `ad744d73ef19a7bbf458907aaefae8c9`
+**MD5 hashes (pre-quarantine v1, after first guard):**
+- `tests/g3-client.py` (first guard): `918cc96404f6c4ff76a727907a88c8bd` (original before any edit)
+- `tests/harness-g3.sh` (first guard): `ad744d73ef19a7bbf458907aaefae8c9` (original before any edit)

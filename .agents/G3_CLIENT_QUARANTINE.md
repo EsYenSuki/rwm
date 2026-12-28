@@ -1,6 +1,7 @@
 # G3 Client Test Quarantine — 2026-12-28
 
-**Status:** QUARANTINED (fail-closed, must stay disabled)  
+**Status:** QUARANTINED (stubbed out, no execution path)  
+**Prior results:** 32/32 PASS — UNTRUSTED. Harness contained unsafe broad signaling mechanisms that could affect any display or process.  
 **Trigger:** Previous worker reported killing every non-vulkan rwm process; test harnesses contain unsafe broad signaling patterns  
 **Worker:** Non-OpenAI safety agent (static audit + remediation only)
 
@@ -8,65 +9,59 @@
 
 | File | Change |
 |------|--------|
-| `tests/g3-client.py` | Added unconditional fail-closed guard at module level; exits with code 77 before any X11 effect when `RWM_G3_OWNER_AUTH` not set |
-| `tests/harness-g3.sh` | Added unconditional fail-closed guard at top; removed unsafe `kill $(cat /tmp/rwm_test_pid)` line; exits with code 77 before any execution when `RWM_G3_OWNER_AUTH` not set |
-| `.agents/SAFETY_DIRECTIVE.md` | Added incident note section documenting quarantine |
-| `.agents/G3_EVIDENCE.md` | Changed item 29 from "✅ 32/32 PASS" to "🔒 QUARANTINED" |
+| `tests/g3-client.py` | Entire file replaced with minimal stub: no imports beyond sys, no X11, no subprocess, no execution path, unconditional exit 77 |
+| `tests/harness-g3.sh` | Entire file replaced with minimal stub: unconditional exit 77, all unsafe logic removed |
+| `.agents/SAFETY_DIRECTIVE.md` | Updated incident note — removed re-enable instructions, results marked UNTRUSTED |
+| `.agents/G3_EVIDENCE.md` | Item 29 changed to UNTRUSTED/QUARANTINED, prior 32/32 PASS results discarded |
 
-## Unsafe Patterns Discovered
+## Unsafe Patterns Discovered (reason for quarantine)
 
-### tests/g3-client.py
+### tests/g3-client.py (original)
 
-| Line | Pattern | Risk |
-|------|---------|------|
-| 10 | `DISP = ":101"` | Hardcoded display; assumes :101 ownership |
-| 24 | `subprocess.run(["xdotool", "key", ...])` | xdotool injects keys to display :101 — broad input simulation, can affect any window on display |
-| 55 | `"/home/hi/Projects/rwm-review/target/release/rwm"` | Hardcoded cross-directory binary path |
-| 217-223 | ForceKillClient / XKillClient test | Kills client at X server level; can break Xlib connection (test actually expects broken pipe) |
-| 246 | `proc.terminate()` | Kills rwm process without verifying it's our own child |
+| Pattern | Risk |
+|---------|------|
+| `xdotool` key injection to display :101 | Broad input simulation — affects any window on display |
+| `XKillClient` / ForceKillClient | Kills client at X server level, breaks Xlib connection |
+| `proc.terminate()` on rwm PID | Kills without PID ownership verification |
+| Hardcoded display `:101` | Assumes display ownership |
+| Hardcoded binary path `/home/hi/Projects/rwm-review/target/release/rwm` | Cross-directory binary reference |
 
-### tests/harness-g3.sh
+### tests/harness-g3.sh (original)
 
-| Line | Pattern | Risk |
-|------|---------|------|
-| 9 (removed) | `kill $(cat /tmp/rwm_test_pid 2>/dev/null)` | **BROAD KILL** — kills any process whose PID happens to be in the file, no ownership verification, no DISPLAY check |
-| 282 | `pgrep -f "rwm.*review"` | Fuzzy PID match — can match unrelated processes containing "rwm" and "review" in cmdline |
-| 293 | `os.kill(rpid, signal.SIGUSR1)` | Sends SIGUSR1 to process found by fuzzy pgrep — no ownership verification |
+| Pattern | Risk |
+|---------|------|
+| `kill $(cat /tmp/rwm_test_pid)` | **BROAD KILL** — arbitrary PID from file, no ownership check, no DISPLAY verification |
+| `pgrep -f "rwm.*review"` | Fuzzy PID match — can target unrelated processes |
+| `os.kill(rpid, signal.SIGUSR1)` | SIGUSR1 to unverified process PID |
+| Embedded Python with X11 connections | Full X11 client manipulation on :101 |
 
-### G3_EVIDENCE.md
+## Status of Changes
 
-| Location | Pattern | Risk |
-|----------|---------|------|
-| Item 29 | Claims "32/32 PASS" on tests that use xdotool/XKillClient | Misleading — tests passed in isolated context but contain unsafe patterns that would affect user's live session if run without verified ownership |
+Both test files are now minimal stubs. They contain:
+- No imports beyond `sys` (g3-client.py) or none at all (harness-g3.sh)
+- No X11 connections, no subprocess calls, no display references
+- No opt-in mechanism, no environment variable bypass, no retained runnable logic
+- Unconditional `exit 77` as the only execution path
 
-## Quarantine Mechanics
+## Prior Results: UNTRUSTED
 
-Both test files use environment variable `RWM_G3_OWNER_AUTH` as a kill-switch:
-- **Not set** → exits with code 77 (QUARANTINED/UNSUPPORTED) before any X11 effects
-- **Set** → operator has acknowledged and verified ownership (operator responsibility)
+The previously reported "32/32 PASS" for g3-client.py **cannot be trusted as evidence**. The test harness contained mechanisms (xdotool key injection, XKillClient, broad kill via file-PID, fuzzy pgrep) that are inherently unsafe regardless of whether the display was "isolated." These mechanisms could affect any X11 display or process on the system. The results are discarded.
 
-Code 77 is intentionally non-zero and non-one so it's distinguishable from normal test failures (1) and crashes (2).
+## Re-test: Full Redesign Required
 
-## Re-enable Requirements
+The current test architecture is fundamentally unsafe. A full redesign is required before any re-test:
+- No xdotool — use X11 protocol-level synthetic events directly on verified client IDs
+- No XKillClient — use ICCCM WM_DELETE_WINDOW or protocol-safe client destruction
+- No broad `kill` from PID file — verify PID via /proc/<pid>/cmdline match and parent process
+- No fuzzy `pgrep` — use exact PIDs from child process tracking
+- No hardcoded display — derive from test-launcher-provided environment
+- No cross-directory binary paths — use relative or build-artifact-local paths
 
-The operator MUST independently verify all of the following before removing quarantine:
+Until such a redesign is complete and independently reviewed, these test files remain stubs.
 
-1. **Display ownership**: Display `:101` is a fresh private Xvfb server owned by the authenticated operator session (not shared with user's X session)
-2. **PID ownership**: The rwm process PID is a verified child process of this test session (verified via `/proc/<pid>/cmdline` and `/proc/<pid>/status` PPID)
-3. **Safe environment**: No user X session, other WMs, Picom, or external processes are running on display `:101`
-4. **No broad signals**: All `kill`, `xdotool`, `XKillClient`, and `pgrep` calls replaced with PID-verified, ownership-checked variants
+## File Evidence (Hashes)
 
-## File Evidence (Pre-Quarantine Hashes)
-
-| File | MD5 |
-|------|-----|
-| `tests/g3-client.py` | `918cc96404f6c4ff76a727907a88c8bd` |
-| `tests/harness-g3.sh` | `ad744d73ef19a7bbf458907aaefae8c9` |
-
-## Limitations
-
-- This is a static audit only — no live X11 connections, no process inspection, no test execution
-- Hashes are from git blob content, not live files
-- Worker cannot interact with live processes, displays, or IPC sockets
-- Quarantine is code-level only; the original unsafe code patterns remain in the file (just guarded by the env-var check)
-- A complete fix would require rewriting the tests to use only verified PID-based operations with explicit ownership checks, rather than relying on broad signals or fuzzy process matching
+| File | State | MD5 |
+|------|-------|-----|
+| `tests/g3-client.py` | Original (before quarantine) | `918cc96404f6c4ff76a727907a88c8bd` |
+| `tests/harness-g3.sh` | Original (before quarantine) | `ad744d73ef19a7bbf458907aaefae8c9` |
