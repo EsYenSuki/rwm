@@ -22,7 +22,7 @@ Derived from `.agents/PHASE2_PLAN.md` and Phase 1/2 evidence. These are implemen
 - Platform requests are asynchronous: emit request, return observations/success/failure as events; policy never assumes success.
 - Each output independently owns tag selection, layout view, damage history, presentation scheduling, and plane/scanout policy; no global frame barrier.
 - One injectable monotonic clock owned by shared app/state drives both animation elapsed time and the existing 16 ms bar cadence (production `std::time::Instant`; tests controllable). No separate animation vs bar clocks; animations advance only when required.
-- Damage expansion contract: blur/glass damage expands by Picom-equivalent blur size including `ceil(strength*3.6)` and configured noise radius, with buffer-age diffing; glass strength/aberration/distance/zoom/zoom-follow-mouse/anchor/blur-gradient changes force full damage (details/tolerances verified in Phase 5 against `PICOM_COMPATIBILITY.md`; Phase 3 seam only).
+- Damage expansion contract: blur/glass damage expands by Picom-equivalent blur size with buffer-age diffing. Verified Picom `backend/gl/blur.c:1507-1513` expands the intermediate region by `max(blur_expand, ceil(strength*3.6), noise_radius)` (the terms are a maximum, not a sum; dual-kawase strength 6 gives `expand=49`). Glass strength/aberration/distance/zoom/zoom-follow-mouse/anchor/blur-gradient changes force full damage (details/tolerances verified in Phase 5 against `PICOM_COMPATIBILITY.md`; Phase 3 seam only, no X11 behavior change).
 
 ## Configuration/rules/effects contracts
 
