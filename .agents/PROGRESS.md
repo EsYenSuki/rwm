@@ -129,3 +129,14 @@
 - Release build: 42.24s, 9 warnings (all expected during phased migration)
 - Evidence captured in `.agents/PHASE3_REGRESSION_TEST.md`
 - Integration merge conflict: `.agents/PROGRESS.md` and `.agents/TASK_QUEUE.md` had divergent agent log entries. Keeping both versions (HEAD recovery notes + x11_merge Phase 3.0/3.2/3.3 details).
+
+## 2026-12-28 — Phase 3 remaining work (not blocking Phase 4)
+
+- **TAG/TagSet extraction**: TAG_COUNT, TAGMASK, and tag bitmasks still in core/actions.rs; no dedicated `TagSet` type. Planned for Phase 3.5 or Phase 4 refinement.
+- **Wm→AppState state extraction**: The large Wm struct in wm.rs still owns shared state (outputs, tags, clients, focus, stacking, floating, layers, UI). This is a Phase 3 ongoing extraction that will be refined in Phase 4 when the shared AppState module is created.
+
+## 2026-12-28 — Phase 3 gate closed; Phase 4 starting
+
+- Phase 3 gate requirements satisfied per PHASE2_PLAN.md and CONTRACTS.md
+- All independent reviewers passed (R1: PASS, R2: 6/6 PASS, R3: 6/6 PASS, R4: 6/6 PASS)
+- Next: Phase 4 — Smithay/native Wayland compositor implementation with DRM/KMS/cursors/sync/XWayland
