@@ -780,7 +780,8 @@ pub struct Monitor {
 }
 
 use crate::ui::bar::{
-    bar_widths, centered_bar_x, clock_bar_rect, tags_width, BarWidths, BarWidthsInput,
+    bar_widths, centered_bar_x, clock_bar_rect, place_bar, tags_width, BarLayoutInput, BarWidths,
+    BarWidthsInput,
 };
 
 /// Cache key for pixels drawn into a bar window. `edge_left`/`edge_right` are
@@ -3998,18 +3999,46 @@ impl Wm {
         }
 
         let b = self.barwidths(mi);
-        let lx = if FLOATBAR { m.wx + m.gaps.ov } else { m.wx };
-        let rx = self.rightbar_x(mi);
+        let tray_w = self.tray_width(mi);
+        let clock_text_w = self.metrics.text_width(&self.clock) + 2 * CLOCKPAD;
+        let placement = place_bar(&BarLayoutInput {
+            monitor_x: m.wx,
+            monitor_w: m.ww,
+            bar_y: m.by,
+            bar_h: bh,
+            gaps_ov: m.gaps.ov,
+            widths: b,
+            tray_width: tray_w,
+            clock_text_width: clock_text_w,
+            extra_left: self.clock_left_extra(mi),
+            extra_right: self.clock_right_extra(mi),
+        });
 
-        self.place_cached(m.barwin, lx, m.by, b.tw, bh)?;
+        self.place_cached(
+            m.barwin,
+            placement.tags.x,
+            placement.tags.y,
+            placement.tags.w as i32,
+            placement.tags.h as i32,
+        )?;
         self.set_mapped(m.barwin, true)?;
 
-        let kx = lx + b.tw + BARGAP;
-        self.place_cached(m.barkbwin, kx, m.by, b.kw, bh)?;
+        self.place_cached(
+            m.barkbwin,
+            placement.kb.x,
+            placement.kb.y,
+            placement.kb.w as i32,
+            placement.kb.h as i32,
+        )?;
         self.set_mapped(m.barkbwin, true)?;
 
-        let titlex = kx + b.kw + BARGAP;
-        self.place_cached(m.bartitlewin, titlex, m.by, b.tlw, bh)?;
+        self.place_cached(
+            m.bartitlewin,
+            placement.title.x,
+            placement.title.y,
+            placement.title.w as i32,
+            placement.title.h as i32,
+        )?;
         self.set_mapped(m.bartitlewin, true)?;
 
         let finder_center = mi == self.selmon && self.finder.is_active();
@@ -4093,13 +4122,22 @@ impl Wm {
         } else {
             bh
         };
-        self.place_cached(m.barrightwin, rx, m.by, b.rw, right_h)?;
+        self.place_cached(
+            m.barrightwin,
+            placement.right.x,
+            placement.right.y,
+            placement.right.w as i32,
+            right_h,
+        )?;
         self.set_mapped(m.barrightwin, true)?;
 
         if mi == self.selmon {
-            let tw = self.tray_width(mi);
-            self.place_cached(self.tray.window, self.tray_x(mi), m.by, tw.max(1), bh)?;
-            self.set_mapped(self.tray.window, tw > 0)?;
+            let tray_x = placement
+                .tray
+                .map(|r| r.x)
+                .unwrap_or(placement.bar_right);
+            self.place_cached(self.tray.window, tray_x, m.by, tray_w.max(1), bh)?;
+            self.set_mapped(self.tray.window, tray_w > 0)?;
         }
         Ok(())
     }
