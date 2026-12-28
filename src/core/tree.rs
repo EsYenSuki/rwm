@@ -8,17 +8,14 @@ use std::collections::HashSet;
 
 use crate::core::geometry::{first_len, Gaps, Rect};
 
+// Dwindle split parameters (from original config.rs).
+// These are tree-specific and belong in the core tree module.
+pub const DWINDLE_SPLIT_WIDTH_MULTIPLIER: f64 = 1.0;
+pub const DWINDLE_DEFAULT_SPLIT_SHARE: f64 = 0.5;
+
 /// Backend-neutral handle for a window (or other leaf).  X11 callers treat it
 /// as `u32`; future backends can use any stable numeric ID.
 pub type LeafId = u32;
-
-/// Default even-share ratio for dwindle splits (used by `insert()`).
-pub const DWINDLE_DEFAULT_SPLIT_SHARE: f64 = 0.5;
-
-/// Default width-to-height ratio at which a tile is considered wide enough to
-/// split side-by-side (original code used `first_len(0, 0.0)` which is 0,
-/// making side_by_side always true).
-pub const DWINDLE_SPLIT_WIDTH_MULTIPLIER: f64 = 0.0;
 
 /// Binary split tree.  Leaves that are not in `vis` take no space, so a hidden
 /// window's sibling gets the whole parent area.
@@ -156,7 +153,7 @@ impl Node {
     }
 
     /// Replaces the leaf `target` with an even dwindle split holding `target`
-    /// and `new`.  Uses the default `DWINDLE_DEFAULT_SPLIT_SHARE` ratio.
+    /// and `new`.  Uses the default even share ratio from config.
     pub fn insert(
         &mut self,
         target: LeafId,
@@ -164,7 +161,13 @@ impl Node {
         new_first: bool,
         side_by_side: bool,
     ) -> bool {
-        self.insert_with_ratio(target, new, new_first, side_by_side, DWINDLE_DEFAULT_SPLIT_SHARE)
+        self.insert_with_ratio(
+            target,
+            new,
+            new_first,
+            side_by_side,
+            DWINDLE_DEFAULT_SPLIT_SHARE,
+        )
     }
 
     /// Replaces the leaf `target` with a split holding `target` and `new`. The
@@ -831,13 +834,9 @@ pub fn resize_tiled(
 /// split left/right, tall tiles split top/bottom, and the pointer's half decides
 /// whether the new window becomes the first (left/top) or second child.
 ///
-/// `split_width_multiplier` is the ratio threshold at which a tile is
-/// considered wide enough to split side-by-side.  The original code used
-/// `first_len(0, 0.0)` which is always 0, making `side_by_side` always true.
-///
 /// Returns `(new_first, side_by_side)`.
-pub fn split_for_drop(rect: Rect, (px, py): (i32, i32), split_width_multiplier: f64) -> (bool, bool) {
-    let side_by_side = rect.w as f64 > rect.h as f64 * split_width_multiplier;
+pub fn split_for_drop(rect: Rect, (px, py): (i32, i32)) -> (bool, bool) {
+    let side_by_side = rect.w as f64 > rect.h as f64 * DWINDLE_SPLIT_WIDTH_MULTIPLIER;
     let new_first = if side_by_side {
         px < rect.x + (rect.w / 2) as i32
     } else {
@@ -1682,9 +1681,8 @@ mod tests {
             w: 1920,
             h: 1080,
         };
-        // Original code always used side_by_side=true (first_len(0,0.0)=0).
-        assert_eq!(split_for_drop(wide, (300, 700), 0.0), (true, true));
-        assert_eq!(split_for_drop(wide, (1500, 700), 0.0), (false, true));
+        assert_eq!(split_for_drop(wide, (300, 700)), (true, true));
+        assert_eq!(split_for_drop(wide, (1500, 700)), (false, true));
 
         let tall = Rect {
             x: 100,
@@ -1692,9 +1690,8 @@ mod tests {
             w: 960,
             h: 1080,
         };
-        // Same: always side_by_side=true, but new_first depends on cursor x.
-        assert_eq!(split_for_drop(tall, (500, 400), 0.0), (true, true));
-        assert_eq!(split_for_drop(tall, (500, 900), 0.0), (true, true));
+        assert_eq!(split_for_drop(tall, (500, 400)), (true, false));
+        assert_eq!(split_for_drop(tall, (500, 900)), (false, false));
     }
 
     #[test]
@@ -1737,7 +1734,7 @@ mod tests {
             assert_eq!(leaves, vec![(b, screen)]);
 
             let (target, rect) = leaves[0];
-            let (new_first, side_by_side) = split_for_drop(rect, (200, 500), 0.5);
+            let (new_first, side_by_side) = split_for_drop(rect, (200, 500));
             assert!(new_first);
             assert!(side_by_side);
             assert!(tree.insert_with_ratio(target, a, new_first, side_by_side, 0.5));

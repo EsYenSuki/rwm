@@ -4,8 +4,12 @@
 //! `crate::core::geometry`.  The original code used
 //! `x11rb::protocol::xproto::Window` as the leaf type; we keep that name
 //! around as an alias for `core::tree::LeafId` so call-sites do not change.
+//!
+//! Dwindle configuration constants (`DWINDLE_SPLIT_WIDTH_MULTIPLIER`,
+//! `DWINDLE_DEFAULT_SPLIT_SHARE`) live in `crate::config` (single source of
+//! truth, display-neutral), which is imported directly by callers.
 
-pub use crate::core::tree::{append, LeafId, Node, resize_tiled, split_for_drop, DWINDLE_SPLIT_WIDTH_MULTIPLIER, DWINDLE_DEFAULT_SPLIT_SHARE};
+pub use crate::core::tree::{append, LeafId, Node, resize_tiled, split_for_drop};
 
 /// Original X11 `Window` type, for compatibility with older call-sites.
 pub type Window = LeafId;

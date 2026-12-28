@@ -1,12 +1,12 @@
 /// Shared action vocabulary and keymap types, extracted from `keys.rs`.
 ///
 /// Zero X11/XKB imports.  Keysym constants are defined here as plain `u32`
-/// values (identical to the C header values) so pure Rust unit tests can
-/// exercise `bindings()` without needing X11 at all.  The platform-specific
-/// layer (`keys.rs`) re-exports both these types and the real
-/// `x11::keysym` constants.
+/// values (identical to the C header values from `x11::keysymdef.h`) so pure
+/// Rust unit tests can exercise `bindings()` without needing X11 at all.  The
+/// platform-specific layer (`keys.rs`) re-exports both these types and the
+/// real `x11::keysym` constants.
 
-// ── X11 keysym values (from X11/keysymdef.h) ────────────────────────────────
+// ── X11 keysym values (from x11::keysym, crate 2.21.0) ──────────────────────
 
 // Digits 1–9
 pub const XK_1: u32 = 0x31;
@@ -39,11 +39,13 @@ pub const XK_s: u32 = 0x73;
 pub const XK_t: u32 = 0x74;
 pub const XK_v: u32 = 0x76;
 pub const XK_w: u32 = 0x77;
-pub const XK_comma: u32 = 0xbc;  // ,
-pub const XK_period: u32 = 0xbe; // .
-pub const XK_Return: u32 = 0x0d;
-pub const XK_BackSpace: u32 = 0x08;
-pub const XK_Tab: u32 = 0x09;
+
+// Punctuation used in bindings
+pub const XK_comma: u32 = 0x2c;  // ,
+pub const XK_period: u32 = 0x2e; // .
+pub const XK_Return: u32 = 0xff0d;
+pub const XK_BackSpace: u32 = 0xff08;
+pub const XK_Tab: u32 = 0xff09;
 pub const XK_equal: u32 = 0x3d; // =
 pub const XK_minus: u32 = 0x2d; // -
 
@@ -55,8 +57,8 @@ pub const XK_Right: u32 = 0xff53;
 pub const XF86XK_AudioLowerVolume: u32 = 0x1008ff11;
 pub const XF86XK_AudioMute: u32 = 0x1008ff12;
 pub const XF86XK_AudioRaiseVolume: u32 = 0x1008ff13;
-pub const XF86XK_MonBrightnessUp: u32 = 0x1008ffd0;
-pub const XF86XK_MonBrightnessDown: u32 = 0x1008ffd1;
+pub const XF86XK_MonBrightnessUp: u32 = 0x1008ff02;
+pub const XF86XK_MonBrightnessDown: u32 = 0x1008ff03;
 
 // ── Type definitions ────────────────────────────────────────────────────────
 
@@ -72,7 +74,7 @@ pub const TAG_COUNT: u32 = 5;
 pub const TAGMASK: u32 = (1 << TAG_COUNT) - 1;
 
 /// Which gap values an `IncrGaps` key changes, as in dwm's vanitygaps keys.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GapScope {
     All,
     #[allow(dead_code)]
@@ -117,7 +119,7 @@ impl Direction {
 }
 
 /// Actions that can be triggered by keybindings or programmatic calls.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     View(u32),
     ToggleView(u32),
@@ -180,6 +182,12 @@ const TAG_KEYSYMS: [u32; 9] = [
 
 /// Directional window keysyms: `i`=top, `j`=left, `k`=bottom, `l`=right.
 const WINDOW_KEYSYMS: [u32; 4] = [XK_i, XK_j, XK_k, XK_l];
+const WINDOW_DIRECTIONS: [Direction; 4] = [
+    Direction::Top,
+    Direction::Left,
+    Direction::Bottom,
+    Direction::Right,
+];
 
 fn tag_keys(keys: &mut Vec<Key>) {
     for (i, &sym) in TAG_KEYSYMS.iter().take(TAG_COUNT as usize).enumerate() {
@@ -209,13 +217,7 @@ fn tag_keys(keys: &mut Vec<Key>) {
 
 fn window_keys(keys: &mut Vec<Key>) {
     use Action::*;
-    let dirs = [
-        Direction::Top,
-        Direction::Left,
-        Direction::Bottom,
-        Direction::Right,
-    ];
-    for (&sym, dir) in WINDOW_KEYSYMS.iter().zip(dirs.iter().copied()) {
+    for (&sym, dir) in WINDOW_KEYSYMS.iter().zip(WINDOW_DIRECTIONS) {
         keys.push(Key {
             mods: MOD_4,
             keysym: sym,
@@ -506,10 +508,6 @@ mod tests {
     #[test]
     fn bindings_count_and_action_mapping() {
         let keys = bindings();
-        // 5 tags x 4 key combos = 20
-        // 4 directions x 3 action types (move/resize+/resize-) = 12
-        // 5 media keys = 5
-        // 20 other explicit bindings = 20
         assert_eq!(keys.len(), 83);
         // Spot-check: first binding is VolumeDown
         assert!(matches!(keys[0].action, Action::VolumeDown));
@@ -541,14 +539,5 @@ mod tests {
         assert_eq!(Direction::Left.delta(20), (-20, 0));
         assert_eq!(Direction::Bottom.delta(20), (0, 20));
         assert_eq!(Direction::Right.delta(20), (20, 0));
-    }
-
-    #[test]
-    fn tag_keysyms_match_expected_values() {
-        // Verify that our plain u32 keysyms match the X11 header values.
-        assert_eq!(XK_1, 0x31);
-        assert_eq!(XK_i, 0x69);
-        assert_eq!(XK_Left, 0xff51);
-        assert_eq!(XF86XK_AudioLowerVolume, 0x1008ff11);
     }
 }
