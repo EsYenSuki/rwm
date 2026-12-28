@@ -30,6 +30,7 @@ mod tray;
 mod tree;
 mod wm;
 mod rwm_bridge;
+mod services;
 
 use std::env;
 use std::error::Error;
