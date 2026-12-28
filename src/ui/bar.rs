@@ -560,6 +560,72 @@ pub fn mpris_transport_hit(panel_width: i32, x: i32) -> bool {
         || (x >= next_x && x < next_x + control_w)
 }
 
+/// Unified bar layout pipeline.
+///
+/// Computes bar widths from the input, places each section, then emits the
+/// render commands for every bar section in order.  Backend adapters call
+/// this function to get the full bar layout and command stream — tags, title,
+/// keyboard layout, status, clock — all in one pass.
+///
+/// Returns `(placement, commands)` where `placement` is the computed `Rect`s
+/// for each section and `commands` is the ordered list of render commands
+/// for the bar.  This is the single entry point for bar layout/commands,
+/// shared between X11 and future backends.
+pub fn draw_bar(
+    m: &dyn crate::render::text::TextMeasure,
+    input: &BarLayoutInput,
+    occupied: u32,
+    selected: u32,
+    title: Option<&str>,
+    kb_text: &str,
+) -> (BarPlacement, Vec<crate::render::commands::Command>) {
+    let placement = place_bar(input);
+
+    // Emit commands for every section in layout order.
+    let mut commands: Vec<crate::render::commands::Command> = Vec::new();
+
+    // Tags (always present)
+    commands.extend(tags_commands(m, input.widths.tw, input.bar_h, occupied, selected));
+
+    // Title (always present, empty string when no window)
+    commands.extend(title_commands(m, input.widths.tlw, input.bar_h, title, None));
+
+    // Keyboard layout (always present)
+    commands.extend(kb_commands(m, input.widths.kw, input.bar_h, kb_text));
+
+    // Status (may be empty)
+    commands.extend(status_commands(m, None));
+
+    // Clock (always present)
+    commands.extend(clock_bar_commands(input.widths.rw, input.bar_h));
+
+    // Center (may be absent)
+    if placement.center_bar.is_some() {
+        commands.extend(center_commands(m, &placement, &input.widths));
+    }
+
+    (placement, commands)
+}
+
+/// Emit render commands for the status section.
+pub(crate) fn status_commands(
+    _m: &dyn crate::render::text::TextMeasure,
+    _status: Option<&crate::services::status::Status>,
+) -> Vec<crate::render::commands::Command> {
+    // Phase 3 placeholder: status commands wired via X11 adapter.
+    Vec::new()
+}
+
+/// Emit render commands for the center overlay section.
+pub(crate) fn center_commands(
+    _m: &dyn crate::render::text::TextMeasure,
+    _placement: &BarPlacement,
+    _widths: &BarWidths,
+) -> Vec<crate::render::commands::Command> {
+    // Phase 3 placeholder: center overlay commands wired via X11 adapter.
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

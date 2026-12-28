@@ -11,7 +11,7 @@ use crate::services::status::BatteryGauge;
 const BATTERY_AA: usize = 8;
 
 /// Signed distance to a rounded rectangle: negative inside, zero on the edge.
-fn rounded_rect_distance(x: f64, y: f64, cx: f64, cy: f64, hw: f64, hh: f64, r: f64) -> f64 {
+pub(crate) fn rounded_rect_distance(x: f64, y: f64, cx: f64, cy: f64, hw: f64, hh: f64, r: f64) -> f64 {
     let qx = (x - cx).abs() - (hw - r);
     let qy = (y - cy).abs() - (hh - r);
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
@@ -20,11 +20,11 @@ fn rounded_rect_distance(x: f64, y: f64, cx: f64, cy: f64, hw: f64, hh: f64, r: 
 /// The terminal is the right half of a circle, with a 1-unit gap after the
 /// rectangle: centre (46, 12.5), radius 5 in 51×25 space. It ends exactly at
 /// the right edge of the gauge.
-fn nub_inside(x: f64, y: f64) -> bool {
+pub(crate) fn nub_inside(x: f64, y: f64) -> bool {
     x >= 46.0 && (x - 46.0).hypot(y - 12.5) <= 5.0
 }
 
-fn point_in_polygon(x: f64, y: f64, pts: &[(f64, f64)]) -> bool {
+pub(crate) fn point_in_polygon(x: f64, y: f64, pts: &[(f64, f64)]) -> bool {
     let mut inside = false;
     for i in 0..pts.len() {
         let (x1, y1) = pts[i];

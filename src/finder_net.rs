@@ -19,6 +19,8 @@ use image::codecs::png::PngEncoder;
 use image::{ColorType, ImageEncoder, Rgba, RgbaImage};
 use x11::xlib;
 
+use crate::core::geometry::Rect;
+
 const TRANSLATION_ERROR: &str = "Translation unavailable (curl required)";
 const TRANSLATION_PARSE_ERROR: &str = "Translation unavailable";
 const OCR_ERROR: &str = "OCR unavailable";
@@ -341,14 +343,6 @@ fn bound_utf8(text: &str, limit: usize) -> String {
     text[..end].to_string()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Rect {
-    x: i32,
-    y: i32,
-    w: u32,
-    h: u32,
-}
-
 fn rect_from_points(x0: i32, y0: i32, x1: i32, y1: i32, max_w: i32, max_h: i32) -> Rect {
     let left = x0.min(x1).max(0).min(max_w);
     let right = x0.max(x1).max(0).min(max_w);
@@ -420,7 +414,7 @@ unsafe fn draw_selection_rect(
     dpy: *mut xlib::Display,
     root: xlib::Window,
     gc: xlib::GC,
-    rect: Option<Rect>,
+    rect: Option<crate::core::geometry::Rect>,
 ) {
     unsafe {
         if let Some(rect) = rect {
@@ -431,7 +425,7 @@ unsafe fn draw_selection_rect(
     }
 }
 
-unsafe fn select_region(dpy: *mut xlib::Display) -> Result<Option<Rect>, String> {
+unsafe fn select_region(dpy: *mut xlib::Display) -> Result<Option<crate::core::geometry::Rect>, String> {
     unsafe {
         let root = xlib::XDefaultRootWindow(dpy);
         if root == 0 {
@@ -504,7 +498,7 @@ unsafe fn select_region(dpy: *mut xlib::Display) -> Result<Option<Rect>, String>
         let _guard = SelectionGuard { dpy, cursor, gc };
         let deadline = Instant::now() + SELECT_TIMEOUT;
         let mut origin: Option<(i32, i32)> = None;
-        let mut drawn: Option<Rect> = None;
+        let mut drawn: Option<crate::core::geometry::Rect> = None;
 
         loop {
             let Some(event) = next_event(dpy, deadline)? else {

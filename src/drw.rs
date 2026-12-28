@@ -41,102 +41,7 @@ fn color_key(c: [f32; 4]) -> u32 {
         | u32::from((c[2].clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
-/// Supersampling factor for the battery raster. The shapes are tiny, so 8×8
-/// samples per pixel gives smooth edges at a negligible cost (and the result
-/// is cached between state changes).
-const BATTERY_AA: usize = 8;
-
-/// Signed distance to a rounded rectangle: negative inside, zero on the edge.
-fn rounded_rect_distance(x: f64, y: f64, cx: f64, cy: f64, hw: f64, hh: f64, r: f64) -> f64 {
-    let qx = (x - cx).abs() - (hw - r);
-    let qy = (y - cy).abs() - (hh - r);
-    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
-}
-
-/// The terminal is the right half of a circle, with a 1-unit gap after the
-/// rectangle: centre (46, 12.5), radius 5 in 51×25 space. It ends exactly at
-/// the right edge of the gauge.
-fn battery_nub_inside(x: f64, y: f64) -> bool {
-    x >= 46.0 && (x - 46.0).hypot(y - 12.5) <= 5.0
-}
-
-fn point_in_polygon(x: f64, y: f64, pts: &[(f64, f64)]) -> bool {
-    let mut inside = false;
-    for i in 0..pts.len() {
-        let (x1, y1) = pts[i];
-        let (x2, y2) = pts[(i + 1) % pts.len()];
-        if (y1 > y) != (y2 > y) && x < (x2 - x1) * (y - y1) / (y2 - y1) + x1 {
-            inside = !inside;
-        }
-    }
-    inside
-}
-
-/// Rasterize the battery body, level, terminal and bolt into premultiplied
-/// 0xAARRGGBB pixels. Coverage comes from supersampling, so corners and the
-/// semicircular terminal are antialiased without any font glyphs.
-fn battery_pixels(
-    gauge: crate::status::BatteryGauge,
-    w: u32,
-    h: u32,
-    fg: [f32; 4],
-    bg: [f32; 4],
-    bolt_x: f64,
-) -> Vec<u32> {
-    let percent = gauge.percent.clamp(0, 100) as f64;
-    let fill_x = 44.0 * percent / 100.0;
-    let nub_alpha = 0.5 + 0.5 * percent / 100.0;
-    let bolt = [
-        (bolt_x + 5.5, 5.5),
-        (bolt_x, 13.0),
-        (bolt_x + 10.5, 13.0),
-        (bolt_x + 3.5, 19.5),
-    ];
-    let inv_samples = 1.0 / (BATTERY_AA * BATTERY_AA) as f64;
-    let mut pixels = Vec::with_capacity((w * h) as usize);
-
-    for sy in 0..h {
-        for sx in 0..w {
-            let (mut body, mut fill, mut nub, mut bolt_hits) = (0usize, 0usize, 0usize, 0usize);
-            for sub_y in 0..BATTERY_AA {
-                let py = (sy as f64 + (sub_y as f64 + 0.5) / BATTERY_AA as f64) * 25.0 / h as f64;
-                for sub_x in 0..BATTERY_AA {
-                    let px =
-                        (sx as f64 + (sub_x as f64 + 0.5) / BATTERY_AA as f64) * 51.0 / w as f64;
-                    if rounded_rect_distance(px, py, 23.0, 12.5, 22.0, 12.5, 8.0) <= 0.0 {
-                        body += 1;
-                        if px <= fill_x {
-                            fill += 1;
-                        }
-                    }
-                    if battery_nub_inside(px, py) {
-                        nub += 1;
-                    }
-                    if gauge.charging && point_in_polygon(px, py, &bolt) {
-                        bolt_hits += 1;
-                    }
-                }
-            }
-            // Layers share the fg color, so their alpha composes directly.
-            let a_body = 0.5 * body as f64 * inv_samples;
-            let a_fill = fill as f64 * inv_samples;
-            let a_nub = nub_alpha * nub as f64 * inv_samples;
-            let a_fg = 1.0 - (1.0 - a_fill) * (1.0 - a_body) * (1.0 - a_nub);
-            let a_bolt = bolt_hits as f64 * inv_samples;
-            let alpha = a_fg * (1.0 - a_bolt) + a_bolt;
-            // Keep premultiplied channels: XRender's ARGB32 format expects them.
-            let light = a_fg * (1.0 - a_bolt);
-            let r = fg[0] as f64 * light + bg[0] as f64 * a_bolt;
-            let g = fg[1] as f64 * light + bg[1] as f64 * a_bolt;
-            let b = fg[2] as f64 * light + bg[2] as f64 * a_bolt;
-            let byte = |v: f64| -> u32 { (v.clamp(0.0, 1.0) * 255.0).round() as u32 };
-            pixels.push(
-                byte(alpha) << 24 | byte(r) << 16 | byte(g) << 8 | byte(b),
-            );
-        }
-    }
-    pixels
-}
+// Battery raster and geometry helpers are shared via ui/status.rs.
 
 /// Cached artwork picture: `XRenderComposite` uses it directly, so a new cover
 /// only uploads pixels when the artwork (or the panel size) actually changes.
@@ -1400,130 +1305,6 @@ impl Drw {
         }
     }
 
-    /// Rounded fill with the SVG's horizontal `#B8FFC5` to `#87B990` gradient.
-    fn osd_fill_pixels(w: u32, h: u32, radius: f32) -> Vec<u32> {
-        let mut pixels = vec![0u32; (w * h) as usize];
-        let span = (w - 1).max(1) as f32;
-        for py in 0..h {
-            for px in 0..w {
-                let cov = crate::clipboard::rounded_coverage(
-                    px as f64,
-                    py as f64,
-                    w as f64,
-                    h as f64,
-                    radius as f64,
-                );
-                if cov <= 0.0 {
-                    continue;
-                }
-                let t = px as f32 / span;
-                let r = (184.0 + (135.0 - 184.0) * t).round() as u8;
-                let g = (255.0 + (185.0 - 255.0) * t).round() as u8;
-                let b = (197.0 + (144.0 - 197.0) * t).round() as u8;
-                let a = (cov * 255.0).round() as u8;
-                pixels[(py * w + px) as usize] = Self::pack_osd_pixel(r, g, b, a);
-            }
-        }
-        pixels
-    }
-
-    fn osd_point_in_poly(x: f32, y: f32, pts: &[(f32, f32)]) -> bool {
-        let mut inside = false;
-        let mut j = pts.len() - 1;
-        for i in 0..pts.len() {
-            let (xi, yi) = pts[i];
-            let (xj, yj) = pts[j];
-            if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
-                inside = !inside;
-            }
-            j = i;
-        }
-        inside
-    }
-
-    /// Analytic coverage for the two vector icons. Coordinates are normalized
-    /// to a square so brightness and every volume level share one exact size.
-    fn osd_icon_hit(brightness: bool, value: i32, muted: bool, x: f32, y: f32) -> bool {
-        if brightness {
-            let dx = x - 0.5;
-            let dy = y - 0.5;
-            let d = (dx * dx + dy * dy).sqrt();
-            if (d - 0.22).abs() < 0.035 {
-                return true;
-            }
-            for i in 0..8 {
-                let a = i as f32 * std::f32::consts::PI / 4.0;
-                let ux = a.cos();
-                let uy = a.sin();
-                let along = dx * ux + dy * uy;
-                let across = (-dx * uy + dy * ux).abs();
-                if along >= 0.34 && along <= 0.48 && across < 0.035 {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        // Speaker body, matching the reference polygon.
-        const SPEAKER: [(f32, f32); 6] = [
-            (0.70, 0.10),
-            (0.50, 0.30),
-            (0.16, 0.30),
-            (0.16, 0.70),
-            (0.50, 0.70),
-            (0.70, 0.90),
-        ];
-        if Self::osd_point_in_poly(x, y, &SPEAKER) {
-            return true;
-        }
-        if muted || value == 0 {
-            let u = x - 0.84;
-            let v = y - 0.5;
-            return u.abs() < 0.13
-                && v.abs() < 0.13
-                && ((u - v).abs() < 0.035 || (u + v).abs() < 0.035);
-        }
-        let dx = x - 0.70;
-        let dy = y - 0.5;
-        let d = (dx * dx + dy * dy).sqrt();
-        let radii: &[f32] = if value < 20 {
-            &[0.16]
-        } else if value < 55 {
-            &[0.28]
-        } else {
-            &[0.20, 0.34]
-        };
-        radii
-            .iter()
-            .any(|r| (d - r).abs() < 0.028 && dx > 0.0 && dy.abs() < dx * 1.2)
-    }
-
-    /// Rasterize one icon with 2x2 supersampling. The shape is fixed, so all
-    /// volume levels and brightness are exactly the same size.
-    fn osd_icon_pixels(brightness: bool, value: i32, muted: bool, size: u32) -> Vec<u32> {
-        let mut pixels = vec![0u32; (size * size) as usize];
-        for py in 0..size {
-            for px in 0..size {
-                let mut hits = 0u32;
-                for sy in 0..2 {
-                    for sx in 0..2 {
-                        let x = (px as f32 + (sx as f32 + 0.5) / 2.0) / size as f32;
-                        let y = (py as f32 + (sy as f32 + 0.5) / 2.0) / size as f32;
-                        if Self::osd_icon_hit(brightness, value, muted, x, y) {
-                            hits += 1;
-                        }
-                    }
-                }
-                if hits != 0 {
-                    let a = (hits * 255 / 4) as u8;
-                    pixels[(py * size + px) as usize] =
-                        Self::pack_osd_pixel(0xB8, 0xFF, 0xC5, a);
-                }
-            }
-        }
-        pixels
-    }
-
     /// Paints an antialiased battery gauge: rounded body, level fill,
     /// semicircular terminal, percentage and an optional charge bolt. The
     /// raster is cached as an XRender picture and only rebuilt on state change.
@@ -1580,7 +1361,7 @@ impl Drw {
         let picture = if let Some(picture) = cached {
             picture
         } else {
-            let pixels = battery_pixels(gauge, w as u32, bh as u32, fg, bg, bolt_x);
+            let pixels = crate::ui::status::battery_pixels(gauge, w as u32, bh as u32, fg, bg, bolt_x);
             match self.argb_picture(&pixels, w as u32, bh as u32) {
                 Some((pixmap, picture)) => {
                     if let Some(old) = self.battery.take() {
@@ -1730,7 +1511,7 @@ impl Drw {
 
         let fill_w = ((track_w as f32) * (fill_pct / 100.0)).round() as i32;
         if fill_w > 0 {
-            let gradient = Self::osd_fill_pixels(
+            let gradient = crate::ui::osd::fill_pixels(
                 fill_w as u32,
                 track_h.max(1) as u32,
                 radius as f32,
@@ -1742,7 +1523,7 @@ impl Drw {
         // The icon and percentage are drawn as one fixed-size group so the
         // brightness icon and every volume state are exactly the same size.
         let icon_y = (h - icon_size) / 2;
-        let icon_pixels = Self::osd_icon_pixels(
+        let icon_pixels = crate::ui::osd::icon_pixels(
             brightness,
             value,
             muted,
@@ -2425,7 +2206,7 @@ mod tests {
     fn battery_pixels_antialias_corners_and_fill_boundary() {
         let fg = col(0x96cdfb);
         let bg = col(0x1e1d2d);
-        let pixels = battery_pixels(
+        let pixels = crate::ui::status::battery_pixels(
             crate::status::BatteryGauge {
                 percent: 50,
                 charging: false,
@@ -2445,9 +2226,9 @@ mod tests {
 
     #[test]
     fn battery_nub_is_a_right_semicircle() {
-        assert!(battery_nub_inside(48.5, 12.5)); // near the centre line
-        assert!(!battery_nub_inside(48.5, 4.5)); // outside the circle above
-        assert!(!battery_nub_inside(44.5, 12.5)); // left of the body edge
+        assert!(crate::ui::status::nub_inside(48.5, 12.5)); // near the centre line
+        assert!(!crate::ui::status::nub_inside(48.5, 4.5)); // outside the circle above
+        assert!(!crate::ui::status::nub_inside(44.5, 12.5)); // left of the body edge
     }
 
     #[test]

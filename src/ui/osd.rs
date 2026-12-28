@@ -129,7 +129,7 @@ pub fn fill_pixels(w: u32, h: u32, radius: f32) -> Vec<u32> {
     pixels
 }
 
-fn point_in_poly(x: f32, y: f32, pts: &[(f32, f32)]) -> bool {
+pub(crate) fn point_in_poly(x: f32, y: f32, pts: &[(f32, f32)]) -> bool {
     let mut inside = false;
     let mut j = pts.len() - 1;
     for i in 0..pts.len() {

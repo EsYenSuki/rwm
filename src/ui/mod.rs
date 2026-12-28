@@ -7,6 +7,9 @@
 //! this module.
 
 pub mod bar;
+pub mod status;
+pub mod osd;
+pub mod shape;
 
 #[allow(unused_imports)]
 pub use bar::{
