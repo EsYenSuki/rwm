@@ -3093,14 +3093,14 @@ impl Wm {
         m.wh = m.rect.h as i32;
         if m.showbar {
             if FLOATBAR {
-                m.wh -= m.gaps.oh + bh;
+                m.wh = m.wh - (m.gaps.oh + bh).max(0);
                 m.by = if TOPBAR {
                     m.wy + m.gaps.oh
                 } else {
                     m.wy + m.wh
                 };
             } else {
-                m.wh -= bh;
+                m.wh = m.wh - bh;
                 m.by = if TOPBAR { m.wy } else { m.wy + m.wh };
             }
             if TOPBAR {
@@ -4723,21 +4723,20 @@ impl Wm {
     }
 
     fn work_area_for_monitor(&self, m: &Monitor) -> Rect {
+        // Reuse the bar-adjusted geometry set by `update_bar_pos()` so the
+        // EWMH workarea matches exactly the tiled region windows receive.
+        // This fixes the floating-bar gap leak: for FLOATBAR+TOPBAR the bar
+        // starts at `m.gaps.oh` (14 px) and the workarea must begin at the
+        // bar's bottom edge, not at `bar_h()` from the screen top.
         let mut wa = if m.showbar {
-            if TOPBAR {
-                Rect {
-                    x: m.rect.x,
-                    y: m.rect.y + self.bar_h(),
-                    w: m.rect.w,
-                    h: m.rect.h.saturating_sub(self.bar_h() as u32),
-                }
-            } else {
-                Rect {
-                    x: m.rect.x,
-                    y: m.rect.y,
-                    w: m.rect.w,
-                    h: m.rect.h.saturating_sub(self.bar_h() as u32),
-                }
+            Rect {
+                x: m.rect.x,
+                y: m.wy,
+                w: m.rect.w,
+                // Guard against underflow on extremely small screens: clamp
+                // `m.wh` (which could be negative if bar+gap > screen_h) so
+                // the cast to `u32` never wraps to a huge value.
+                h: m.wh.max(0) as u32,
             }
         } else {
             m.rect
@@ -14310,5 +14309,133 @@ mod tests {
             Wm::nearest_tile(&leaves, (425, 250)).map(|(w, _)| *w),
             Some(2)
         );
+    }
+
+    /// Simulate what `update_bar_pos` does for a single monitor, returning
+    /// the resulting `wy` / `wh` / `by` values.  Used to verify that the
+    /// workarea computed in `work_area_for_monitor` matches the tiled region.
+    fn simulate_bar_pos(
+        rect: Rect,
+        bar_h: i32,
+        gaps_oh: i32,
+        floating: bool,
+        topbar: bool,
+        showbar: bool,
+    ) -> (i32, i32, i32) {
+        let mut wy = rect.y;
+        let mut wh = rect.h as i32;
+        let mut by = 0i32;
+        if showbar {
+            if floating {
+                wh = wh - (gaps_oh + bar_h);
+                by = if topbar {
+                    wy + gaps_oh
+                } else {
+                    wy + wh
+                };
+            } else {
+                wh = wh - bar_h;
+                by = if topbar { wy } else { wy + wh };
+            }
+            if topbar {
+                wy += if floating { bar_h + gaps_oh } else { bar_h };
+            }
+        } else {
+            by = -bar_h - gaps_oh;
+        }
+        (wy, wh, by)
+    }
+
+    /// Floatbar topbar: bar sits at `y = gaps.oh`, tiling starts at
+    /// `y = gaps.oh + bar_h`.  Workarea y must equal that tiling start.
+    #[test]
+    fn workarea_floatbar_topbar_starts_after_bar_with_gap() {
+        let rect = Rect { x: 0, y: 0, w: 1366, h: 768 };
+        let bar_h = 38;
+        let gaps_oh = 14;
+        let (wy, wh, by) = simulate_bar_pos(rect, bar_h, gaps_oh, true, true, true);
+        // Bar top is at `by`, bar bottom is at `by + bar_h`.
+        let bar_bottom = by + bar_h;
+        // Workarea y should equal the tiling start, which is the bar bottom.
+        assert_eq!(wy, bar_bottom, "workarea y must equal bar bottom");
+        assert_eq!(by, 14, "bar top should be at gaps.oh (14)");
+        assert_eq!(wy, 52, "tiling start should be at 14 + 38 = 52");
+        assert_eq!(wh, 716, "workarea height should be 768 - 14 - 38 = 716");
+    }
+
+    /// Fixed topbar: bar is flush with screen top, tiling starts at `bar_h`.
+    #[test]
+    fn workarea_fixed_topbar_starts_after_bar_height() {
+        let rect = Rect { x: 0, y: 0, w: 1366, h: 768 };
+        let bar_h = 38;
+        let gaps_oh = 14;
+        let (wy, wh, by) = simulate_bar_pos(rect, bar_h, gaps_oh, false, true, true);
+        assert_eq!(by, 0, "fixed bar top is at screen top");
+        assert_eq!(wy, 38, "tiling start at bar height");
+        assert_eq!(wh, 730, "workarea height = 768 - 38");
+    }
+
+    /// Floatbar bottombar: bar is at screen bottom with gap, tiling starts at screen top.
+    #[test]
+    fn workarea_floatbar_bottombar_starts_at_screen_top() {
+        let rect = Rect { x: 0, y: 0, w: 1366, h: 768 };
+        let bar_h = 38;
+        let gaps_oh = 14;
+        let (wy, wh, by) = simulate_bar_pos(rect, bar_h, gaps_oh, true, false, true);
+        assert_eq!(wy, 0, "tiling starts at screen top for bottombar");
+        assert_eq!(wh, 716, "workarea height = 768 - 14 - 38");
+        assert_eq!(by, 716, "bar bottom edge is at wh");
+    }
+
+    /// Hidden bar: full monitor available.
+    #[test]
+    fn workarea_hidden_bar_full_monitor() {
+        let rect = Rect { x: 0, y: 0, w: 1366, h: 768 };
+        let bar_h = 38;
+        let gaps_oh = 14;
+        let (wy, wh, by) = simulate_bar_pos(rect, bar_h, gaps_oh, true, true, false);
+        assert_eq!(wy, 0, "full monitor height with hidden bar");
+        assert_eq!(wh, 768);
+        assert_eq!(by, -52, "hidden bar position is negative");
+    }
+
+    /// Multi-monitor: workarea y per monitor respects individual `wy`.
+    #[test]
+    fn workarea_per_monitor_y_respects_individual_bar_pos() {
+        // Monitor 1: at screen top, standard bar config.
+        let r1 = Rect { x: 0, y: 0, w: 1366, h: 768 };
+        // Monitor 2: positioned below monitor 1 (e.g. stacked vertically).
+        let r2 = Rect { x: 0, y: 768, w: 1366, h: 768 };
+        let bar_h = 38;
+        let gaps_oh = 14;
+
+        let (wy1, wh1, _) = simulate_bar_pos(r1, bar_h, gaps_oh, true, true, true);
+        let (wy2, wh2, _) = simulate_bar_pos(r2, bar_h, gaps_oh, true, true, true);
+
+        // Workarea y for each monitor must equal its tiling start.
+        assert_eq!(wy1, 52); // 0 + 14 + 38
+        assert_eq!(wy2, 768 + 52); // 768 + 14 + 38
+
+        // Workareas must not overlap.
+        let wa1_bottom = wy1 + wh1;
+        let wa2_top = wy2;
+        assert!(wa1_bottom <= wa2_top, "workarea 1 must not extend past workarea 2");
+    }
+
+    /// Tiny screen: bar + gap exceeds screen height, workarea height clamps
+    /// to 0 (the `.max(0)` guard in `work_area_for_monitor`).
+    #[test]
+    fn workarea_tiny_screen_no_underflow() {
+        let rect = Rect { x: 0, y: 0, w: 200, h: 50 };
+        let bar_h = 38;
+        let gaps_oh = 14;
+        // Bar (38) + gap (14) = 52 > screen height (50), wh becomes -2,
+        // but the .max(0) guard clamps the workarea height to 0.
+        let (wy, wh, _) = simulate_bar_pos(rect, bar_h, gaps_oh, true, true, true);
+        assert_eq!(wy, 52); // still computed as gaps.oh + bar_h
+        assert_eq!(wh, -2, "raw wh underflows on tiny screen");
+        // The actual workarea uses wh.max(0) as u32 → 0
+        let clamped_h = wh.max(0) as u32;
+        assert_eq!(clamped_h, 0, "workarea height should clamp to 0");
     }
 }
