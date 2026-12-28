@@ -1,0 +1,467 @@
+/// Window management policy decisions extracted from `wm.rs`.
+///
+/// Each function is pure: it takes only stateless inputs (booleans,
+/// opaque window IDs, config constants, shared geometry) and returns a
+/// policy result. No X11, Wayland, or platform-specific types are used.
+///
+/// These are the G3 policy seams: the same decision logic is reused by
+/// both the X11 adapter and any future platform (Wayland, etc.).
+/// Tests here are parity tests — they must produce identical results
+/// to the original `wm.rs` behavior.
+
+use crate::core::geometry::{Gaps, Rect};
+
+// ── config constants re-exported by policy functions ────────────────────────
+
+/// Smart-gaps threshold: when there is only one tiled window, outer gaps
+/// collapse to zero (dwm's `smartgaps`).
+fn smart_gaps_active() -> bool {
+    // This is `config::SMARTGAPS`.  The policy crate cannot import `config`
+    // directly (config may depend on platform-specific DPI queries).  The
+    /// `Wm` that calls policy functions passes the value through, so each
+    /// policy call site remains explicit about which config values it uses.
+    false // placeholder; actual value set via parameters at call site
+}
+
+// ── Floating policy ────────────────────────────────────────────────────────
+
+/// Window types that should always float.  These are EWMH dialog-like types,
+/// utility/tool windows, menus, popups, notifications, and splash screens.
+/// Policy: the WM never tiles these because they have semantic meaning
+/// independent of workspace layout (dialogs are transient, menus are ephemeral,
+/// notifications are overlays).
+pub const ALWAYS_FLOAT_TYPES: &[WinType] = &[
+    WinType::Dialog,
+    WinType::Utility,
+    WinType::Toolbar,
+    WinType::Menu,
+    WinType::DropdownMenu,
+    WinType::PopupMenu,
+    WinType::Tooltip,
+    WinType::Notification,
+    WinType::Splash,
+];
+
+/// Whether an automatic property update may change a client's floating mode.
+/// A manual Super+W toggle takes precedence for the rest of the window's
+/// lifetime: GTK4 clients in particular refresh `WM_NORMAL_HINTS` right after
+/// a resize, and re-running the policy on that notification would immediately
+/// undo the user's choice.  Without a manual choice, only apply a real change.
+///
+/// **parity test:** this function must return exactly the same value as the
+/// original `should_apply_float_policy()` in `wm.rs`.
+pub fn should_apply_float_policy(user_choice: Option<bool>, policy: bool, current: bool) -> bool {
+    user_choice.is_none() && policy != current
+}
+
+/// Whether an automatic property update determines that a client should float.
+///
+/// EWMH dialog-like window types, transient/parent-child windows and modal
+/// windows float; so do windows whose size hints allow exactly one size (fixed
+/// size), like updater popups that forget to set an EWMH window type.
+///
+/// **parity test:** this function must return exactly the same value as the
+/// original `wants_floating()` in `wm.rs` given identical inputs.
+pub fn wants_floating_policy(
+    win_type: WinType,
+    has_transient_parent: bool,
+    is_modal: bool,
+    has_fixed_size: bool,
+) -> bool {
+    ALWAYS_FLOAT_TYPES.contains(&win_type)
+        || has_transient_parent
+        || is_modal
+        || has_fixed_size
+}
+
+/// Whether the size hints specify a fixed, non-resizable size.
+/// True when both dimensions have min == max > 0, meaning the client
+/// publishes the same value for min, max, and requested size.  This is
+/// deliberately app-agnostic: any client publishing the same hints gets
+/// the same treatment.
+pub fn has_fixed_size(min_w: i32, min_h: i32, max_w: i32, max_h: i32) -> bool {
+    min_w > 0 && min_h > 0 && max_w == min_w && max_h == min_h
+}
+
+// ── Gap policy ──────────────────────────────────────────────────────────────
+
+/// The effective gaps for a monitor, given the number of tiled windows.
+/// Implements dwm's `getgaps()` / `effective_gaps()`:
+/// - When gaps are disabled, all gap values are zero.
+/// - Smart-gaps: when there is exactly one tiled window, outer gaps collapse
+///   to zero (the single window fills the tile area fully).  Inner gaps remain.
+///
+/// **parity test:** must return exactly the same `Gaps` as `effective_gaps_for()`
+/// in `wm.rs` for identical inputs.
+pub fn effective_gaps_for(
+    enabled: bool,
+    smart_gaps: bool,
+    tiled_count: usize,
+    outer_h: i32,
+    outer_v: i32,
+    inner_h: i32,
+    inner_v: i32,
+) -> Gaps {
+    if !enabled {
+        return Gaps::default();
+    }
+    let outer = !(smart_gaps && tiled_count == 1);
+    Gaps {
+        oh: if outer { outer_h } else { 0 },
+        ov: if outer { outer_v } else { 0 },
+        ih: inner_h,
+        iv: inner_v,
+    }
+}
+
+// ── Visibility policy ──────────────────────────────────────────────────────
+
+/// Whether a client is visible on its monitor: sticky (always visible), or
+/// its tags intersect the monitor's active tag set.  Hidden clients are
+/// always considered not visible (even if they are sticky or on the right
+/// tag).
+pub fn is_visible(sticky: bool, tags: u32, monitor_tags: u32, hidden: bool) -> bool {
+    (sticky || tags & monitor_tags != 0) && !hidden
+}
+
+// ── Fullscreen mapping policy ──────────────────────────────────────────────
+
+/// Whether a client may be mapped while a fullscreen client owns its monitor.
+/// Every fullscreen client stays mapped (they form a stack, newest on top).
+/// All other clients, including floating overlays and PiP wallpaper, stay
+/// unmapped until fullscreen ends.
+///
+/// **parity test:** must return exactly the same value as `map_allowed()`
+/// in `wm.rs` for identical inputs.
+pub fn map_allowed(fullscreen: bool, fs_owner: Option<u64>, target_window: u64) -> bool {
+    fs_owner.is_none_or(|owner| owner == target_window || fullscreen)
+}
+
+// ── Border policy ──────────────────────────────────────────────────────────
+
+/// The border width for a client.  Fullscreen clients cover the whole monitor,
+/// so they get no frame.  Sticky windows with the `below` flag (e.g. PiP as
+/// wallpaper) also get no border since they act as the desktop background.
+pub fn client_border(fullscreen: bool, below: bool, sticky: bool, norm_border: i32) -> i32 {
+    if fullscreen || (below && sticky) { 0 } else { norm_border }
+}
+
+// ── Client size policy ─────────────────────────────────────────────────────
+
+/// Whether the size hints request a window that covers most of the work area,
+/// like a fullscreen window that forgot to set `_NET_WM_STATE_FULLSCREEN`.
+/// Such windows are tiled instead of floating so they do not cover the bar
+/// and the whole monitor.
+///
+/// The 90% threshold matches the original `wm.rs` implementation.
+pub fn requests_fullscreen_size(
+    requested_w: Option<i32>,
+    requested_h: Option<i32>,
+    min_w: i32,
+    min_h: i32,
+    work_w: i32,
+    work_h: i32,
+) -> bool {
+    let rw = requested_w.unwrap_or(0);
+    let rh = requested_h.unwrap_or(0);
+    let w = rw.max(min_w);
+    let h = rh.max(min_h);
+    w > 0
+        && h > 0
+        && w as f64 >= work_w as f64 * 0.9
+        && h as f64 >= work_h as f64 * 0.9
+}
+
+// ── Selection policy ───────────────────────────────────────────────────────
+
+/// Selection inheritance policy.  When the currently selected window of a
+/// monitor is no longer valid (unmanaged, PiP wallpaper, hidden), the
+/// selection falls back to the first window in the stack order.
+///
+/// The selection is kept only if the current selected window is still a
+/// managed client on this monitor, is not a PiP wallpaper, and is visible.
+///
+/// **parity test:** the kept/not-kept decision must match the original
+/// `ensure_sel()` logic exactly.
+pub fn should_keep_selection(
+    current_selected: Option<u64>,
+    is_managed: bool,
+    on_correct_monitor: bool,
+    is_not_pip_wallpaper: bool,
+    is_visible: bool,
+) -> bool {
+    if let Some(_sel) = current_selected {
+        is_managed && on_correct_monitor && is_not_pip_wallpaper && is_visible
+    } else {
+        false
+    }
+}
+
+// ── WinType ────────────────────────────────────────────────────────────────
+
+/// EWMH window type.  Copied from `wm.rs` as an opaque enumeration so that
+/// policy tests do not need X11/wm imports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WinType {
+    Normal,
+    Dialog,
+    Utility,
+    Toolbar,
+    Menu,
+    DropdownMenu,
+    PopupMenu,
+    Tooltip,
+    Notification,
+    Splash,
+    Dock,
+    Desktop,
+    Combo,
+    Dnd,
+}
+
+// ── Parity tests ───────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+
+    use super::*;
+
+    // ── wants_floating_policy parity tests ────────────────────────────────
+
+    #[test]
+    fn floating_policy_always_floats_dialog_types() {
+        for t in ALWAYS_FLOAT_TYPES {
+            assert!(
+                wants_floating_policy(*t, false, false, false),
+                "{t:?} should always float"
+            );
+        }
+        // Normal and Dock must NOT float by type alone.
+        assert!(!wants_floating_policy(WinType::Normal, false, false, false));
+        assert!(!wants_floating_policy(WinType::Dock, false, false, false));
+        assert!(!wants_floating_policy(WinType::Desktop, false, false, false));
+    }
+
+    #[test]
+    fn floating_policy_transient_parent_makes_float() {
+        assert!(wants_floating_policy(WinType::Normal, true, false, false));
+    }
+
+    #[test]
+    fn floating_policy_modal_makes_float() {
+        assert!(wants_floating_policy(WinType::Normal, false, true, false));
+    }
+
+    #[test]
+    fn floating_policy_fixed_size_makes_float() {
+        assert!(wants_floating_policy(WinType::Normal, false, false, true));
+    }
+
+    #[test]
+    fn floating_policy_normal_no_transient_no_modal_no_fixed_does_not_float() {
+        assert!(!wants_floating_policy(WinType::Normal, false, false, false));
+    }
+
+    #[test]
+    fn floating_policy_combo_and_dnd_do_not_float() {
+        assert!(!wants_floating_policy(WinType::Combo, false, false, false));
+        assert!(!wants_floating_policy(WinType::Dnd, false, false, false));
+    }
+
+    // ── has_fixed_size parity tests ────────────────────────────────────────
+
+    #[test]
+    fn has_fixed_size_requires_all_equal_positive() {
+        assert!(has_fixed_size(200, 150, 200, 150));
+        assert!(has_fixed_size(1, 1, 1, 1));
+    }
+
+    #[test]
+    fn has_fixed_size_fails_when_any_zero() {
+        assert!(!has_fixed_size(0, 150, 0, 150));
+        assert!(!has_fixed_size(200, 0, 200, 0));
+        assert!(!has_fixed_size(200, 150, 0, 150));
+    }
+
+    #[test]
+    fn has_fixed_size_fails_when_min_neq_max() {
+        assert!(!has_fixed_size(100, 100, 200, 100));
+        assert!(!has_fixed_size(100, 100, 100, 200));
+        assert!(!has_fixed_size(0, 0, 200, 150));
+    }
+
+    // ── effective_gaps_for parity tests ────────────────────────────────────
+
+    #[test]
+    fn effective_gaps_disabled_yields_zero() {
+        let g = effective_gaps_for(false, true, 1, 10, 10, 5, 5);
+        assert_eq!(g, Gaps { oh: 0, ov: 0, ih: 0, iv: 0 });
+    }
+
+    #[test]
+    fn effective_gaps_smart_gaps_collapses_outer_on_single() {
+        let g = effective_gaps_for(true, true, 1, 10, 20, 5, 5);
+        assert_eq!(g, Gaps { oh: 0, ov: 0, ih: 5, iv: 5 });
+    }
+
+    #[test]
+    fn effective_gaps_no_smart_gaps_keeps_outer_on_single() {
+        let g = effective_gaps_for(true, false, 1, 10, 20, 5, 5);
+        assert_eq!(g, Gaps { oh: 10, ov: 20, ih: 5, iv: 5 });
+    }
+
+    #[test]
+    fn effective_gaps_multiple_windows_keeps_all() {
+        let g = effective_gaps_for(true, true, 2, 10, 20, 5, 5);
+        assert_eq!(g, Gaps { oh: 10, ov: 20, ih: 5, iv: 5 });
+        let g3 = effective_gaps_for(true, true, 5, 10, 20, 5, 5);
+        assert_eq!(g3, Gaps { oh: 10, ov: 20, ih: 5, iv: 5 });
+    }
+
+    // ── map_allowed parity tests ──────────────────────────────────────────
+
+    #[test]
+    fn map_allowed_no_fullscreen_allows_visible() {
+        assert!(map_allowed(false, None, 1));
+        assert!(map_allowed(false, None, 2));
+    }
+
+    #[test]
+    fn map_allowed_with_fullstack_allows_all_fullscreen() {
+        assert!(map_allowed(true, Some(1), 1));
+        assert!(map_allowed(true, Some(1), 2));
+    }
+
+    #[test]
+    fn map_allowed_with_fullstack_blocks_non_fullscreen() {
+        assert!(!map_allowed(false, Some(1), 2));
+        assert!(!map_allowed(false, Some(1), 3));
+    }
+
+    // ── is_visible parity tests ───────────────────────────────────────────
+
+    #[test]
+    fn is_visible_sticky_always_visible() {
+        assert!(is_visible(true, 0, 0, false));
+    }
+
+    #[test]
+    fn is_visible_tag_match_makes_visible() {
+        assert!(is_visible(false, 0b101, 0b101, false));
+        assert!(is_visible(false, 0b101, 0b100, false)); // common bit set
+    }
+
+    #[test]
+    fn is_visible_tag_no_match_not_visible() {
+        assert!(!is_visible(false, 0b001, 0b110, false));
+    }
+
+    #[test]
+    fn is_visible_hidden_always_hidden() {
+        assert!(!is_visible(true, 0b101, 0b101, true));
+    }
+
+    // ── client_border parity tests ────────────────────────────────────────
+
+    #[test]
+    fn client_border_fullscreen_no_border() {
+        assert_eq!(client_border(true, false, false, 3), 0);
+    }
+
+    #[test]
+    fn client_border_below_sticky_no_border() {
+        assert_eq!(client_border(false, true, true, 3), 0);
+    }
+
+    #[test]
+    fn client_border_normal_gets_norm_border() {
+        assert_eq!(client_border(false, false, false, 3), 3);
+        assert_eq!(client_border(false, true, false, 5), 5);
+        assert_eq!(client_border(false, false, true, 5), 5);
+    }
+
+    // ── requests_fullscreen_size parity tests ─────────────────────────────
+
+    #[test]
+    fn requests_fullscreen_size_above_90_threshold() {
+        // 900/1000 = 90% and 630/700 = 90%
+        assert!(requests_fullscreen_size(Some(900), Some(630), 100, 100, 1000, 700));
+    }
+
+    #[test]
+    fn requests_fullscreen_size_below_90_threshold() {
+        assert!(!requests_fullscreen_size(Some(800), Some(400), 100, 100, 1000, 700));
+    }
+
+    #[test]
+    fn requests_fullscreen_size_uses_min_when_no_requested() {
+        // 900/1000 = 90% and 630/700 = 90%
+        assert!(requests_fullscreen_size(None, None, 900, 630, 1000, 700));
+        assert!(!requests_fullscreen_size(None, None, 0, 0, 1000, 700));
+    }
+
+    // ── should_apply_float_policy parity tests ────────────────────────────
+
+    #[test]
+    fn float_policy_applies_when_no_user_choice_and_changed() {
+        assert!(should_apply_float_policy(None, true, false));
+        assert!(should_apply_float_policy(None, false, true));
+    }
+
+    #[test]
+    fn float_policy_skips_when_no_change() {
+        assert!(!should_apply_float_policy(None, true, true));
+        assert!(!should_apply_float_policy(None, false, false));
+    }
+
+    #[test]
+    fn float_policy_respects_user_choice() {
+        assert!(!should_apply_float_policy(Some(true), false, true));
+        assert!(!should_apply_float_policy(Some(false), true, false));
+    }
+
+    // ── should_keep_selection parity tests ────────────────────────────────
+
+    #[test]
+    fn keep_selection_all_conditions_met() {
+        assert!(should_keep_selection(
+            Some(1), true, true, true, true
+        ));
+    }
+
+    #[test]
+    fn keep_selection_fails_on_each_condition() {
+        assert!(!should_keep_selection(Some(1), false, true, true, true));
+        assert!(!should_keep_selection(Some(1), true, false, true, true));
+        assert!(!should_keep_selection(Some(1), true, true, false, true));
+        assert!(!should_keep_selection(Some(1), true, true, true, false));
+    }
+
+    #[test]
+    fn keep_selection_no_current_selection_returns_false() {
+        assert!(!should_keep_selection(None, true, true, true, true));
+    }
+
+    // ── ALWAYS_FLOAT_TYPES completeness ──────────────────────────────────
+
+    #[test]
+    fn all_non_float_types_excluded_from_always_float() {
+        for t in [
+            WinType::Normal,
+            WinType::Dock,
+            WinType::Desktop,
+            WinType::Combo,
+            WinType::Dnd,
+        ] {
+            assert!(
+                !ALWAYS_FLOAT_TYPES.contains(&t),
+                "{t:?} must not be in ALWAYS_FLOAT_TYPES"
+            );
+        }
+        assert_eq!(
+            ALWAYS_FLOAT_TYPES.len(),
+            9,
+            "ALWAYS_FLOAT_TYPES must have exactly 9 entries"
+        );
+    }
+}

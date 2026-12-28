@@ -442,11 +442,10 @@ fn floating_geometry(hints: &SizeHints, area: Rect, parent: Option<Rect>, border
     }
 }
 
-/// The outer frame is the X border around a client. Fullscreen clients cover
-/// the whole monitor, so they get no frame at all. PiP-as-wallpaper windows
-/// also get no border since they act as the desktop background.
+/// The border width for a client. Delegates to the shared policy module so
+/// parity tests cover this logic.
 fn client_border(c: &Client) -> i32 {
-    if c.fullscreen || (c.below && c.sticky) { 0 } else { BORDERPX }
+    policy_client_border(c.fullscreen, c.below, c.sticky, BORDERPX)
 }
 
 /// dwm's `applysizehints()`: clamp a floating client's outer box to the hints
@@ -497,25 +496,15 @@ fn constrain_size(hints: &SizeHints, rect: Rect, border: i32, min_bar_height: i3
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WinType {
-    Normal,
-    Dialog,
-    Utility,
-    Toolbar,
-    Menu,
-    DropdownMenu,
-    PopupMenu,
-    Tooltip,
-    Notification,
-    Splash,
-    Dock,
-    Desktop,
-    #[allow(dead_code)]
-    Combo,
-    #[allow(dead_code)]
-    Dnd,
-}
+use crate::core::WinType;
+use crate::core::policy::{
+    client_border as policy_client_border, effective_gaps_for,
+    has_fixed_size as policy_has_fixed_size, is_visible as policy_is_visible,
+    map_allowed as policy_map_allowed,
+    requests_fullscreen_size as policy_requests_fullscreen_size,
+    should_apply_float_policy as policy_should_apply_float_policy,
+    should_keep_selection, wants_floating_policy,
+};
 
 /// Menus, context popups and tooltips. These are the windows a tray app maps
 /// when its icon is clicked; they are override-redirect far more often than
