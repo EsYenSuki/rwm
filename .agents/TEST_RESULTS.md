@@ -2,10 +2,14 @@
 
 ## Phase 1 (this branch)
 
-- No code changes, builds, or test runs performed in this Phase 1 discovery pass (user constraint: Phase 1 records only; no source changes/builds/tests).
-- Static evidence collection only: read-only source inspection by W01–W09 and orchestrator spot-checks (`rg`/`sed`) for corrections; external repos read-only.
-- `git diff --check` run before commit; final validation result recorded in commit summary (only `.agents/` added on `refactor/phase1-discovery`).
-- No regression claim is made for current X11 baseline because nothing was built or executed.
+- Static evidence collection only in Phase 1 commit `197de92`: read-only source inspection by W01–W09 and orchestrator spot-checks; no source changes.
+
+## Pre-Phase 2 / Phase 3 baseline attempt (2026-12-28, no source changes)
+
+- `cargo build --release --offline` on `refactor/phase2-planning` base `197de92`: **success** (finished optimized release in 4m06s).
+- `cargo test --offline --quiet` full suite: **failed/incomplete** — 261 tests; `gl::tests::egl_surface_is_visible_to_xrender`, `vk_render::tests::bloom_scissor_matches_unrestricted_pixels`, `vk_render::tests::vulkan_icon_into_bloom_fbo`, `vk_render::tests::vulkan_quad_texture_and_bloom` failed; `gl::tests::fallback_can_be_disabled` panicked at `src/vk_render.rs:709` (`null reference produced`) and aborted process with SIGABRT. No source changes; likely environment/display/GPU-dependent, cannot claim baseline all-green.
+- `cargo test --offline --quiet -- --skip gl::tests --skip vk_render::tests --skip vk::tests`: **ok — 249 passed, 0 failed, 1 ignored, 11 filtered out** (0.51 s). This is the pure/non-GL/Vk baseline subset.
+- No code edits in this pass; no optimization/refactor validation gate claimed yet.
 
 ## Prior documented evidence (from `/home/hi/llm-wiki`, not re-run in Phase 1)
 

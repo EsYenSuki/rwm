@@ -13,3 +13,8 @@ Each file records scope, explicit model, session ID, read-only constraint, and i
 | W07 | Wayland refactor inventory (rwm-bk) | ses_d43380683ffehcJW5U13Cdrgn2 | completed/integrated |
 | W08 | Wayland prior impl/hardware (rwm-bk-2) | ses_d43380680ffeOE7xKGQFeoOn95 | completed/integrated |
 | W09 | Picom external source/config/shaders | ses_d4337ae48ffeQc7CC3Uee6XoE8 | completed/integrated (rule precedence corrected) |
+| W10 | X11 refactor coupling audit | ses_d432d2318ffebdGbVlmR2KRTfk | completed/integrated (Phase 2 pre-planning) |
+| W11 | Picom liquid-glass/FBO/sampling/damage deep audit | ses_d432d2320ffecaOT77hKTyc07D | completed/integrated (strength-6 row corrected) |
+| W12 | Picom transitions/C2 rules/workspace zoom audit | ses_d432d231fffemO6c39DpG28VyJ | completed/integrated |
+| W13 | Framework tradeoff evidence | ses_d432d231cffefmEfWq608cCemW | completed/integrated |
+| W14 | Rendering/presentation/DRM/input tradeoff evidence | ses_d432d2319ffeoZssKARbfg6gRY | completed/integrated |

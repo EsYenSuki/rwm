@@ -24,6 +24,19 @@ Status legend: pending | in_progress | done | blocked
 | T11 | Record Picom enabled effects/parameters/ordering/compatibility/gaps | done |
 | T12 | Commit Phase 1 records only and report branch/commit/workers/blockers | done (this commit on `refactor/phase1-discovery`) |
 
+## Phase 2 pre-planning audits (completed 2026-12-28, read-only non-OpenAI)
+
+| ID | Task | Owner | Session | Status |
+| --- | --- | --- | --- | --- |
+| T13 | X11 refactor coupling audit | W10 | `ses_d432d2318ffebdGbVlmR2KRTfk` | done |
+| T14 | Picom liquid-glass/FBO/sampling/alpha/damage deep audit | W11 | `ses_d432d2320ffecaOT77hKTyc07D` | done (strength-6 row corrected by orchestrator) |
+| T15 | Picom transitions/C2 rules/workspace zoom audit | W12 | `ses_d432d231fffemO6c39DpG28VyJ` | done |
+| T16 | Framework tradeoff evidence | W13 | `ses_d432d231cffefmEfWq608cCemW` | done |
+| T17 | Rendering/presentation/DRM/input tradeoff evidence | W14 | `ses_d432d2319ffeoZssKARbfg6gRY` | done |
+| T18 | Single Terra Phase 2 planning invocation (`openai/gpt-6.1-terra`) | orchestrator | pending | pending |
+| T19 | Persist Phase 2 plan in `.agents/`, independent non-OpenAI review, end architecture session, commit | orchestrator | pending | pending |
+| B1 | Baseline build/tests before extraction | orchestrator | done: release build offline OK; pure tests 249 pass/1 ignored; full test failure noted | done |
+
 ## Gated future work (NOT started; do not start without next explicit instruction)
 
 | Gate | Work | Status |

@@ -5,12 +5,12 @@ Status: Phase 1 discovery complete. No Phase 1 evidence blockers remain; future 
 ## Gate status
 
 - **G1 (satisfied in Phase 1):** inspect all refs before Terra plan. Git refs for `/home/hi/Projects/rwm`, `/home/hi/Projects/rwm-bk`, `/home/hi/Projects/rwm-bk-2`, `/home/hi/Projects/picom`, authoritative config, and `/home/hi/llm-wiki` evidence were inspected read-only; W01–W09 reports integrated; `REFS_INVENTORY.md` cross-checked. No Terra plan produced.
-- **G2 (blocked/not started):** X11 refactor and validation must precede native Wayland, effects, optimization. G1 is satisfied, but no work may start without the next gated instruction/plan authorization.
-- **G3 (blocked):** native Wayland work blocked by G2.
-- **G4 (blocked):** effects port including Picom-derived effects blocked by G2, G3; external Picom remains X11 by constraint.
-- **G5 (blocked):** optimization blocked by G2, G3, G4.
+- **G2 (pending Phase 2 plan):** X11 refactor and validation must precede native Wayland, effects, optimization. Pre-planning audits W10–W14 are complete and baseline build/tests ran; single Terra Phase 2 plan invocation is next, then implementation proceeds under user authorization (no gate waived).
+- **G3 (blocked by G2):** native Wayland work blocked by X11 refactor/validation.
+- **G4 (blocked by G2/G3):** effects port including Picom-derived effects blocked; external Picom remains X11 by constraint.
+- **G5 (blocked by G2/G3/G4):** optimization blocked.
 - **Picom paths gate (resolved):** user supplied authoritative values (`PICOM_SOURCE_PATH=/home/hi/Projects/picom`, `PICOM_CONFIG_PATH=/home/hi/.config/AnDWM/scripts/picom.conf`, `SHADER_PATH=none`, `OPTIONAL_REFERENCE_PATHS=none`); W09 read-only analysis completed; external references untouched.
-- **Model policy:** no OpenAI calls by Phase 1 orchestrator/workers; all workers used `local/PSU-LLM2/psu-qwen`; tokens/cost unknown.
+- **Model policy:** no OpenAI calls by Phase 1 orchestrator/workers; all workers W01–W14 used `local/PSU-LLM2/psu-qwen`; tokens/cost unknown. The user explicitly authorized exactly one `openai/gpt-6.1-terra` Phase 2 planning call (no repo exploration/operations/implementation); no other OpenAI use authorized except later escalation rule.
 
 ## Potential gaps to track for later gates (evidence, not Phase 1 blockers)
 
@@ -21,7 +21,8 @@ Status: Phase 1 discovery complete. No Phase 1 evidence blockers remain; future 
   - rwm own bar/center/dock/marker windows lack `_NET_WM_WINDOW_TYPE`/`_NET_WM_STRUT`/`_NET_WM_STATE_SKIP_*`; Picom rules relying on `window_type` for rwm surfaces do not match by property.
   - Config line `picom.conf:315` contains `class_g='state-notify,'` (trailing comma) possibly ineffective; separate `state-notify` rule at 325.
   - No Picom rules target `dwm-mpris-volume-marker` / `-larg`.
-  - Picom liquid-glass/FBO/transition/workspace-zoom and Anime4K details not fully audited; Anime4K files untracked and disabled in config; shader model differs from rwm's GLSL 120/Vulkan SPIR-V.
+  - Picom liquid-glass/FBO/transition/workspace-zoom audit closed in pre-planning (W11/W12; details in `PICOM_COMPATIBILITY.md`); remaining unverified: saved-image-blend geometry compositing, animation-frame damage exactness, workspace-fly-out no-fading check, Anime4K untracked/disabled, full XDamage interaction; shader model differs from rwm GLSL 120/Vulkan SPIR-V.
+  - Baseline validation: full `cargo test --offline --quiet` fails 4 GL/Vk tests in this headless/X11 environment and aborts in `gl::tests::fallback_can_be_disabled`; pure non-GL/Vk subset passes 249/0 failed/1 ignored. Release offline build succeeds.
 - X11 baseline gaps noted by workers:
   - no runtime config parser (`README.md:50`); all constants compile-time; static keymap.
   - maximize state handled via EWMH but no `ToggleMaximize` action/keybinding.

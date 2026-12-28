@@ -15,10 +15,16 @@ No fabricated token or cost data. Model discovery returned no pricing for the lo
 | W07 Wayland refactor inventory | `local/PSU-LLM2/psu-qwen` | `ses_d43380683ffehcJW5U13Cdrgn2` | unknown | unknown | Read-only worker, one dispatch. |
 | W08 Wayland prior impl/hardware | `local/PSU-LLM2/psu-qwen` | `ses_d43380680ffeOE7xKGQFeoOn95` | unknown | unknown | Read-only worker, one dispatch. |
 | W09 Picom source/config/shaders | `local/PSU-LLM2/psu-qwen` | `ses_d4337ae48ffeQc7CC3Uee6XoE8` | unknown | unknown | Read-only worker, one dispatch after user confirmed paths. |
+| W10 X11 refactor coupling audit | `local/PSU-LLM2/psu-qwen` | `ses_d432d2318ffebdGbVlmR2KRTfk` | unknown | unknown | Read-only worker; Phase 2 pre-planning. |
+| W11 Picom liquid-glass/FBO/sampling/damage audit | `local/PSU-LLM2/psu-qwen` | `ses_d432d2320ffecaOT77hKTyc07D` | unknown | unknown | Read-only worker; strength-6 row corrected by orchestrator. |
+| W12 Picom transitions/C2/workspace zoom audit | `local/PSU-LLM2/psu-qwen` | `ses_d432d231fffemO6c39DpG28VyJ` | unknown | unknown | Read-only worker; Phase 2 pre-planning. |
+| W13 Framework tradeoff evidence | `local/PSU-LLM2/psu-qwen` | `ses_d432d231cffefmEfWq608cCemW` | unknown | unknown | Read-only worker; system/cache/repo facts only. |
+| W14 Rendering/presentation/DRM/input tradeoffs | `local/PSU-LLM2/psu-qwen` | `ses_d432d2319ffeoZssKARbfg6gRY` | unknown | unknown | Read-only worker; facts only. |
 
 ## Policy notes
 
 - No OpenAI model was invoked by this Phase 1 orchestrator or workers.
 - Fallback `opencode/deepseek-v4.1-flash-free` was not needed for workers; orchestrator runs on it.
-- All nine workers W01–W09 completed one read-only dispatch each; no follow-up/follow-up model calls were made; all tokens/cost remain unknown.
+- Phase 1 workers W01–W09 completed one read-only dispatch each; Phase 2 pre-planning workers W10–W14 completed one read-only dispatch each on `local/PSU-LLM2/psu-qwen`; no worker follow-ups; all tokens/cost unknown.
+- Single user-authorized OpenAI planning invocation: `openai/gpt-6.1-terra` for Phase 2 planning only; recorded below once invoked. No other OpenAI use is authorized except genuine architectural escalation after attempted resolution + independent non-OpenAI review.
 - If any worker is followed up, append a row with its model/session and call count; mark tokens/cost unknown unless explicitly available.

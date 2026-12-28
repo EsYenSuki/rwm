@@ -22,4 +22,12 @@
   - W09 rule precedence verified/corrected: all matching `rules:` blocks fold via `win_maybe_options_fold`; later config rules override earlier for set fields (no first-match stop); `c2_match` early return applies to condition lists only.
 - Integrated evidence with classifications into `ARCHITECTURE.md`, `INTERFACES.md`, `PICOM_COMPATIBILITY.md`; updated `DEPENDENCIES.md`, `TEST_RESULTS.md`, `PERFORMANCE.md`, `BLOCKERS.md`, `DECISIONS.md`, `REFS_INVENTORY.md`, `TASK_QUEUE.md`, `MODEL_USAGE.md`, and worker records.
 - Gate G1 (inspect all refs before Terra plan): satisfied in Phase 1. Picom paths gate: resolved (read-only analysis done). Gates G2–G5 remain blocked/not started.
-- Final validation: `git diff --cached --check` clean; only `.agents/**` staged/committed on `refactor/phase1-discovery` (claim/commit id reported in final summary). External refs untouched.
+- Final validation: `git diff --cached --check` clean; only `.agents/**` staged/committed on `refactor/phase1-discovery` at commit `197de923243ad9259c63bd798e3008607a3833aa`. External refs untouched.
+
+## 2026-12-28 — Phase 2 pre-planning
+
+- Switched to new branch `refactor/phase2-planning` from Phase 1 commit; `main` untouched.
+- Dispatched five read-only non-OpenAI investigators on `local/PSU-LLM2/psu-qwen`: W10 X11 coupling (`ses_d432d2318ffebdGbVlmR2KRTfk`), W11 Picom liquid-glass/FBO/sampling/alpha/damage (`ses_d432d2320ffecaOT77hKTyc07D`), W12 Picom transitions/C2 rules/workspace zoom (`ses_d432d231fffemO6c39DpG28VyJ`), W13 framework tradeoff evidence (`ses_d432d231cffefmEfWq608cCemW`), W14 rendering/presentation/DRM/input evidence (`ses_d432d2319ffeoZssKARbfg6gRY`). All completed; reports recorded in `.agents/workers/W10`–`W14`.
+- Orchestrator spot-check corrected W11 strength-6 dual-kawase row to iterations 3 / offset 2.50 / expand 49; verified config transition curve `(0.5,0,0.5,1.0)`. Integrated evidence in `ARCHITECTURE.md`, `DEPENDENCIES.md`, `PICOM_COMPATIBILITY.md`, `BLOCKERS.md`, `MODEL_USAGE.md`.
+- Baseline validation: `cargo build --release --offline` succeeded; pure tests excluding GL/Vk modules 249 passed/0 failed/1 ignored; full `cargo test --offline --quiet` failed 4 GL/Vk tests and aborted in `gl::tests::fallback_can_be_disabled` (recorded in `TEST_RESULTS.md`).
+- Next: single user-authorized `openai/gpt-6.1-terra` Phase 2 planning call with concise reports only; persist plan, independent non-OpenAI review, commit.

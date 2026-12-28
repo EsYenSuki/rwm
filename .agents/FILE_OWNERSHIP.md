@@ -1,6 +1,6 @@
-# File ownership (Phase 1)
+# File ownership (Phase 1 + Phase 2 pre-planning)
 
-All Phase 1 workers are read-only. No worker owns write access to source or other repos. All nine workers have completed; orchestrator only wrote `.agents/**`.
+Phase 1 and Phase 2 pre-planning workers (W01–W14) are read-only. No worker owns write access to source or other repos. All workers have completed; orchestrator only wrote `.agents/**` on dedicated branches. Phase 3+ implementation ownership will be assigned per task/worktree after the Phase 2 plan is committed; no merge to `main` without explicit user instruction.
 
 ## Orchestrator write scope (only)
 

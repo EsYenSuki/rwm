@@ -24,6 +24,14 @@
 - Note: `/home/hi/.config/mango/config.conf` appeared in prior wiki raw notes; the user's current authoritative config is `/home/hi/.config/AnDWM/scripts/picom.conf`. Do not rely on the older path.
 - Hardware probe (W08, read-only, 2026-12-28): Intel CometLake-U GT2 UHD Graphics `[8086:9b41]`, driver `i915`; `/dev/dri/card1`, `/dev/dri/renderD128`; `eDP-1` connected, `HDMI-A-1`/`DP-1`/`DP-2` disconnected; live session `Type=x11`, `Active=yes`, `VTNr=1`, seat `seat0`. i915 driver capability bits reported: async page flip, atomic async, DMA-BUF modifiers, syncobj, timeline syncobj (from `drm_probe`/prior wiki; not re-probed for capability values by orchestrator).
 
+## System/framework evidence (W13/W14, 2026-12-28)
+
+- Host: Linux 7.4.0 x86_64, Rust/cargo 1.100.1, Intel CometLake-U i915.
+- System libs/headers: wayland-server/client 1.26.0; wayland-protocols 1.50; libdrm 2.4.134; Mesa GBM 26.3.3; libinput 1.33.1; EGL 1.5 (EGL_EXT_platform_wayland, EGL_MESA_platform_gbm); Vulkan 1.4.370 (intel/radeon); libxkbcommon 0.9.3 (xkbcommon-x11 pkg-config absent/headers absent); XCB 1.17.0; Xwayland present at `/usr/bin/Xwayland`.
+- wlroots 0.20.3 installed (`libwlroots-0.20.so`, 123 headers, features including DRM/X11/libinput/Xwayland/GLES2/Vulkan/GBM/udmabuf/session/color-management) but **no Rust bindings/cached crates and no prior use**; FFI via cached bindgen 0.72.1 would be required.
+- Cached Rust crates: Smithay 0.7.1 (registry) and git checkout `907cdaa7` matching rwm-bk; rwm-bk-2 vendored Smithay with patches; wayland-server 0.31.14, wayland-protocols 0.32.13, wayland-protocols-wlr 0.3.12, wayland-protocols-experimental-20251230, wayland-backend 0.3.17, wayland-sys 0.31.11, wayland-cursor 0.31.14, wayland-egl 0.32.11, wayland-scanner 0.31.11, smithay-client-toolkit 0.21.1, calloop 0.14.5, drm 0.14.1, gbm 0.18.0, libseat 0.2.4, drm-ffi 0.9.1, input 0.10.0, ash 0.38, winit 0.31.0-beta.5, bindgen 0.72.1.
+- rwm-bk Wayland modules 27 files ~9K LOC; rwm-bk/rwm-bk-2 combined ~13–15K Wayland Rust lines; rwm-bk adds ~62K LOC total external worktree. Details in `workers/W13-framework-tradeoffs.md` and `workers/W14-rendering-presentation.md`.
+
 ## Tooling / model inventory
 
 - OpenCode model discovery reports 19 models from provider `local` (`PSU Dot Blue`); used `local/PSU-LLM2/psu-qwen` for all workers.
