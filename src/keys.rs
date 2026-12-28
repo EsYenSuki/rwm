@@ -144,14 +144,14 @@ mod bindings_parity {
         assert_eq!(keys[4].keysym, keysym::XF86XK_MonBrightnessDown);
         assert_eq!(keys[4].mods, 0);
 
-        // Last binding should be the last tag_keys entry: ToggleTag on 9.
+        // Last binding should be the last tag_keys entry: ToggleTag on tag 5.
         let last = keys.last().unwrap();
         if let Action::ToggleTag(tag) = last.action {
-            assert_eq!(tag, 1 << 8, "last binding should toggle tag 9");
+            assert_eq!(tag, 1 << 4, "last binding should toggle tag 5 (5th tag, 0-indexed i=4)");
         } else {
             panic!("last binding should be ToggleTag, got {:?}", last.action);
         }
-        assert_eq!(last.keysym, keysym::XK_9);
+        assert_eq!(last.keysym, keysym::XK_5);
         assert_eq!(last.mods, MOD_4 | MOD_CONTROL | MOD_SHIFT);
     }
 
