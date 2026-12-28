@@ -1,0 +1,404 @@
+//! Shared bar model and layout (`draw_bar` geometry).
+//!
+//! This module is a pure extraction of the bar-width and bar-placement math
+//! previously embedded in `wm.rs`. The X11 adapter in `wm.rs` calls these
+//! functions so layout is identical across backends; backend-specific window
+//! placement, mapping, caching, and pixel drawing stay in the adapter.
+
+use crate::bar::{BARGAP, CLOCKPAD, HORIZPADBAR, KBLAYOUTPAD};
+use crate::config::{BORDERPX, FLOATBAR};
+use crate::keys::TAG_COUNT;
+use crate::render::text::TextMeasure;
+use crate::tree::Rect;
+
+/// Widths of the bar sections for one monitor, matching dwm's `barwidths()`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BarWidths {
+    /// Tags section.
+    pub tw: i32,
+    /// Title section.
+    pub tlw: i32,
+    /// Center reservation (clock or center popup).
+    pub cw: i32,
+    /// Keyboard layout indicator section.
+    pub kw: i32,
+    /// Right/status section.
+    pub rw: i32,
+}
+
+/// Inputs for `bar_widths`.
+#[derive(Clone, Copy, Debug)]
+pub struct BarWidthsInput {
+    /// Full bar width (already adjusted for `FLOATBAR` by the caller).
+    pub bar_w: i32,
+    /// Tags section width (`tags_width`).
+    pub tags_width: i32,
+    /// Title content width before the remaining-space budget is applied.
+    pub title_content_width: i32,
+    /// Keyboard layout indicator text width (without padding).
+    pub kb_text_width: i32,
+    /// Status width (without `HORIZPADBAR`), from either markup or typed runs.
+    pub status_width: i32,
+    /// Center section width (finder/clipboard/notification or clock text).
+    pub center_width: i32,
+    /// Tray icons width on this monitor (0 when not selected monitor).
+    pub tray_width: i32,
+    /// MPRIS hover panel expands the right section to at least 320+pad.
+    pub mpris_expanded: bool,
+}
+
+/// Compute shared bar section widths.
+pub fn bar_widths(input: &BarWidthsInput) -> BarWidths {
+    let mut rw = input.status_width + HORIZPADBAR;
+    if input.mpris_expanded {
+        rw = rw.max(320 + HORIZPADBAR);
+    }
+    let cw = input.center_width;
+    let kw = input.kb_text_width + 2 * KBLAYOUTPAD;
+    let tw = input.tags_width;
+    let tray_w = input.tray_width;
+    let tray_gap = if tray_w > 0 { BARGAP } else { 0 };
+    let used = tw + rw + cw + kw + 4 * BARGAP + tray_w + tray_gap;
+    let avail = if input.bar_w > used {
+        input.bar_w - used
+    } else {
+        0
+    };
+    let budget = if avail > BORDERPX {
+        avail - BORDERPX
+    } else {
+        0
+    };
+    let mut tlw = BORDERPX + input.title_content_width.min(budget);
+    if tlw > avail {
+        tlw = avail;
+    }
+    BarWidths { tw, tlw, cw, kw, rw }
+}
+
+/// Tags section width: one label per tag plus the layout symbol.
+pub fn tags_width(m: &dyn TextMeasure, tag_label: &str, layout_symbol: &str) -> i32 {
+    let w: i32 = (0..TAG_COUNT).map(|_| m.textw(tag_label)).sum();
+    BORDERPX + w + m.textw(layout_symbol)
+}
+
+/// x of a center window drawn `drawn_w` wide in the gap between the right
+/// edge of the title (`left`) and the left edge of the right bar (`right`).
+/// `cw` is the reserved width; the window can be wider while the audio meter
+/// animates. The reserve keeps a `BARGAP` on either side.
+pub fn centered_bar_x(left: i32, right: i32, cw: i32, drawn_w: i32) -> Option<i32> {
+    if right - left < cw + 2 * BARGAP {
+        return None;
+    }
+    Some(left + (right - left) / 2 - drawn_w / 2)
+}
+
+/// `(x, width)` of the animated visualizer window around the base clock.
+pub fn clock_bar_rect(
+    left: i32,
+    right: i32,
+    cw: i32,
+    extra_left: i32,
+    extra_right: i32,
+) -> Option<(i32, i32)> {
+    let extra_left = extra_left.max(0);
+    let extra_right = extra_right.max(0);
+    let base = centered_bar_x(left, right, cw, cw)?;
+    Some((base - extra_left, cw + extra_left + extra_right))
+}
+
+/// Inputs for the complete bar row placement on one monitor.
+#[derive(Clone, Copy, Debug)]
+pub struct BarLayoutInput {
+    /// Work-area origin/size for the monitor (`m.wx`, `m.ww`).
+    pub monitor_x: i32,
+    pub monitor_w: i32,
+    /// Top y of the bar (`m.by`).
+    pub bar_y: i32,
+    /// Bar height (`bh`).
+    pub bar_h: i32,
+    /// Outer gap used by `FLOATBAR` (`m.gaps.ov`).
+    pub gaps_ov: i32,
+    /// Widths computed by `bar_widths`.
+    pub widths: BarWidths,
+    /// Tray width on this monitor.
+    pub tray_width: i32,
+    /// Fixed clock text width (`text_width(clock) + 2*CLOCKPAD`).
+    pub clock_text_width: i32,
+    /// Audio-meter growth on the left/right of the visualizer window.
+    pub extra_left: i32,
+    pub extra_right: i32,
+}
+
+/// Computed rectangles for one monitor's bar row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BarPlacement {
+    /// Tags window.
+    pub tags: Rect,
+    /// Keyboard layout window.
+    pub kb: Rect,
+    /// Title window.
+    pub title: Rect,
+    /// Gap between title and right bar when a center window fits, as
+    /// `(left, right, reserved_width)`.
+    pub center_gap: Option<(i32, i32, i32)>,
+    /// Animated visualizer/center window `(x, y, w, h)`.
+    pub center_bar: Option<Rect>,
+    /// Fixed clock text overlay `(x, y, w, h)`.
+    pub clock_text: Option<Rect>,
+    /// Right/status window.
+    pub right: Rect,
+    /// Right edge of the bar without `FLOATBAR` inset.
+    pub bar_right: i32,
+    /// Tray window position/width.
+    pub tray: Option<Rect>,
+}
+
+/// Place all standard bar sections for one monitor.
+///
+/// Backend-specific popups (finder/clipboard/notification/OSD) keep their own
+/// placement functions, but use `center_gap`/`centered_bar_x` from here.
+pub fn place_bar(input: &BarLayoutInput) -> BarPlacement {
+    let lx = if FLOATBAR {
+        input.monitor_x + input.gaps_ov
+    } else {
+        input.monitor_x
+    };
+    let bar_right = if FLOATBAR {
+        input.monitor_x + input.monitor_w - input.gaps_ov
+    } else {
+        input.monitor_x + input.monitor_w
+    };
+    let w = &input.widths;
+    let bh = input.bar_h;
+    let y = input.bar_y;
+
+    let tags = Rect {
+        x: lx,
+        y,
+        w: w.tw.max(1) as u32,
+        h: bh.max(1) as u32,
+    };
+    let kx = lx + w.tw + BARGAP;
+    let kb = Rect {
+        x: kx,
+        y,
+        w: w.kw.max(1) as u32,
+        h: bh.max(1) as u32,
+    };
+    let titlex = kx + w.kw + BARGAP;
+    let title = Rect {
+        x: titlex,
+        y,
+        w: w.tlw.max(1) as u32,
+        h: bh.max(1) as u32,
+    };
+    let tray_x = bar_right - input.tray_width;
+    let tray_gap = if input.tray_width > 0 { BARGAP } else { 0 };
+    let rx = tray_x - tray_gap - w.rw;
+    let right = Rect {
+        x: rx,
+        y,
+        w: w.rw.max(1) as u32,
+        h: bh.max(1) as u32,
+    };
+    let clock_text_w = input.clock_text_width.max(1);
+    let center_gap = {
+        let title_right = titlex + w.tlw;
+        if rx - title_right < w.cw + 2 * BARGAP {
+            None
+        } else {
+            Some((title_right, rx, w.cw))
+        }
+    };
+    let center_bar = center_gap.and_then(|(left, right, cw)| {
+        clock_bar_rect(left, right, cw, input.extra_left, input.extra_right).map(|(x, wid)| {
+            Rect {
+                x,
+                y,
+                w: wid.max(1) as u32,
+                h: bh.max(1) as u32,
+            }
+        })
+    });
+    let clock_text = center_gap.and_then(|(left, right, cw)| {
+        centered_bar_x(left, right, cw, clock_text_w).map(|x| Rect {
+            x,
+            y,
+            w: clock_text_w as u32,
+            h: bh.max(1) as u32,
+        })
+    });
+    let tray = if input.tray_width > 0 {
+        Some(Rect {
+            x: tray_x,
+            y,
+            w: input.tray_width.max(1) as u32,
+            h: bh.max(1) as u32,
+        })
+    } else {
+        None
+    };
+    BarPlacement {
+        tags,
+        kb,
+        title,
+        center_gap,
+        center_bar,
+        clock_text,
+        right,
+        bar_right,
+        tray,
+    }
+}
+
+/// Clock text width from the measured clock string and `CLOCKPAD`.
+pub fn clock_text_width(m: &dyn TextMeasure, clock: &str) -> i32 {
+    m.text_width(clock) + 2 * CLOCKPAD
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::text::FixedMetrics;
+
+    fn widths_with_center(center: i32) -> BarWidthsInput {
+        BarWidthsInput {
+            bar_w: 1280,
+            tags_width: 150,
+            title_content_width: 300,
+            kb_text_width: 30,
+            status_width: 200,
+            center_width: center,
+            tray_width: 0,
+            mpris_expanded: false,
+        }
+    }
+
+    #[test]
+    fn tags_width_matches_legacy_formula() {
+        let m = FixedMetrics::new(10, 19, 19);
+        // 5 * (10 + 19) + BORDERPX + (2 + 19)
+        assert_eq!(
+            tags_width(&m, "x", "[]="),
+            5 * 29 + BORDERPX + 3 * 10 + 19
+        );
+    }
+
+    #[test]
+    fn bar_widths_matches_legacy_equations() {
+        let input = widths_with_center(100);
+        let w = bar_widths(&input);
+        assert_eq!(w.tw, 150);
+        assert_eq!(w.kw, 30 + 34);
+        assert_eq!(w.rw, 200 + HORIZPADBAR);
+        let used = w.tw + w.rw + w.cw + w.kw + 4 * BARGAP;
+        let avail = 1280 - used;
+        assert_eq!(w.tlw, BORDERPX + (avail - BORDERPX).min(300));
+    }
+
+    #[test]
+    fn bar_widths_caps_title_and_collapses_when_no_space() {
+        let mut input = widths_with_center(100);
+        input.title_content_width = 5000;
+        let w = bar_widths(&input);
+        let used = w.tw + w.rw + w.cw + w.kw + 4 * BARGAP;
+        let avail = 1280 - used;
+        assert_eq!(w.tlw, avail);
+
+        input.bar_w = 100;
+        let w = bar_widths(&input);
+        assert_eq!(w.tlw, 0);
+    }
+
+    #[test]
+    fn mpris_expanded_enforces_minimum_right_width() {
+        let mut input = widths_with_center(100);
+        input.mpris_expanded = true;
+        input.status_width = 10;
+        let w = bar_widths(&input);
+        assert_eq!(w.rw, 320 + HORIZPADBAR);
+    }
+
+    #[test]
+    fn centered_and_clock_rects_match_legacy_behavior() {
+        assert_eq!(centered_bar_x(100, 300, 100, 100), Some(150));
+        assert_eq!(centered_bar_x(100, 100 + 100 + 20 - 1, 100, 100), None);
+        let (x, w) = clock_bar_rect(100, 400, 100, 20, 30).unwrap();
+        assert_eq!((x, w), (200 - 20, 150));
+    }
+
+    #[test]
+    fn place_bar_sections_and_center_gap() {
+        let mut input = widths_with_center(100);
+        input.bar_w = 1280;
+        let widths = bar_widths(&input);
+        let placement = place_bar(&BarLayoutInput {
+            monitor_x: 0,
+            monitor_w: 1280,
+            bar_y: 0,
+            bar_h: 35,
+            gaps_ov: 0,
+            widths,
+            tray_width: 0,
+            clock_text_width: 100,
+            extra_left: 0,
+            extra_right: 0,
+        });
+        // FLOATBAR defaults true; monitor starts at 0 so lx=0 here.
+        let lx = if FLOATBAR { 0 } else { 0 };
+        assert_eq!(placement.tags.x, lx);
+        assert_eq!(placement.kb.x, lx + widths.tw + BARGAP);
+        assert_eq!(placement.right.x + widths.rw, 1280);
+        let gap = placement.center_gap.unwrap();
+        assert_eq!(gap.0, placement.kb.x + widths.kw + BARGAP + widths.tlw);
+        assert_eq!(gap.1, placement.right.x);
+        assert!(placement.center_bar.is_some());
+        assert_eq!(placement.clock_text.unwrap().w as i32, 100);
+    }
+
+    #[test]
+    fn place_bar_reserves_tray_gap_at_right() {
+        let mut input = widths_with_center(100);
+        input.bar_w = 1280;
+        let widths = bar_widths(&input);
+        let placement = place_bar(&BarLayoutInput {
+            monitor_x: 0,
+            monitor_w: 1280,
+            bar_y: 20,
+            bar_h: 35,
+            gaps_ov: 0,
+            widths,
+            tray_width: 48,
+            clock_text_width: 100,
+            extra_left: 10,
+            extra_right: 20,
+        });
+        assert_eq!(placement.right.x, 1280 - 48 - BARGAP - widths.rw);
+        assert_eq!(placement.tray.unwrap().x, 1280 - 48);
+        let cb = placement.center_bar.unwrap();
+        assert_eq!(cb.w as i32, widths.cw + 10 + 20);
+    }
+
+    #[test]
+    fn place_bar_omits_center_when_gap_too_small() {
+        let mut input = widths_with_center(100);
+        input.bar_w = 550;
+        let widths = bar_widths(&input);
+        let placement = place_bar(&BarLayoutInput {
+            monitor_x: 0,
+            monitor_w: 550,
+            bar_y: 0,
+            bar_h: 35,
+            gaps_ov: 0,
+            widths,
+            tray_width: 0,
+            clock_text_width: 100,
+            extra_left: 0,
+            extra_right: 0,
+        });
+        assert!(placement.center_gap.is_none());
+        assert!(placement.center_bar.is_none());
+        assert!(placement.clock_text.is_none());
+    }
+}

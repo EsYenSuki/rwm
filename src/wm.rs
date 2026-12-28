@@ -55,9 +55,8 @@ macro_rules! yt_log {
 
 use crate::bar::{
     BAR_BACKGROUND_PIXEL, BAR_TRANSPARENT_PIXEL, BARGAP, CLIENT_ICON_LEFT_PAD, CLIENT_ICON_SIZE,
-    CLIENT_ICON_SPACING, CLOCKPAD, CursorLoader, HORIZPADBAR, KBLAYOUTPAD, LAUNCHERS,
-    LAYOUT_SYMBOL, Metrics, SYSTRAY_SPACING, TAG_LABEL, TAGS, TRAY_ICON_MAX, TRAY_ICON_MIN,
-    VERTPADBAR,
+    CLIENT_ICON_SPACING, CLOCKPAD, CursorLoader, LAUNCHERS, LAYOUT_SYMBOL, Metrics,
+    SYSTRAY_SPACING, TAG_LABEL, TAGS, TRAY_ICON_MAX, TRAY_ICON_MIN, VERTPADBAR,
 };
 use crate::clock::ClockGl;
 use crate::config::{self, BORDERPX, FLOATBAR, TOPBAR, TRAY_MENUS_ABOVE_BAR};
@@ -780,44 +779,9 @@ pub struct Monitor {
     pub dock: crate::dock::DockPane,
 }
 
-/// dwm's `barwidths()` output.
-struct BarWidths {
-    tw: i32,
-    tlw: i32,
-    cw: i32,
-    kw: i32,
-    rw: i32,
-}
-
-/// x of a center window drawn `drawn_w` wide in the gap between the right edge
-/// of the title (`left`) and the left edge of the right bar (`right`). `cw` is
-/// the width the bar reserved for it; the window can be wider while the audio
-/// meter animates. The reserve keeps a `BARGAP` on either side, as in dwm's
-/// `resizebarwin()`.
-fn centered_bar_x(left: i32, right: i32, cw: i32, drawn_w: i32) -> Option<i32> {
-    if right - left < cw + 2 * BARGAP {
-        return None;
-    }
-    Some(left + (right - left) / 2 - drawn_w / 2)
-}
-
-/// `(x, width)` of the animated visualizer window. The base clock stays
-/// centered in the bar gap; the left extra grows the window leftwards and the
-/// right extra grows it rightwards. The fixed text clock is a separate window
-/// at `base`, so it stays on the gap center while the visualizer grows
-/// asymmetrically around it.
-fn clock_bar_rect(
-    left: i32,
-    right: i32,
-    cw: i32,
-    extra_left: i32,
-    extra_right: i32,
-) -> Option<(i32, i32)> {
-    let extra_left = extra_left.max(0);
-    let extra_right = extra_right.max(0);
-    let base = centered_bar_x(left, right, cw, cw)?;
-    Some((base - extra_left, cw + extra_left + extra_right))
-}
+use crate::ui::bar::{
+    bar_widths, centered_bar_x, clock_bar_rect, tags_width, BarWidths, BarWidthsInput,
+};
 
 /// Cache key for pixels drawn into a bar window. `edge_left`/`edge_right` are
 /// only meaningful for the text clock window: they decide whether its vertical
@@ -3694,14 +3658,12 @@ impl Wm {
     }
 
     fn tagsbarwidth(&self) -> i32 {
-        let w: i32 = (0..TAGS).map(|_| self.metrics.textw(TAG_LABEL)).sum();
-        BORDERPX + w + self.metrics.textw(LAYOUT_SYMBOL)
+        tags_width(&self.metrics, TAG_LABEL, LAYOUT_SYMBOL)
     }
 
-    /// dwm's `bartitlewidth()`: the focused window's icon (or the launcher
-    /// glyph when it has none) plus the selected client's name, capped at the
-    /// available bar width.
-    fn bartitlewidth(&self, mi: usize, budget: i32) -> i32 {
+    /// Focused window's icon (or launcher glyph) plus selected client name,
+    /// before the remaining-space budget is applied.
+    fn bartitle_content_width(&self, mi: usize) -> i32 {
         let sel = self.monitors[mi].sel;
         let mut w: i32 = match sel.and_then(|win| self.client_icon(win)) {
             Some(icon) => CLIENT_ICON_LEFT_PAD + icon.width as i32 + CLIENT_ICON_SPACING,
@@ -3710,7 +3672,7 @@ impl Wm {
         if let Some(sel) = sel {
             w += self.metrics.textw(&self.client_name(sel));
         }
-        w.min(budget)
+        w
     }
 
     fn monitor_fullscreen(&self, mi: usize) -> bool {
@@ -3738,7 +3700,7 @@ impl Wm {
         }
     }
 
-    /// dwm's `barwidths()`. The systray is not ported, so its width is 0.
+    /// dwm's `barwidths()` via the shared bar layout model.
     fn barwidths(&self, mi: usize) -> BarWidths {
         let m = &self.monitors[mi];
         let barw = if FLOATBAR { m.ww - 2 * m.gaps.ov } else { m.ww };
@@ -3747,10 +3709,6 @@ impl Wm {
         } else {
             self.metrics.status_runs_width(&self.bar_status)
         };
-        let mut rw = status_w + HORIZPADBAR;
-        if self.mpris_hovered && mi == self.selmon && self.mpris.present {
-            rw = rw.max(320 + HORIZPADBAR);
-        }
         // dwm's `barwidths()` reserves `finder_popup_width()` for the selected
         // center window while Finder is open, so the popup never overlaps the
         // title or status sections.
@@ -3763,28 +3721,16 @@ impl Wm {
         } else {
             self.metrics.text_width(&self.clock) + 2 * CLOCKPAD
         };
-        let kw = self.metrics.text_width(&self.kbstr) + 2 * KBLAYOUTPAD;
-        let tw = self.tagsbarwidth();
-        let tray_w = self.tray_width(mi);
-        let tray_gap = if tray_w > 0 { BARGAP } else { 0 };
-        let used = tw + rw + cw + kw + 4 * BARGAP + tray_w + tray_gap;
-        let avail = if barw > used { barw - used } else { 0 };
-        let budget = if avail > BORDERPX {
-            avail - BORDERPX
-        } else {
-            0
-        };
-        let mut tlw = BORDERPX + self.bartitlewidth(mi, budget);
-        if tlw > avail {
-            tlw = avail;
-        }
-        BarWidths {
-            tw,
-            tlw,
-            cw,
-            kw,
-            rw,
-        }
+        bar_widths(&BarWidthsInput {
+            bar_w: barw,
+            tags_width: self.tagsbarwidth(),
+            title_content_width: self.bartitle_content_width(mi),
+            kb_text_width: self.metrics.text_width(&self.kbstr),
+            status_width: status_w,
+            center_width: cw,
+            tray_width: self.tray_width(mi),
+            mpris_expanded: self.mpris_hovered && mi == self.selmon && self.mpris.present,
+        })
     }
 
     /// Whether the audio growth applies to this monitor. Only the monitor
