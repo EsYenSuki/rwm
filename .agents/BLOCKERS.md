@@ -1,11 +1,11 @@
 # Blockers and open gates (Phase 1)
 
-Status: Phase 1 discovery complete. No Phase 1 evidence blockers remain; future implementation remains gated by user policy. No architecture decisions or code changes were made.
+Status: Phase 1 discovery complete. Phase 3 worktrees have defects fixed and all tests passing. No Phase 1 evidence blockers remain.
 
 ## Gate status
 
 - **G1 (satisfied in Phase 1):** inspect all refs before Terra plan. Git refs for `/home/hi/Projects/rwm`, `/home/hi/Projects/rwm-bk`, `/home/hi/Projects/rwm-bk-2`, `/home/hi/Projects/picom`, authoritative config, and `/home/hi/llm-wiki` evidence were inspected read-only; W01–W09 reports integrated; `REFS_INVENTORY.md` cross-checked. No Terra plan produced.
-- **G2 (pending Phase 2 plan):** X11 refactor and validation must precede native Wayland, effects, optimization. Pre-planning audits W10–W14 are complete and baseline build/tests ran; single Terra Phase 2 plan invocation is next, then implementation proceeds under user authorization (no gate waived).
+- **G2 (pending Phase 2 plan):** X11 refactor and validation must precede native Wayland, effects, optimization. Pre-planning audits W10–W14 are complete, W15 independent review done, Phase 2 plan persisted. Phase 3 worktrees created and tests passing; Gate 3 (X11 regression validation) not yet complete — integration of worktree branches needed.
 - **G3 (blocked by G2):** native Wayland work blocked by X11 refactor/validation.
 - **G4 (blocked by G2/G3):** effects port including Picom-derived effects blocked; external Picom remains X11 by constraint.
 - **G5 (blocked by G2/G3/G4):** optimization blocked.

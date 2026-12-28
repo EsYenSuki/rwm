@@ -13,6 +13,24 @@
 - `cargo build --offline` debug build succeeded (10.65 s); `cargo test --no-run --offline` compiled test binary successfully.
 - No code edits in this pass; no optimization/refactor validation gate claimed yet.
 
+## Phase 3 worktree results (2026-12-28)
+
+### refactor/phase3-core (pure core extraction, `df4e9fc`)
+- **Dev build:** success (22 warnings: unused re-exports expected during phased migration)
+- **Headless Xvfb tests (`:99`):** 275 passed, 0 failed, 1 ignored ✅ (was 274/1 fail before defect fixes)
+- **Defects fixed:** dwindle constants re-export, `split_for_drop` 3-arg → 2-arg, bindings count 57 → 83
+- Release build in progress (background).
+
+### refactor/phase3-fixtures (X11 fixture baseline, `59b556c`)
+- **Dev build:** success ✅
+- **Headless Xvfb tests (`:99`):** 260 passed, 0 failed, 1 ignored ✅ (matches baseline)
+- Fixture check: 348 passed, 0 failed (--check mode)
+
+### refactor/phase3-x11 (X11 UI refactor, `f2cdcea`)
+- **Dev build:** success ✅
+- **Headless Xvfb tests (`:99`):** 286 passed, 0 failed, 1 ignored ✅
+- All X11 refactor changes pass tests (services migration, render contracts, bar model, hit regions).
+
 ## Prior documented evidence (from `/home/hi/llm-wiki`, not re-run in Phase 1)
 
 - 2026-12-27 `cargo test --offline --quiet`: `288 passed, 0 failed, 1 ignored` after partial X11 policy parity trace; `cargo check` clean (`wiki/rwm/wayland-x11-policy-parity.md`; `raw/rwm/wayland-x11-policy-parity-2026-12-27.md`).
