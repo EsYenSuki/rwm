@@ -582,6 +582,7 @@ pub fn draw_bar(
     status: Option<&crate::services::status::Status>,
     icon: Option<crate::ui::bar::BarIcon>,
     scroll: u32,
+    progress: Option<f32>,
 ) -> (BarPlacement, BarCommands) {
     let placement = place_bar(input);
 
@@ -589,7 +590,7 @@ pub fn draw_bar(
     let tags = tags_commands(m, input.widths.tw, input.bar_h, occupied, selected);
     let title = title_commands(m, input.widths.tlw, input.bar_h, title, icon);
     let kb = kb_commands(m, input.widths.kw, input.bar_h, kb_text);
-    let status = status_commands(m, status, input.widths.rw, input.bar_h, scroll);
+    let status = status_commands(m, status, input.widths.rw, input.bar_h, scroll, progress);
     let clock = clock_bar_commands(input.widths.rw, input.bar_h);
     let center = if placement.center_bar.is_some() {
         center_commands(m, &placement, &input.widths)
@@ -632,6 +633,7 @@ pub(crate) fn status_commands(
     w: i32,
     bh: i32,
     scroll: u32,
+    progress: Option<f32>,
 ) -> Vec<crate::render::commands::Command> {
     let mut cmds: Vec<crate::render::commands::Command> = Vec::new();
     let Some(status) = status else {
@@ -705,6 +707,7 @@ pub(crate) fn status_commands(
                         text: s,
                         scroll,
                         fg: Color::from_rgba(fg),
+                        progress,
                     });
                     x += cell_w;
                 }
@@ -777,6 +780,7 @@ pub(crate) fn status_commands(
                 text: run.text,
                 scroll,
                 fg,
+                progress,
             });
         } else {
             cmds.push(Command::GlyphRun {
@@ -1032,6 +1036,7 @@ pub(crate) fn mpris_panel_commands(
     artwork: Option<crate::render::commands::ArtworkRef>,
     playing: bool,
     scroll: u32,
+    progress: Option<f32>,
 ) -> Vec<crate::render::commands::Command> {
     let mut cmds: Vec<crate::render::commands::Command> = Vec::new();
     let panel_h = bh * 2;
@@ -1072,10 +1077,13 @@ pub(crate) fn mpris_panel_commands(
     let fg = scheme_title().fg;
 
     // Control buttons as GlyphRun commands.
-    // Restore original FontAwesome codepoints: f04c=pause, f04b=play, f04a=previous, f04e=next.
-    let playback_text = if playing { "\u{f04c}" } else { "\u{f04b}" };
-    let prev_text = "\u{f04a}"; // previous
-    let next_text = "\u{f04e}"; // next
+    // Restore original FontAwesome codepoints (exact UTF-8 scalar values from
+    // 4a436bd: decoding original glyphs with ord() → f04b=play when playing,
+    // f04c=pause when not playing, f048=previous, f051=next).
+    // Current code was broken: play/pause swapped AND previous/next wrong.
+    let playback_text = if playing { "\u{f04b}" } else { "\u{f04c}" };
+    let prev_text = "\u{f048}"; // previous (FA f048, NOT f04a)
+    let next_text = "\u{f051}"; // next (FA f051, NOT f04e)
 
     for (x, text) in [
         (10, playback_text),
@@ -1178,6 +1186,7 @@ pub(crate) fn mpris_panel_commands(
                 text: run.text.clone(),
                 scroll,
                 fg: run_fg,
+                progress,
             });
             x += actual_w;
             continue;
@@ -1626,7 +1635,7 @@ mod tests {
     #[test]
     fn status_commands_no_status_returns_empty() {
         let m = FixedMetrics::new(10, 19, 19);
-        let cmds = status_commands(&m, None, 200, 35, 0);
+        let cmds = status_commands(&m, None, 200, 35, 0, None);
         assert!(cmds.is_empty());
     }
 
@@ -1646,10 +1655,10 @@ mod tests {
             wifi_icon: "󰤨",
             wifi_text: "540Mbps".into(),
         };
-        let cmds = status_commands(&m, Some(&status), 0, 35, 0);
+        let cmds = status_commands(&m, Some(&status), 0, 35, 0, None);
         assert!(cmds.is_empty());
 
-        let cmds = status_commands(&m, Some(&status), 200, 0, 0);
+        let cmds = status_commands(&m, Some(&status), 200, 0, 0, None);
         assert!(cmds.is_empty());
     }
 
@@ -1670,7 +1679,7 @@ mod tests {
             wifi_icon: "󰤨",
             wifi_text: "540Mbps".into(),
         };
-        let cmds = status_commands(&m, Some(&status), 200, 35, 0);
+        let cmds = status_commands(&m, Some(&status), 200, 35, 0, None);
         // First two commands must be border FillRect + background FillRect
         assert!(cmds.len() >= 2);
         match &cmds[0] {
@@ -1706,7 +1715,7 @@ mod tests {
             wifi_icon: "󰤨",
             wifi_text: "540Mbps".into(),
         };
-        let cmds = status_commands(&m, Some(&status), 200, 35, 0);
+        let cmds = status_commands(&m, Some(&status), 200, 35, 0, None);
         // Find the Gauge command (should be near the start, after border + bg)
         let gauge = cmds.iter().find_map(|c| match c {
             Command::Gauge { percent, charging, fg, bg, .. } => {
@@ -1740,7 +1749,7 @@ mod tests {
             wifi_icon: "󰤨",
             wifi_text: "540Mbps".into(),
         };
-        let cmds = status_commands(&m, Some(&status), 300, 35, 42);
+        let cmds = status_commands(&m, Some(&status), 300, 35, 42, None);
         // Find the ScrollText command
         let scroll_cmd = cmds.iter().find_map(|c| match c {
             Command::ScrollText { text, scroll, .. } => Some((text, *scroll)),
@@ -1769,7 +1778,7 @@ mod tests {
             wifi_icon: "󰤨",
             wifi_text: "540Mbps".into(),
         };
-        let cmds = status_commands(&m, Some(&status), 300, 35, 0);
+        let cmds = status_commands(&m, Some(&status), 300, 35, 0, None);
         // CPU, mem, wifi are non-scroll GlyphRun commands
         let glyph_count = cmds.iter().filter(|c| matches!(c, Command::GlyphRun { text, .. } if !text.is_empty() && !text.contains("Song"))).count();
         // At minimum: CPU label (0) + mem icon + mem text + wifi icon + wifi text
@@ -1793,7 +1802,7 @@ mod tests {
             wifi_icon: "󰤨",
             wifi_text: "540Mbps".into(),
         };
-        let cmds = status_commands(&m, Some(&status), 300, 35, 0);
+        let cmds = status_commands(&m, Some(&status), 300, 35, 0, None);
         // The running separator is an empty string with special colors;
         // it should be skipped (empty text and no scroll).
         let empty_glyphs = cmds.iter().filter(|c| {
@@ -1819,7 +1828,7 @@ mod tests {
             wifi_icon: "󰤨",
             wifi_text: "540Mbps".into(),
         };
-        let cmds = status_commands(&m, Some(&status), 200, 35, 0);
+        let cmds = status_commands(&m, Some(&status), 200, 35, 0, None);
         // Status commands should only produce FillRect, GlyphRun, Gauge, ScrollText,
         // not center overlay commands (those come from center_commands).
         for cmd in &cmds {
@@ -1870,6 +1879,7 @@ mod tests {
             Some(&status),
             None,
             0,
+            None,
         );
         // All sections should have placement rects
         assert!(placement.tags.w > 0);
@@ -1923,6 +1933,7 @@ mod tests {
             Some(&status),
             None,
             17, // non-zero scroll offset
+            None,
         );
         let scroll_cmds: Vec<_> = cmds.status.iter()
             .filter_map(|c| match c {
@@ -2013,7 +2024,7 @@ mod tests {
     fn mpris_panel_commands_produces_expected_structure() {
         let m = FixedMetrics::new(10, 19, 19);
         let status = crate::services::status::StatusSampler::new().sample();
-        let cmds = mpris_panel_commands(&m, 600, 35, &status, 0.5, None, true, 42);
+        let cmds = mpris_panel_commands(&m, 600, 35, &status, 0.5, None, true, 42, None);
         // Should have: border + bg + 3 controls + track + volume + status runs
         let fill_rects: Vec<_> = cmds.iter()
             .filter(|c| matches!(c, Command::FillRect { .. }))
@@ -2169,7 +2180,7 @@ mod tests {
         let cmds_30 = mpris_panel_commands(&m, 400, 30, &status, 0.5, None, true);
         let cmds_30 = mpris_panel_commands(&m, 400, 30, &status, 0.5, None, true, 7);
         // 38px bar → bh=38, panel_h=76, control_y=42
-        let cmds_38 = mpris_panel_commands(&m, 400, 38, &status, 0.5, None, true, 23);
+        let cmds_38 = mpris_panel_commands(&m, 400, 38, &status, 0.5, None, true, 23, None);
 
         // Control GlyphRun Y-coordinates must match the formula: bh+4
         let controls_30: Vec<_> = cmds_30.iter()
@@ -2314,7 +2325,7 @@ mod tests {
         let playing = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true);
         let playing = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 17);
         // playing=false → show PLAY icon (f04b)
-        let paused = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, false, 17);
+        let paused = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, false, 17, None);
 
         // Compute expected x positions (matching mpris_panel_commands logic):
         // slider_x = MPRIS_CONTROL_W + 12 = 46
@@ -2341,8 +2352,8 @@ mod tests {
         assert_eq!(play_glyph, Some("\u{f04c}"), "playing=true: playback must show PAUSE icon f04c");
         assert_eq!(pause_glyph, Some("\u{f04b}"), "playing=false: playback must show PLAY icon f04b");
         // Playing → PAUSE icon, Paused → PLAY icon
-        assert_eq!(play_glyph, Some("\u{f04c}"), "playing: playback button must be f04c (pause)");
-        assert_eq!(pause_glyph, Some("\u{f04b}"), "paused: playback button must be f04b (play)");
+        assert_eq!(play_glyph, Some("\u{f04b}"), "playing: playback button must be f04b (play, original 4a436bd)");
+        assert_eq!(pause_glyph, Some("\u{f04c}"), "paused: playback button must be f04c (pause, original 4a436bd)");
 
         // Previous and next must be consistent (not toggling)
         let prev_glyph = playing.iter()
@@ -2475,7 +2486,7 @@ mod tests {
         let cmds_23 = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 23, None);
         let cmds_17 = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 17);
         // Offset 23 (different tick position)
-        let cmds_23 = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 23);
+        let cmds_23 = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 23, None);
 
         // Extract scroll values from all ScrollText commands
         let scroll_17: Vec<_> = cmds_17.iter()
@@ -2671,6 +2682,12 @@ mod tests {
     ///   next          → "\u{f051}"
     ///
     /// 5a4519a had f04b/f04c (swapped) and f04a/f04e (wrong glyphs); now restored.
+    ///   playing=true  → "\u{f04b}" (play icon shown)
+    ///   playing=false → "\u{f04c}" (pause icon shown)
+    ///   previous      → "\u{f048}"
+    ///   next          → "\u{f051}"
+    ///
+    /// Previous code had f04c/f04b (swapped) and f04a/f04e (wrong glyphs).
     #[test]
     fn mpris_panel_glyphs_exact_original_codepoints() {
         let m = FixedMetrics::new(10, 19, 19);
@@ -2694,6 +2711,11 @@ mod tests {
             "playing=true: must be U+F04C (pause icon, action=PAUSE)");
         assert_eq!(pause_x_glyph, Some("\u{f04b}"),
             "playing=false: must be U+F04B (play icon, action=PLAY)");
+        // Verify exact scalar values match original 4a436bd
+        assert_eq!(play_x_glyph, Some("\u{f04b}"),
+            "playing: must be U+F04B (original decodes to f04b)");
+        assert_eq!(pause_x_glyph, Some("\u{f04c}"),
+            "paused: must be U+F04C (original decodes to f04c)");
 
         // Verify codepoint values directly (not just character equality)
         if let Some(t) = play_x_glyph {
@@ -2703,6 +2725,11 @@ mod tests {
         if let Some(t) = pause_x_glyph {
             let scalars: Vec<u32> = t.chars().map(|c| c as u32).collect();
             assert_eq!(scalars, vec![0xF04B], "playing=false glyph scalar must be 0xF04B (play)");
+            assert_eq!(scalars, vec![0xF04B], "playing glyph scalar must be 0xF04B");
+        }
+        if let Some(t) = pause_x_glyph {
+            let scalars: Vec<u32> = t.chars().map(|c| c as u32).collect();
+            assert_eq!(scalars, vec![0xF04C], "paused glyph scalar must be 0xF04C");
         }
 
         // Verify previous and next are NOT f04a/f04e (wrong glyphs)
@@ -2768,6 +2795,12 @@ mod tests {
     //  (playing=FALSE)| U+F04B  | play icon       | f04c (swapped)      | ✓ f04b
     //  (previous)     | U+F048  | previous track  | f04a (wrong)        | ✓ f048
     //  (next)         | U+F051  | next track      | f04e (wrong)        | ✓ f051
+    // Original glyph  | U+code  | Description     | Current (broken) | Current (fixed)
+    // ──────────────────────────────────────────────────────────────────────
+    //  (playing=TRUE) | U+F04B  | play icon       | (swapped)         | ✓ f04b
+    //  (playing=FALSE)| U+F04C  | pause icon      | (swapped)         | ✓ f04c
+    //  (previous)     | U+F048  | previous track  | f04a (wrong)      | ✓ f048
+    //  (next)         | U+F051  | next track      | f04e (wrong)      | ✓ f051
 
     // ========================================================================
     // Progress fill regression — ScrollText progress overlay

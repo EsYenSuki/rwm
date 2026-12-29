@@ -8795,6 +8795,7 @@ impl Wm {
                 Some(status),
                 icon.as_ref().map(|i| crate::ui::bar::BarIcon { resource: crate::render::commands::ResourceId(i.id), width: i.width, height: i.height }),
                 scroll,
+                progress,
             );
 
             // Place and map bar windows per the shared placement.
@@ -8890,6 +8891,7 @@ impl Wm {
                     artwork,
                     player.playing,
                     scroll,
+                    progress,
                 );
                 if let Err(e) = self.drw.execute_commands(&self.metrics, &panel_cmds) {
                     eprintln!("rwm: mpris panel commands: {e}");

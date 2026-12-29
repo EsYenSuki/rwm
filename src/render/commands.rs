@@ -191,6 +191,8 @@ pub enum Command {
         scroll: u32,
         /// Foreground color for the scrolling text (preserves per-run status colors).
         fg: Color,
+        /// Interpolated 0.0..=1.0 progress bar fill for title overlay.
+        progress: Option<f32>,
     },
     /// Pre-rasterized ARGB32 pixels (0xAARRGGBB) composited at `x`, `y`.
     /// Used for icon sprites and gradient fills that require per-pixel alpha.
