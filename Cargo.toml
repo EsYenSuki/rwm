@@ -3,6 +3,11 @@ name = "rwm"
 version = "0.1.0"
 edition = "2024"
 
+# X11 fixture integration test binary
+[[bin]]
+name = "x11_fixture"
+path = "tests/x11_fixture.rs"
+
 [dependencies]
 frizbee = { version = "0.13", features = ["safe_read"] }
 gl = "0.14"

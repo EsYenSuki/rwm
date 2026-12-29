@@ -1,0 +1,352 @@
+=== X11 Fixture Test Results ===
+Date: 2026-12-29 00:16:12 UTC
+Branch: refactor/phase3-remediation
+Commit: a210a4d Wire clock and custom status through shared command pipeline
+
+=== Unit Tests (x11_fixture_tests.rs) — 15 tests ===
+warning: unused imports: `Edge`, `Gaps`, `Rect`, `ZONE_EDGES`, `corner_zone_rows`, `edge_zones`, `first_len`, `inset`, `resize_edges`, and `resize_rect`
+ --> src/core/mod.rs:8:26
+  |
+8 | pub use self::geometry::{Edge, Gaps, Rect, ZONE_EDGES, corner_zone_rows, edge_zones, first_len, inset, resize_edges, resize_rect};
+  |                          ^^^^  ^^^^  ^^^^  ^^^^^^^^^^  ^^^^^^^^^^^^^^^^  ^^^^^^^^^^  ^^^^^^^^^  ^^^^^  ^^^^^^^^^^^^  ^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused imports: `LeafId`, `Node`, `append`, `resize_tiled`, and `split_for_drop`
+ --> src/core/mod.rs:9:22
+  |
+9 | pub use self::tree::{append, LeafId, Node, resize_tiled, split_for_drop};
+  |                      ^^^^^^  ^^^^^^  ^^^^  ^^^^^^^^^^^^  ^^^^^^^^^^^^^^
+
+warning: unused imports: `Action`, `Direction`, `GapScope`, `Key as KeyDef`, `MOD_1`, `MOD_4`, `MOD_CONTROL`, `MOD_SHIFT`, `TAGMASK`, `TAG_COUNT`, and `bindings`
+  --> src/core/mod.rs:10:25
+   |
+10 | ...ctions::{Action, Direction, GapScope, Key as KeyDef, MOD_1, MOD_4, MOD_CONTROL, MOD_SHIFT, TAG_COUNT, TAGMASK, bindings};
+   |             ^^^^^^  ^^^^^^^^^  ^^^^^^^^  ^^^^^^^^^^^^^  ^^^^^  ^^^^^  ^^^^^^^^^^^  ^^^^^^^^^  ^^^^^^^^^  ^^^^^^^  ^^^^^^^^
+
+warning: unused imports: `Condition`, `Metadata`, `Rule`, and `Trigger`
+  --> src/core/mod.rs:11:23
+   |
+11 | pub use self::rules::{Condition, Metadata, Rule, Trigger};
+   |                       ^^^^^^^^^  ^^^^^^^^  ^^^^  ^^^^^^^
+
+warning: unused imports: `MOD_1` and `MOD_CONTROL`
+ --> src/keys.rs:8:49
+  |
+8 |     Action, Direction, GapScope, Key as KeyDef, MOD_1, MOD_4, MOD_CONTROL, MOD_SHIFT,
+  |                                                 ^^^^^         ^^^^^^^^^^^
+
+warning: unused import: `x11::keysym::*`
+  --> src/keys.rs:15:9
+   |
+15 | pub use x11::keysym::*;
+   |         ^^^^^^^^^^^^^^
+
+warning: unused imports: `Edge` and `first_len`
+  --> src/tree.rs:18:33
+   |
+18 | pub use crate::core::geometry::{Edge, Gaps, Rect, ZONE_EDGES, corner_zone_rows, edge_zones, first_len, inset, resize_edges, resize_r...
+   |                                 ^^^^                                                        ^^^^^^^^^
+
+warning: unused variable: `m`
+   --> src/ui/bar.rs:805:5
+    |
+805 |     m: &dyn crate::render::text::TextMeasure,
+    |     ^ help: if this is intentional, prefix it with an underscore: `_m`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `widths`
+   --> src/ui/bar.rs:807:5
+    |
+807 |     widths: &BarWidths,
+    |     ^^^^^^ help: if this is intentional, prefix it with an underscore: `_widths`
+
+warning: constant `FLOAT_FIXED_SIZE` is never used
+   --> src/config.rs:148:11
+    |
+148 | pub const FLOAT_FIXED_SIZE: bool = true;
+    |           ^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `DWINDLE_SPLIT_WIDTH_MULTIPLIER` is never used
+   --> src/config.rs:251:11
+    |
+251 | pub const DWINDLE_SPLIT_WIDTH_MULTIPLIER: f64 = 1.0;
+    |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: constant `DWINDLE_DEFAULT_SPLIT_SHARE` is never used
+   --> src/config.rs:255:11
+    |
+255 | pub const DWINDLE_DEFAULT_SPLIT_SHARE: f64 = 0.5;
+    |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `Metadata` is never constructed
+  --> src/core/rules.rs:17:12
+   |
+17 | pub struct Metadata {
+   |            ^^^^^^^^
+
+warning: struct `Condition` is never constructed
+  --> src/core/rules.rs:43:12
+   |
+43 | pub struct Condition {
+   |            ^^^^^^^^^
+
+warning: method `matches` is never used
+  --> src/core/rules.rs:51:12
+   |
+49 | impl Condition {
+   | -------------- method in this implementation
+50 |     /// Evaluate this condition against `meta`.
+51 |     pub fn matches(&self, meta: &Metadata) -> bool {
+   |            ^^^^^^^
+
+warning: enum `Trigger` is never used
+  --> src/core/rules.rs:83:10
+   |
+83 | pub enum Trigger {
+   |          ^^^^^^^
+
+warning: struct `AnimationSelection` is never constructed
+  --> src/core/rules.rs:96:12
+   |
+96 | pub struct AnimationSelection {
+   |            ^^^^^^^^^^^^^^^^^^
+
+warning: methods `get`, `set_if_first`, and `merge` are never used
+   --> src/core/rules.rs:102:12
+    |
+101 | impl AnimationSelection {
+    | ----------------------- methods in this implementation
+102 |     pub fn get(&self, trigger: Trigger) -> Option<&EffectOptions> {
+    |            ^^^
+...
+108 |     pub fn set_if_first(&mut self, trigger: Trigger, opts: EffectOptions) -> bool {
+    |            ^^^^^^^^^^^^
+...
+118 |     pub fn merge(&mut self, other: &AnimationSelection) {
+    |            ^^^^^
+
+warning: struct `EffectOptions` is never constructed
+   --> src/core/rules.rs:130:12
+    |
+130 | pub struct EffectOptions {
+    |            ^^^^^^^^^^^^^
+
+warning: method `fold` is never used
+   --> src/core/rules.rs:165:12
+    |
+164 | impl EffectOptions {
+    | ------------------ method in this implementation
+165 |     pub fn fold(&self, other: &EffectOptions) -> EffectOptions {
+    |            ^^^^
+
+warning: struct `Rule` is never constructed
+   --> src/core/rules.rs:191:12
+    |
+191 | pub struct Rule {
+    |            ^^^^
+
+warning: method `matches` is never used
+   --> src/core/rules.rs:202:12
+    |
+200 | impl Rule {
+    | --------- method in this implementation
+201 |     /// Check if all conditions match the given metadata.
+202 |     pub fn matches(&self, meta: &Metadata) -> bool {
+    |            ^^^^^^^
+
+warning: function `apply_rules` is never used
+   --> src/core/rules.rs:212:8
+    |
+212 | pub fn apply_rules(rules: &[Rule], meta: &Metadata) -> EffectOptions {
+    |        ^^^^^^^^^^^
+
+warning: function `collect_matching_animations` is never used
+   --> src/core/rules.rs:229:8
+    |
+229 | pub fn collect_matching_animations(rules: &[Rule], meta: &Metadata) -> AnimationSelection {
+    |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `should_keep_selection` is never used
+   --> src/core/policy.rs:174:8
+    |
+174 | pub fn should_keep_selection(
+    |        ^^^^^^^^^^^^^^^^^^^^^
+
+warning: variants `Combo` and `Dnd` are never constructed
+   --> src/core/policy.rs:272:5
+    |
+259 | pub enum WinType {
+    |          ------- variants in this enum
+...
+272 |     Combo,
+    |     ^^^^^
+273 |     Dnd,
+    |     ^^^
+    |
+    = note: `WinType` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: function `fixed` is never used
+  --> src/drw.rs:29:4
+   |
+29 | fn fixed(v: f64) -> i32 {
+   |    ^^^^^
+
+warning: fields `art`, `w`, and `h` are never read
+  --> src/drw.rs:51:5
+   |
+50 | struct CachedArtwork {
+   |        ------------- fields in this struct
+51 |     art: std::sync::Arc<crate::mpris::Artwork>,
+   |     ^^^
+52 |     w: u32,
+   |     ^
+53 |     h: u32,
+   |     ^
+
+warning: field `key` is never read
+   --> src/drw.rs:106:5
+    |
+105 | struct CachedClockText {
+    |        --------------- field in this struct
+106 |     key: ClockTextKey,
+    |     ^^^
+
+warning: multiple associated items are never used
+    --> src/drw.rs:320:12
+     |
+ 141 | impl Drw {
+     | -------- associated items in this implementation
+...
+ 320 |     pub fn rect_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, c: [f32; 4]) {
+     |            ^^^^^^^^^^
+...
+ 526 |     fn gradient(&mut self, x: i32, y: i32, w: u32, h: u32, bg: [f32; 4]) {
+     |        ^^^^^^^^
+...
+ 723 |     pub fn effective_opacity(&self) -> f32 {
+     |            ^^^^^^^^^^^^^^^^^
+...
+1162 |     pub fn execute_section(
+     |            ^^^^^^^^^^^^^^^
+...
+1178 |     pub fn tags(&mut self, m: &Metrics, w: i32, occ: u32, selected: u32) {
+     |            ^^^^
+...
+1195 |     pub fn title(
+     |            ^^^^^
+...
+1222 |     pub fn kb(&mut self, m: &Metrics, w: i32, text: &str, _focused: bool) {
+     |            ^^
+...
+1240 |     pub fn status_runs(
+     |            ^^^^^^^^^^^
+...
+1269 |     fn paint_runs(
+     |        ^^^^^^^^^^
+...
+1361 |     fn pack_osd_pixel(r: u8, g: u8, b: u8, a: u8) -> u32 {
+     |        ^^^^^^^^^^^^^^
+...
+1495 |     pub fn clock_bar(&mut self, w: i32, _focused: bool) {
+     |            ^^^^^^^^^
+...
+1508 |     pub fn clock_text(
+     |            ^^^^^^^^^^
+...
+1544 |     pub fn clock_text_overlay(&mut self, m: &Metrics, w: i32, clock: &str, _focused: bool) {
+     |            ^^^^^^^^^^^^^^^^^^
+...
+1556 |     pub fn osd(
+     |            ^^^
+...
+1712 |     fn clock_text_picture(
+     |        ^^^^^^^^^^^^^^^^^^
+...
+1792 |     pub fn mpris_panel(
+     |            ^^^^^^^^^^^
+...
+1989 |     fn artwork_picture(
+     |        ^^^^^^^^^^^^^^^
+
+warning: function `rgba_image` is never used
+    --> src/drw.rs:2176:4
+     |
+2176 | fn rgba_image(pixels: &[u8], w: u32, h: u32) -> image::RgbaImage {
+     |    ^^^^^^^^^^
+
+warning: function `cover_pixels` is never used
+    --> src/drw.rs:2188:4
+     |
+2188 | fn cover_pixels(art: &crate::mpris::Artwork, w: u32, h: u32) -> Option<Vec<u32>> {
+     |    ^^^^^^^^^^^^
+
+warning: type alias `Window` is never used
+  --> src/tree.rs:15:10
+   |
+15 | pub type Window = LeafId;
+   |          ^^^^^^
+
+warning: field `rgba` is never read
+  --> src/services/mpris.rs:20:9
+   |
+19 | pub struct Artwork {
+   |            ------- field in this struct
+20 |     pub rgba: Vec<u8>,
+   |         ^^^^
+   |
+   = note: `Artwork` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+
+running 15 tests
+...............
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Unit fixture tests: exit code 0
+
+=== Integration Binary Test (x11_fixture) — 10 tests ===
+=== X11 Fixture Integration Test ===
+Connecting to X11 display...
+Connected to display :0  (root=0x3a0, screen_depth=24)
+Test wm_class_bar_roundtrip: PASS
+Test dock_trigger_no_wm_class: PASS
+Test dock_trigger_wm_name: PASS
+Test bar_sections_wm_class: PASS
+Test center_class_switching_race: PASS
+Test ewmh_atoms_absent_on_bar: PASS
+Test dock_wm_class: PASS
+Test clock_wm_class_and_name: PASS
+Test supporting_wm_class_rwm: PASS
+Test input_only_dock_trigger: PASS
+
+=== Summary ===
+  [PASS] wm_class_bar_roundtrip 
+  [PASS] dock_trigger_no_wm_class 
+  [PASS] dock_trigger_wm_name 
+  [PASS] bar_sections_wm_class 
+  [PASS] center_class_switching_race 
+  [PASS] ewmh_atoms_absent_on_bar 
+  [PASS] dock_wm_class 
+  [PASS] clock_wm_class_and_name 
+  [PASS] supporting_wm_class_rwm 
+  [PASS] input_only_dock_trigger 
+Total: 10 passed, 0 failed, 10 total
+All fixture tests PASSED.
+
+Integration binary: exit code 0
+
+=== Full Test Suite ===
+test result: ok. 379 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.54s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+=== Gate 3 Checklist ===
+1. Bar WM_CLASS selectors (dwm/dwm): PASS
+2. Dock-trigger WM_NAME-only mismatch (no WM_CLASS): PASS
+3. EWMH atoms absence on rwm windows: PASS
+4. Center-class switching races: PASS
+5. Text metrics preserved: PASS (render/text.rs existing tests)
