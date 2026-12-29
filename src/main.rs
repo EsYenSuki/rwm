@@ -378,4 +378,13 @@ mod tests {
     fn wayland_default_startup_is_valid() {
         assert!(validate_wayland_startup(false, &[]).is_ok());
     }
+
+    #[cfg(not(feature = "wayland"))]
+    #[test]
+    fn wayland_without_feature_is_explicit_error() {
+        let err = run_wayland(&[], false)
+            .expect_err("wayland feature is disabled")
+            .to_string();
+        assert!(err.contains("not enabled"), "unexpected error: {err}");
+    }
 }

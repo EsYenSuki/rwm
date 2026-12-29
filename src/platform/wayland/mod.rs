@@ -19,8 +19,6 @@ pub mod tests;
 
 pub use event::{WaylandEvent, WaylandEventSource, WaylandListenEvent, WaylandListenSource, WaylandRuntime};
 
-use super::{Platform, PlatformEvent};
-
 /// Smithay Wayland backend.
 ///
 /// Wraps a `WaylandDisplay` (Smithay state machine + listening socket) and
@@ -28,8 +26,6 @@ use super::{Platform, PlatformEvent};
 pub struct WaylandPlatform {
     /// The Smithay display — owns compositor state, client list, globals.
     display: display::WaylandDisplay,
-    /// Surface counter for unique IDs.
-    surface_counter: std::sync::atomic::AtomicU64,
 }
 
 impl WaylandPlatform {
@@ -42,10 +38,7 @@ impl WaylandPlatform {
         display_name: Option<String>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let display = display::WaylandDisplay::new(display_name)?;
-        Ok(Self {
-            display,
-            surface_counter: std::sync::atomic::AtomicU64::new(1),
-        })
+        Ok(Self { display })
     }
 
     /// Get the Smithay display handle.
@@ -79,40 +72,3 @@ impl WaylandPlatform {
     }
 }
 
-impl Platform for WaylandPlatform {
-    type EventSource = event::WaylandEventSource;
-
-    fn init() -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
-    where
-        Self: Sized,
-    {
-        Self::new(None)
-    }
-
-    fn poll(&mut self) -> Option<PlatformEvent> {
-        // In production, polling is done via retained calloop event sources.
-        None
-    }
-
-    fn create_surface(&mut self, _id: u64) -> Result<(), Box<dyn std::error::Error>> {
-        let _ = self.surface_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
-    }
-
-    fn destroy_surface(&mut self, _id: u64) -> Result<(), Box<dyn std::error::Error>> {
-        Ok(())
-    }
-
-    fn present(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        self.display.flush()?;
-        Ok(())
-    }
-
-    fn request_shutdown(&self) {
-        self.display.request_shutdown();
-    }
-
-    fn shutdown_requested(&self) -> bool {
-        self.display.is_shutdown_requested()
-    }
-}

@@ -12,7 +12,7 @@
 //! Smithay's `Display<D>` does **not** store `D` internally — `D` is passed
 //! to `dispatch_clients(&mut D)` so the compositor owns the state separately.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -32,9 +32,14 @@ use crate::core::geometry::{Gaps, Rect};
 use crate::core::tree::LeafId;
 use crate::core::workspace::Workspace;
 
-/// Single compositor output size until real output discovery lands.
+/// Fixed virtual output size.  There is no EDID, connector or mode discovery
+/// yet; real outputs arrive with the DRM/KMS phase.
 const OUTPUT_W: u32 = 1920;
 const OUTPUT_H: u32 = 1080;
+
+/// Most recent lifecycle events kept for diagnostics.  Counters are exact;
+/// the history is bounded so long-running sessions do not grow memory.
+const EVENT_HISTORY: usize = 256;
 
 // ─── Lifecycle tracking ────────────────────────────────────────────────────
 
@@ -73,6 +78,9 @@ pub struct LifecycleSnapshot {
     pub popups_created: usize,
     pub popups_dismissed: usize,
     pub popups_destroyed: usize,
+    /// Buffer size of the most recent surface map, as the server observed it.
+    pub last_mapped_size: Option<(i32, i32)>,
+    /// Most recent `EVENT_HISTORY` events, oldest first.
     pub events: Vec<LifecycleEvent>,
 }
 
@@ -92,7 +100,8 @@ struct LifecycleInner {
     popups_created: usize,
     popups_dismissed: usize,
     popups_destroyed: usize,
-    events: Vec<LifecycleEvent>,
+    last_mapped_size: Option<(i32, i32)>,
+    events: VecDeque<LifecycleEvent>,
 }
 
 /// Shared tracker used both by `RwmState` and per-client `RwmClientData`.
@@ -129,7 +138,15 @@ impl LifecycleTracker {
             LifecycleEvent::PopupDismissed => inner.popups_dismissed += 1,
             LifecycleEvent::PopupDestroyed => inner.popups_destroyed += 1,
         }
-        inner.events.push(event);
+        if inner.events.len() == EVENT_HISTORY {
+            inner.events.pop_front();
+        }
+        inner.events.push_back(event);
+    }
+
+    fn record_mapped_size(&self, size: (i32, i32)) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.last_mapped_size = Some(size);
     }
 
     pub fn snapshot(&self) -> LifecycleSnapshot {
@@ -149,7 +166,8 @@ impl LifecycleTracker {
             popups_created: inner.popups_created,
             popups_dismissed: inner.popups_dismissed,
             popups_destroyed: inner.popups_destroyed,
-            events: inner.events.clone(),
+            last_mapped_size: inner.last_mapped_size,
+            events: inner.events.iter().copied().collect(),
         }
     }
 }
@@ -336,6 +354,9 @@ impl RwmState {
         }
         if wants_map {
             self.workspace.map(leaf, tiling_area());
+            if let Some(size) = surface_size(surface) {
+                self.tracker.record_mapped_size(size);
+            }
             self.tracker.record(LifecycleEvent::SurfaceMapped);
         } else {
             self.workspace.unmap(leaf);
@@ -373,6 +394,14 @@ fn tiling_area() -> Rect {
         w: OUTPUT_W,
         h: OUTPUT_H,
     }
+}
+
+/// Current surface size from the committed buffer, in surface coordinates.
+fn surface_size(surface: &WlSurface) -> Option<(i32, i32)> {
+    smithay::backend::renderer::utils::with_renderer_surface_state(surface, |state| {
+        state.surface_size().map(|size| (size.w, size.h))
+    })
+    .flatten()
 }
 
 /// Whether the surface currently has a non-null buffer attached.
@@ -642,8 +671,9 @@ pub struct WaylandDisplay {
     state: RwmState,
     /// Shared lifecycle tracker (also held by each `RwmClientData`).
     tracker: Arc<LifecycleTracker>,
-    /// Errors recorded from calloop callbacks.
-    errors: Vec<String>,
+    /// First fatal error recorded from a calloop callback.  Later errors are
+    /// dropped: once the loop is failing, the first cause is what matters.
+    fatal: Option<String>,
     /// Number of accepted connections (diagnostics).
     accepted_clients: usize,
     /// Shutdown requested flag shared with `WaylandPlatform`.
@@ -677,7 +707,7 @@ impl WaylandDisplay {
                 socket_path: Some(socket_path),
                 state,
                 tracker,
-                errors: Vec::new(),
+                fatal: None,
                 accepted_clients: 0,
                 shutdown: Arc::new(AtomicBool::new(false)),
             })
@@ -786,12 +816,25 @@ impl WaylandDisplay {
         self.display.dispatch_clients(&mut self.state)
     }
 
+    /// Record an error from a loop callback.  Transient conditions (would
+    /// block, interrupted, aborted accept) are retried on the next readiness
+    /// event and are not recorded.  Anything else is fatal and is kept only
+    /// if no earlier fatal error exists.
     pub(crate) fn record_error(&mut self, context: &str, err: io::Error) {
-        self.errors.push(format!("{context}: {err}"));
+        if is_transient(&err) {
+            return;
+        }
+        if self.fatal.is_none() {
+            self.fatal = Some(format!("{context}: {err}"));
+        }
     }
 
-    pub(crate) fn take_errors(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.errors)
+    pub(crate) fn fatal_error(&self) -> Option<&str> {
+        self.fatal.as_deref()
+    }
+
+    pub(crate) fn take_fatal_error(&mut self) -> Option<String> {
+        self.fatal.take()
     }
 
     /// Create a calloop event source for the listening socket.
@@ -810,6 +853,13 @@ impl WaylandDisplay {
     ) -> io::Result<crate::platform::wayland::event::WaylandEventSource> {
         crate::platform::wayland::event::WaylandEventSource::new(&self.display)
     }
+}
+
+fn is_transient(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+    )
 }
 
 impl Drop for WaylandDisplay {

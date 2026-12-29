@@ -1,9 +1,7 @@
-//! Multi-backend platform abstraction.
+//! Backend selection.
 //!
-//! Each backend owns its native resources (X11 connections, Wayland displays,
-//! DRM devices) and translates platform events into shared `Action`s that
-//! flow through the state machine.  The shared core never imports X11 or
-//! Smithay types — only the backend adapters do.
+//! The X11 backend runs through `wm.rs`; the Wayland backend runs through
+//! `platform::wayland`.  The shared core never imports X11 or Smithay types.
 //!
 //! Backend selection happens at startup via the `--backend` CLI flag
 //! (`--backend x11|wayland`).  The X11 backend is the default and always
@@ -14,12 +12,10 @@
 #[cfg(not(feature = "x11"))]
 compile_error!("at least one backend feature must be enabled (x11 or wayland)");
 
-pub mod x11;
 
 #[cfg(feature = "wayland")]
 pub mod wayland;
 
-use std::error::Error;
 
 /// Which backend the user requested via `--backend`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,162 +68,6 @@ pub fn parse_backend(args: &[String]) -> Result<(Backend, Vec<String>), String> 
     Ok((backend, remaining))
 }
 
-/// Concrete platform instance selected at runtime.
-///
-/// `Platform` has a backend-specific `EventSource` associated type, so a
-/// selected instance is a thin enum rather than a boxed trait object.
-pub enum PlatformInstance {
-    X11(x11::X11Platform),
-    #[cfg(feature = "wayland")]
-    Wayland(wayland::WaylandPlatform),
-}
-
-impl Platform for PlatformInstance {
-    type EventSource = ();
-
-    fn init() -> Result<Self, Box<dyn Error + Send + Sync>>
-    where
-        Self: Sized,
-    {
-        create_platform(Backend::default())
-    }
-
-    fn poll(&mut self) -> Option<PlatformEvent> {
-        match self {
-            Self::X11(platform) => platform.poll(),
-            #[cfg(feature = "wayland")]
-            Self::Wayland(platform) => platform.poll(),
-        }
-    }
-
-    fn create_surface(&mut self, id: u64) -> Result<(), Box<dyn Error>> {
-        match self {
-            Self::X11(platform) => platform.create_surface(id),
-            #[cfg(feature = "wayland")]
-            Self::Wayland(platform) => platform.create_surface(id),
-        }
-    }
-
-    fn destroy_surface(&mut self, id: u64) -> Result<(), Box<dyn Error>> {
-        match self {
-            Self::X11(platform) => platform.destroy_surface(id),
-            #[cfg(feature = "wayland")]
-            Self::Wayland(platform) => platform.destroy_surface(id),
-        }
-    }
-
-    fn present(&mut self) -> Result<(), Box<dyn Error>> {
-        match self {
-            Self::X11(platform) => platform.present(),
-            #[cfg(feature = "wayland")]
-            Self::Wayland(platform) => platform.present(),
-        }
-    }
-
-    fn request_shutdown(&self) {
-        match self {
-            Self::X11(platform) => platform.request_shutdown(),
-            #[cfg(feature = "wayland")]
-            Self::Wayland(platform) => platform.request_shutdown(),
-        }
-    }
-
-    fn shutdown_requested(&self) -> bool {
-        match self {
-            Self::X11(platform) => platform.shutdown_requested(),
-            #[cfg(feature = "wayland")]
-            Self::Wayland(platform) => platform.shutdown_requested(),
-        }
-    }
-}
-
-/// Create the selected platform instance.
-///
-/// Returns `Err` when the requested feature is not compiled in (e.g.
-/// `--backend wayland` without the `wayland` feature flag).
-pub fn create_platform(
-    backend: Backend,
-) -> Result<PlatformInstance, Box<dyn Error + Send + Sync>> {
-    match backend {
-        Backend::X11 => Ok(PlatformInstance::X11(x11::X11Platform::init()?)),
-        Backend::Wayland => {
-            #[cfg(feature = "wayland")]
-            {
-                Ok(PlatformInstance::Wayland(wayland::WaylandPlatform::init()?))
-            }
-            #[cfg(not(feature = "wayland"))]
-            {
-                Err(
-                    "Wayland backend requested but the `wayland` feature is not enabled; \
-                     rebuild with `--features wayland` or use `--backend x11`"
-                        .into(),
-                )
-            }
-        }
-    }
-}
-
-/// Backend-agnostic event that flows into the shared state machine.
-#[derive(Debug)]
-pub enum PlatformEvent {
-    /// Key press / release (shared Action payload).
-    Key {
-        key: u32,
-        modifier_state: u32,
-        pressed: bool,
-    },
-    /// Pointer motion event.
-    Motion { x: f64, y: f64 },
-    /// Pointer button press / release.
-    Button {
-        button: u32,
-        pressed: bool,
-        x: f64,
-        y: f64,
-    },
-    /// Scroll event.
-    Scroll {
-        axis: ScrollAxis,
-        value: f64,
-    },
-}
-
-/// Scroll axis enumeration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScrollAxis {
-    Vertical,
-    Horizontal,
-}
-
-/// The platform abstraction trait.
-pub trait Platform: Send + 'static {
-    /// The platform-specific event source type.
-    type EventSource;
-
-    /// Initialize the backend, returning a new instance ready for `poll`.
-    fn init() -> Result<Self, Box<dyn Error + Send + Sync>>
-    where
-        Self: Sized;
-
-    /// Attempt to poll one event from this backend.
-    fn poll(&mut self) -> Option<PlatformEvent>;
-
-    /// Create a surface for a UI element (panel, popup, overlay).
-    fn create_surface(&mut self, id: u64) -> Result<(), Box<dyn Error>>;
-
-    /// Destroy a previously created surface.
-    fn destroy_surface(&mut self, id: u64) -> Result<(), Box<dyn Error>>;
-
-    /// Present a rendered frame (backend-specific flush/compose).
-    fn present(&mut self) -> Result<(), Box<dyn Error>>;
-
-    /// Signal that a shutdown is requested — backend should stop polling.
-    fn request_shutdown(&self);
-
-    /// Check whether shutdown was requested.
-    fn shutdown_requested(&self) -> bool;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,16 +102,5 @@ mod tests {
         assert!(parse_backend(&args(&["--backend"])).is_err());
         assert!(parse_backend(&args(&["--backend", "drm"])).is_err());
         assert!(parse_backend(&args(&["--backend=drm"])).is_err());
-    }
-
-    #[cfg(not(feature = "wayland"))]
-    #[test]
-    fn wayland_without_feature_is_explicit_error() {
-        let err = match create_platform(Backend::Wayland) {
-            Ok(_) => panic!("wayland feature is disabled, create_platform must fail"),
-            Err(err) => err.to_string(),
-        };
-        assert!(err.contains("wayland"), "unexpected error: {err}");
-        assert!(err.contains("not enabled"), "unexpected error: {err}");
     }
 }

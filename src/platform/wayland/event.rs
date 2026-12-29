@@ -257,12 +257,29 @@ impl WaylandRuntime {
         event_loop
             .dispatch(timeout, display)
             .map_err(calloop_err)?;
-        display.flush()?;
-        let errors = display.take_errors();
-        if let Some(err) = errors.into_iter().next() {
-            return Err(io::Error::other(err));
+        if let Err(err) = display.flush() {
+            display.record_error("flush clients", err);
         }
-        Ok(())
+        match display.take_fatal_error() {
+            Some(err) => Err(io::Error::other(err)),
+            None => Ok(()),
+        }
+    }
+
+    /// Schedule a stop of the retained loop after `after`, using an in-loop
+    /// timer.  Safe to call before `run`, since the timer is registered on the
+    /// same loop and cannot race the loop's own start.
+    pub fn stop_after(&self, after: Duration) -> io::Result<()> {
+        let signal = self.signal.clone();
+        self.event_loop
+            .handle()
+            .insert_source(calloop::timer::Timer::from_duration(after), move |_, _, _| {
+                signal.stop();
+                signal.wakeup();
+                calloop::timer::TimeoutAction::Drop
+            })
+            .map(|_| ())
+            .map_err(|err| io::Error::other(err.to_string()))
     }
 
     /// Bounded production runner for tests: dispatch until `should_stop`
@@ -280,7 +297,7 @@ impl WaylandRuntime {
                 Some(Duration::from_millis(16)),
                 display,
                 move |display: &mut WaylandDisplay| {
-                    if should_stop() || display.is_shutdown_requested() {
+                    if should_stop() || display.is_shutdown_requested() || display.fatal_error().is_some() {
                         signal.stop();
                         signal.wakeup();
                     }
@@ -288,11 +305,9 @@ impl WaylandRuntime {
             )
             .map_err(calloop_err)?;
 
-        let errors = display.take_errors();
-        if let Some(err) = errors.into_iter().next() {
+        if let Some(err) = display.take_fatal_error() {
             return Err(io::Error::other(err));
         }
-        display.flush()?;
         Ok(())
     }
 

@@ -621,6 +621,13 @@ fn run_two_client_scenario(socket_path: String) -> Result<(), String> {
         return Err(format!("A expected idle half after B remap, got {a_idle:?}"));
     }
 
+    // A recommits while already mapped: no new map transition, no focus theft.
+    a.attach_buffer(&a_win.surface)?;
+    let b_kept = toplevel_seen(&b, &b_win)?;
+    if b_kept != (ToplevelSeen { size: half, activated: true }) {
+        return Err(format!("B lost focus after A recommit: {b_kept:?}"));
+    }
+
     // B: destroying its toplevel dismisses the child popup and refocuses A.
     b_win.top.destroy();
     b.sync()?;
@@ -646,6 +653,60 @@ fn run_two_client_scenario(socket_path: String) -> Result<(), String> {
     a_win.surface.destroy();
     a.sync()?;
     Ok(())
+}
+
+type ClientFn<T> = Box<dyn FnOnce(String) -> Result<T, String> + Send>;
+
+/// Runs each client on a detached worker against the production loop.  The
+/// loop stops once every client has finished or after `limit`, whichever comes
+/// first, and results are read with a timeout.  A stalled worker is abandoned,
+/// never joined, so a hung client fails the test instead of hanging it.
+fn run_clients_on_loop<T: Send + 'static>(
+    runtime: &mut WaylandRuntime,
+    socket_path: &std::path::Path,
+    limit: Duration,
+    clients: Vec<ClientFn<T>>,
+) -> Result<Vec<T>, String> {
+    let count = clients.len();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let path = socket_path.to_string_lossy().into_owned();
+    for (index, client) in clients.into_iter().enumerate() {
+        let tx = tx.clone();
+        let finished = Arc::clone(&finished);
+        let path = path.clone();
+        let _ = thread::spawn(move || {
+            let _ = tx.send((index, client(path)));
+            finished.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+    drop(tx);
+    runtime
+        .stop_after(limit)
+        .map_err(|err| format!("arm loop deadline: {err}"))?;
+    runtime
+        .run_until(|| finished.load(Ordering::SeqCst) == count)
+        .map_err(|err| format!("production loop: {err}"))?;
+    let mut results: Vec<Option<T>> = (0..count).map(|_| None).collect();
+    for _ in 0..count {
+        let (index, result) = rx
+            .recv_timeout(Duration::from_secs(1))
+            .map_err(|_| format!("a client did not report within {limit:?}"))?;
+        results[index] = Some(result?);
+    }
+    Ok(results.into_iter().flatten().collect())
+}
+
+fn run_client_on_loop<T: Send + 'static>(
+    runtime: &mut WaylandRuntime,
+    socket_path: &std::path::Path,
+    limit: Duration,
+    client: ClientFn<T>,
+) -> Result<T, String> {
+    run_clients_on_loop(runtime, socket_path, limit, vec![client])?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "no client result".to_string())
 }
 
 fn registry_only_client(socket_path: String) -> Result<Vec<String>, String> {
@@ -724,29 +785,13 @@ fn test_production_loop_protocol_lifecycle() {
     assert_eq!(mode & 0o077, 0, "socket dir must be private (0700)");
 
     let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
-    let done = Arc::new(AtomicBool::new(false));
-    let start = Instant::now();
-
-    let client_path = socket_path.to_string_lossy().into_owned();
-    let done_for_client = Arc::clone(&done);
-    let client_thread = thread::spawn(move || {
-        let report = run_protocol_client(client_path);
-        done_for_client.store(true, Ordering::SeqCst);
-        report
-    });
-
-    let deadline = start + Duration::from_secs(5);
-    runtime
-        .run_until(|| done.load(Ordering::SeqCst) || Instant::now() >= deadline)
-        .expect("production loop run_until");
-    assert!(
-        done.load(Ordering::SeqCst),
-        "client did not finish before 5s deadline"
-    );
-    let report = client_thread
-        .join()
-        .expect("client thread panicked")
-        .expect("protocol client failed");
+    let report = run_client_on_loop(
+        &mut runtime,
+        &socket_path,
+        Duration::from_secs(5),
+        Box::new(run_protocol_client),
+    )
+    .expect("protocol client");
     assert!(report.saw_configure, "client did not see configure");
     assert_eq!((report.shm_width, report.shm_height), (128, 128));
 
@@ -803,30 +848,14 @@ fn test_multiple_clients_over_listening_socket() {
     let socket_path = display.socket_path().expect("socket_path").to_path_buf();
     let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
 
-    let done_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let start = Instant::now();
-    let mut handles = Vec::new();
-    for _ in 0..2 {
-        let path = socket_path.to_string_lossy().into_owned();
-        let done_count = Arc::clone(&done_count);
-        handles.push(thread::spawn(move || {
-            let result = registry_only_client(path);
-            done_count.fetch_add(1, Ordering::SeqCst);
-            result
-        }));
-    }
-
-    let deadline = start + Duration::from_secs(5);
-    runtime
-        .run_until(|| {
-            done_count.load(Ordering::SeqCst) == 2 || Instant::now() >= deadline
-        })
-        .expect("production loop run_until");
-    for handle in handles {
-        let interfaces = handle
-            .join()
-            .expect("client thread panicked")
-            .expect("registry client failed");
+    let results = run_clients_on_loop(
+        &mut runtime,
+        &socket_path,
+        Duration::from_secs(5),
+        vec![Box::new(registry_only_client), Box::new(registry_only_client)],
+    )
+    .expect("multi-client run");
+    for interfaces in results {
         assert!(interfaces.iter().any(|name| name == "wl_compositor"));
         assert!(interfaces.iter().any(|name| name == "xdg_wm_base"));
     }
@@ -847,23 +876,13 @@ fn test_toplevels_reflow_and_focus_over_listening_socket() {
     let socket_path = display.socket_path().expect("socket_path").to_path_buf();
     let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
 
-    let done = Arc::new(AtomicBool::new(false));
-    let done_for_client = Arc::clone(&done);
-    let path = socket_path.to_string_lossy().into_owned();
-    let client = thread::spawn(move || {
-        let result = run_reflow_client(path);
-        done_for_client.store(true, Ordering::SeqCst);
-        result
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    runtime
-        .run_until(|| done.load(Ordering::SeqCst) || Instant::now() >= deadline)
-        .expect("production loop run_until");
-    client
-        .join()
-        .expect("client thread panicked")
-        .expect("reflow client failed");
+    run_client_on_loop(
+        &mut runtime,
+        &socket_path,
+        Duration::from_secs(5),
+        Box::new(run_reflow_client),
+    )
+    .expect("reflow client");
 
     wait_for_cleanup(&mut runtime, Instant::now() + Duration::from_secs(5), true)
         .expect("reflow cleanup");
@@ -879,28 +898,23 @@ fn test_two_clients_withheld_ack_popup_unmap_remap_over_listening_socket() {
     let socket_path = display.socket_path().expect("socket_path").to_path_buf();
     let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
 
-    let done = Arc::new(AtomicBool::new(false));
-    let done_for_client = Arc::clone(&done);
-    let path = socket_path.to_string_lossy().into_owned();
-    let client = thread::spawn(move || {
-        let result = run_two_client_scenario(path);
-        done_for_client.store(true, Ordering::SeqCst);
-        result
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    runtime
-        .run_until(|| done.load(Ordering::SeqCst) || Instant::now() >= deadline)
-        .expect("production loop run_until");
-    client
-        .join()
-        .expect("client thread panicked")
-        .expect("two-client scenario failed");
+    run_client_on_loop(
+        &mut runtime,
+        &socket_path,
+        Duration::from_secs(10),
+        Box::new(run_two_client_scenario),
+    )
+    .expect("two-client scenario");
 
     wait_for_cleanup(&mut runtime, Instant::now() + Duration::from_secs(5), true)
         .expect("two-client cleanup");
     let snapshot = runtime.display().lifecycle();
     assert_eq!(snapshot.clients_initialized, 2, "{snapshot:?}");
+    // Exactly three map transitions (A, B, B remap).  Unmaps: B's null buffer,
+    // then destroying each mapped toplevel (B, then A).  The A recommit adds none.
+    assert_eq!(snapshot.surfaces_mapped, 3, "{snapshot:?}");
+    assert_eq!(snapshot.surfaces_unmapped, 3, "{snapshot:?}");
+    assert_eq!(snapshot.last_mapped_size, Some((64, 64)), "{snapshot:?}");
     assert!(snapshot.popups_created >= 1, "{snapshot:?}");
     assert!(snapshot.popups_dismissed >= 1, "{snapshot:?}");
     assert!(snapshot.popups_destroyed >= 1, "{snapshot:?}");
@@ -916,27 +930,41 @@ fn test_clean_loop_signal_stop() {
         .expect("WaylandDisplay::new");
     let socket_path = display.socket_path().expect("socket_path").to_path_buf();
     let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
-    let stop = runtime.stop_handle();
+    runtime
+        .stop_after(Duration::from_millis(50))
+        .expect("arm stop timer");
     let start = Instant::now();
-    let stopper = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !stop_path_ready(&socket_path) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-        stop.stop();
-        stop.wakeup();
-    });
     runtime.run().expect("runtime.run");
-    stopper.join().expect("stopper thread");
     assert!(
         start.elapsed() < Duration::from_secs(3),
-        "loop signal stop took too long: {:?}",
+        "loop stop took too long: {:?}",
         start.elapsed()
     );
 }
 
-fn stop_path_ready(path: &std::path::Path) -> bool {
-    path.exists()
+#[test]
+fn test_stalled_client_is_abandoned_at_loop_deadline() {
+    let display = WaylandDisplay::new(Some("rwm-stall-test".into()))
+        .expect("WaylandDisplay::new");
+    let socket_path = display.socket_path().expect("socket_path").to_path_buf();
+    let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
+    let start = Instant::now();
+    let stalled: ClientFn<()> = Box::new(|_path: String| {
+        thread::sleep(Duration::from_secs(30));
+        Ok(())
+    });
+    let result = run_client_on_loop(
+        &mut runtime,
+        &socket_path,
+        Duration::from_millis(200),
+        stalled,
+    );
+    assert!(result.is_err(), "a stalled client must not report success");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "stalled client held the loop for {:?}",
+        start.elapsed()
+    );
 }
 
 #[test]
