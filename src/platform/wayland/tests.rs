@@ -1,262 +1,501 @@
-//! Real Wayland protocol integration tests.
+//! Real Wayland protocol integration tests over the production listening socket.
+//!
+//! The server side always uses `WaylandDisplay::new()` + `WaylandRuntime::new()`
+//! (retained calloop sources and production dispatch/flush loop) with a
+//! private temp-directory socket.  No host `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`,
+//! or X11 connection is used.  Client threads connect to the actual Unix socket
+//! path with `wayland-client`.
 
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
-
-use smithay::output::{Output, PhysicalProperties, Scale};
-
-use crate::platform::wayland::display::{RwmClientData, RwmState, WaylandDisplay};
+use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::reexports::client as wayland_client;
+use smithay_client_toolkit::shm::{raw::RawPool, Shm};
 
+use crate::platform::wayland::display::{LifecycleEvent, WaylandDisplay};
+use crate::platform::wayland::event::WaylandRuntime;
+
+use wayland_client::globals::{registry_queue_init, Global, GlobalListContents};
+use smithay_client_toolkit::reexports::protocols::xdg::shell::client::{
+    xdg_surface, xdg_toplevel, xdg_wm_base,
+};
+use wayland_client::protocol::{
+    wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+
+// ─── Client state ──────────────────────────────────────────────────────────
+
+#[derive(Default)]
 struct ClientState {
-    globals: Vec<wayland_client::globals::Global>,
+    configure_serial: Option<u32>,
 }
 
-impl wayland_client::Dispatch<
-    wayland_client::protocol::wl_registry::WlRegistry,
-    wayland_client::globals::GlobalListContents,
-> for ClientState {
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
     fn event(
-        state: &mut Self,
-        _proxy: &wayland_client::protocol::wl_registry::WlRegistry,
-        event: wayland_client::protocol::wl_registry::Event,
-        _data: &wayland_client::globals::GlobalListContents,
-        _conn: &wayland_client::Connection,
-        _qhandle: &wayland_client::QueueHandle<Self>,
+        _state: &mut Self,
+        _proxy: &wl_registry::WlRegistry,
+        _event: wl_registry::Event,
+        _data: &GlobalListContents,
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
     ) {
-        if let wayland_client::protocol::wl_registry::Event::Global {
-            name, interface, version,
-        } = event {
-            state.globals.push(wayland_client::globals::Global {
-                name, interface, version,
-            });
+    }
+}
+
+impl Dispatch<wl_compositor::WlCompositor, ()> for ClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_compositor::WlCompositor,
+        _event: wl_compositor::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, ()> for ClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_surface::WlSurface,
+        _event: wl_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_shm::WlShm, ()> for ClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_shm::WlShm,
+        _event: wl_shm::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_shm_pool::WlShmPool, ()> for ClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_shm_pool::WlShmPool,
+        _event: wl_shm_pool::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, ()> for ClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_buffer::WlBuffer,
+        _event: wl_buffer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for ClientState {
+    fn event(
+        _state: &mut Self,
+        proxy: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            proxy.pong(serial);
         }
     }
 }
 
-impl wayland_client::Dispatch<
-    wayland_client::protocol::wl_compositor::WlCompositor,
-    (),
-> for ClientState {
+impl Dispatch<xdg_surface::XdgSurface, ()> for ClientState {
     fn event(
-        _state: &mut Self,
-        _proxy: &wayland_client::protocol::wl_compositor::WlCompositor,
-        _event: wayland_client::protocol::wl_compositor::Event,
+        state: &mut Self,
+        _proxy: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
         _data: &(),
-        _conn: &wayland_client::Connection,
-        _qhandle: &wayland_client::QueueHandle<Self>,
-    ) {}
-}
-
-impl wayland_client::Dispatch<
-    wayland_client::protocol::wl_surface::WlSurface,
-    (),
-> for ClientState {
-    fn event(
-        _state: &mut Self,
-        _proxy: &wayland_client::protocol::wl_surface::WlSurface,
-        _event: wayland_client::protocol::wl_surface::Event,
-        _data: &(),
-        _conn: &wayland_client::Connection,
-        _qhandle: &wayland_client::QueueHandle<Self>,
-    ) {}
-}
-
-fn make_display() -> (
-    smithay::reexports::wayland_server::Display<RwmState>,
-    smithay::reexports::wayland_server::DisplayHandle,
-    Arc<Mutex<RwmState>>,
-) {
-    let mut display =
-        smithay::reexports::wayland_server::Display::<RwmState>::new().unwrap();
-    let dh = display.handle();
-    let mut state = RwmState::new_with_globals(&dh);
-
-    let test_output = Output::new(
-        "test-output".into(),
-        PhysicalProperties {
-            size: (200, 150).into(),
-            subpixel: smithay::output::Subpixel::None,
-            make: "Test".into(),
-            model: "Test".into(),
-        },
-    );
-    test_output.create_global::<RwmState>(&dh);
-    test_output.change_current_state(
-        Some(smithay::output::Mode {
-            size: (1920, 1080).into(),
-            refresh: 60000,
-        }),
-        Some(smithay::utils::Transform::Normal),
-        Some(Scale::Integer(1)),
-        Some((0, 0).into()),
-    );
-
-    let state_arc = Arc::new(Mutex::new(state));
-    (display, dh, state_arc)
-}
-
-/// Server loop: insert client_stream, then dispatch+flush in a timed loop.
-fn server_dispatch_loop(
-    mut display: smithay::reexports::wayland_server::Display<RwmState>,
-    mut dh: smithay::reexports::wayland_server::DisplayHandle,
-    state_arc: Arc<Mutex<RwmState>>,
-    server_stream: UnixStream,
-    timeout_ms: u64,
-) {
-    let _client_id = dh
-        .insert_client(server_stream, Arc::new(RwmClientData::default()))
-        .ok();
-
-    let start = std::time::Instant::now();
-    loop {
-        if start.elapsed() > Duration::from_millis(timeout_ms) { break; }
-        let mut state_lock = state_arc.lock().unwrap();
-        let _ = display.dispatch_clients(&mut *state_lock);
-        let _ = display.flush_clients();
-        std::thread::sleep(Duration::from_millis(5));
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            state.configure_serial = Some(serial);
+        }
     }
 }
 
-/// Client loop: connect via client_stream, init registry, collect globals.
-fn client_collect_globals(client_stream: UnixStream) -> Vec<String> {
-    let mut client_state = ClientState { globals: Vec::new() };
-    let client_conn = wayland_client::Connection::from_socket(client_stream)
-        .expect("connect");
-
-    let (global_registry, mut event_queue) =
-        wayland_client::globals::registry_queue_init::<ClientState>(&client_conn)
-            .expect("registry_queue_init");
-
-    let start = std::time::Instant::now();
-    loop {
-        if start.elapsed() > Duration::from_millis(300) { break; }
-        if event_queue.dispatch_pending(&mut client_state).is_err() { break; }
-        if start.elapsed() > Duration::from_millis(200) { break; }
-        std::thread::sleep(Duration::from_millis(5));
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &xdg_toplevel::XdgToplevel,
+        _event: xdg_toplevel::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
     }
+}
 
-    global_registry.contents().clone_list()
+// ─── Client threads ────────────────────────────────────────────────────────
+
+struct ClientReport {
+    interfaces: Vec<String>,
+    saw_configure: bool,
+    shm_width: i32,
+    shm_height: i32,
+}
+
+fn roundtrip(
+    queue: &mut EventQueue<ClientState>,
+    state: &mut ClientState,
+) -> Result<(), String> {
+    queue
+        .roundtrip(state)
+        .map(|_| ())
+        .map_err(|err| format!("roundtrip failed: {err:?}"))
+}
+
+/// Full protocol lifecycle over the real listening socket:
+/// registry globals → xdg toplevel empty commit → configure/ack →
+/// valid SHM buffer attach/commit.
+fn run_protocol_client(socket_path: String) -> Result<ClientReport, String> {
+    let stream = UnixStream::connect(&socket_path)
+        .map_err(|err| format!("connect {socket_path}: {err}"))?;
+    let conn = Connection::from_socket(stream)
+        .map_err(|err| format!("Connection::from_socket: {err}"))?;
+
+    let (globals, mut queue) = registry_queue_init::<ClientState>(&conn)
+        .map_err(|err| format!("registry_queue_init: {err}"))?;
+    let qh = queue.handle();
+    let mut state = ClientState::default();
+
+    let interfaces = globals
+        .contents()
+        .clone_list()
         .into_iter()
-        .map(|g| g.interface)
-        .collect()
+        .map(|Global { interface, .. }| interface)
+        .collect::<Vec<_>>();
+
+    for required in [
+        "wl_compositor",
+        "wl_subcompositor",
+        "wl_shm",
+        "xdg_wm_base",
+        "wl_output",
+        "zxdg_output_manager_v1",
+        "wl_seat",
+    ] {
+        if !interfaces.iter().any(|name| name == required) {
+            return Err(format!(
+                "missing global '{required}' (got: {interfaces:?})"
+            ));
+        }
+    }
+
+    let compositor: wl_compositor::WlCompositor = globals
+        .bind(&qh, 1..=4, ())
+        .map_err(|err| format!("bind wl_compositor: {err}"))?;
+    let wl_shm_global: wl_shm::WlShm = globals
+        .bind(&qh, 1..=1, ())
+        .map_err(|err| format!("bind wl_shm: {err}"))?;
+    let shm = Shm::from(wl_shm_global);
+    let wm_base: xdg_wm_base::XdgWmBase = globals
+        .bind(&qh, 1..=1, ())
+        .map_err(|err| format!("bind xdg_wm_base: {err}"))?;
+
+    let surface = compositor.create_surface(&qh, ());
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+
+    // Empty initial xdg commit; server sends initial configure in response.
+    surface.commit();
+    roundtrip(&mut queue, &mut state)?;
+
+    let serial = state
+        .configure_serial
+        .ok_or_else(|| "server sent no xdg_surface configure".to_string())?;
+    xdg_surface.ack_configure(serial);
+
+    // Valid SHM buffer attached to the toplevel and committed.
+    let (width, height) = (128, 128);
+    let stride = width * 4;
+    let mut pool = RawPool::new((stride * height) as usize, &shm)
+        .map_err(|err| format!("create SHM pool: {err}"))?;
+    for byte in pool.mmap().iter_mut() {
+        *byte = 0xff;
+    }
+    let buffer = pool.create_buffer(
+        0,
+        width,
+        height,
+        stride,
+        wl_shm::Format::Argb8888,
+        (),
+        &qh,
+    );
+    surface.attach(Some(&buffer), 0, 0);
+    surface.damage(0, 0, width, height);
+    surface.commit();
+    roundtrip(&mut queue, &mut state)?;
+
+    // Returning drops all protocol objects and closes the client socket so the
+    // server observes disconnect and runs cleanup hooks.
+    drop(toplevel);
+    drop(xdg_surface);
+    drop(surface);
+    drop(buffer);
+    drop(pool);
+    drop(shm);
+    drop(wm_base);
+    drop(compositor);
+    drop(globals);
+    drop(queue);
+
+    Ok(ClientReport {
+        interfaces,
+        saw_configure: state.configure_serial.is_some(),
+        shm_width: width,
+        shm_height: height,
+    })
 }
 
-/// Run a protocol roundtrip test. Returns collected interface names.
-fn run_test_client(
-    mut display: smithay::reexports::wayland_server::Display<RwmState>,
-    mut dh: smithay::reexports::wayland_server::DisplayHandle,
-    state_arc: Arc<Mutex<RwmState>>,
-) -> Vec<String> {
-    let (server_stream, client_stream) =
-        UnixStream::pair().expect("socketpair");
+fn registry_only_client(socket_path: String) -> Result<Vec<String>, String> {
+    let stream = UnixStream::connect(&socket_path)
+        .map_err(|err| format!("connect {socket_path}: {err}"))?;
+    let conn = Connection::from_socket(stream)
+        .map_err(|err| format!("Connection::from_socket: {err}"))?;
+    let (globals, mut queue) = registry_queue_init::<ClientState>(&conn)
+        .map_err(|err| format!("registry_queue_init: {err}"))?;
+    let mut state = ClientState::default();
+    queue
+        .roundtrip(&mut state)
+        .map_err(|err| format!("roundtrip: {err:?}"))?;
+    Ok(globals
+        .contents()
+        .clone_list()
+        .into_iter()
+        .map(|Global { interface, .. }| interface)
+        .collect())
+}
 
-    let server_thread = thread::spawn(move || {
-        server_dispatch_loop(
-            display,
-            dh,
-            Arc::clone(&state_arc),
-            server_stream,
-            500,
-        );
+fn wait_for_cleanup(
+    runtime: &mut WaylandRuntime,
+    deadline: Instant,
+    require_surfaces: bool,
+) -> Result<(), String> {
+    while Instant::now() < deadline {
+        let snapshot = runtime.display().lifecycle();
+        if snapshot.active_clients == 0 && snapshot.clients_disconnected > 0 {
+            // Let any trailing destroy hooks run in the same dispatch turn.
+            runtime
+                .dispatch_bounded(Duration::from_millis(10))
+                .map_err(|err| format!("dispatch cleanup: {err}"))?;
+            let snapshot = runtime.display().lifecycle();
+            let surfaces_clean = !require_surfaces
+                || (snapshot.toplevels_destroyed > 0
+                    && snapshot.surfaces_destroyed > 0
+                    && runtime.display().state().toplevel_count() == 0);
+            if snapshot.active_clients == 0 && surfaces_clean {
+                return Ok(());
+            }
+        }
+        runtime
+            .dispatch_bounded(Duration::from_millis(10))
+            .map_err(|err| format!("dispatch cleanup: {err}"))?;
+    }
+    let snapshot = runtime.display().lifecycle();
+    Err(format!(
+        "cleanup did not finish before deadline (snapshot: {snapshot:?})"
+    ))
+}
+
+// ─── Tests ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_production_loop_protocol_lifecycle() {
+    let env_before = std::env::var_os("WAYLAND_DISPLAY");
+    let display = WaylandDisplay::new(Some("rwm-protocol-test".into()))
+        .expect("WaylandDisplay::new");
+    assert_eq!(
+        env_before,
+        std::env::var_os("WAYLAND_DISPLAY"),
+        "WaylandDisplay::new must not mutate WAYLAND_DISPLAY"
+    );
+    assert_eq!(display.socket_name(), "rwm-protocol-test");
+    let socket_path = display
+        .socket_path()
+        .expect("socket_path")
+        .to_path_buf();
+    let socket_dir = display.socket_dir().expect("socket_dir").to_path_buf();
+    assert!(socket_path.exists(), "listening socket path must exist");
+    let mode = std::fs::metadata(&socket_dir)
+        .expect("socket dir metadata")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o077, 0, "socket dir must be private (0700)");
+
+    let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
+    let done = Arc::new(AtomicBool::new(false));
+    let start = Instant::now();
+
+    let client_path = socket_path.to_string_lossy().into_owned();
+    let done_for_client = Arc::clone(&done);
+    let client_thread = thread::spawn(move || {
+        let report = run_protocol_client(client_path);
+        done_for_client.store(true, Ordering::SeqCst);
+        report
     });
 
-    let interfaces = client_collect_globals(client_stream);
-    server_thread.join().ok();
-    interfaces
+    let deadline = start + Duration::from_secs(5);
+    runtime
+        .run_until(|| done.load(Ordering::SeqCst) || Instant::now() >= deadline)
+        .expect("production loop run_until");
+    assert!(
+        done.load(Ordering::SeqCst),
+        "client did not finish before 5s deadline"
+    );
+    let report = client_thread
+        .join()
+        .expect("client thread panicked")
+        .expect("protocol client failed");
+    assert!(report.saw_configure, "client did not see configure");
+    assert_eq!((report.shm_width, report.shm_height), (128, 128));
+
+    wait_for_cleanup(&mut runtime, Instant::now() + Duration::from_secs(5), true)
+        .expect("disconnect cleanup");
+
+    let snapshot = runtime.display().lifecycle();
+    assert!(snapshot.clients_initialized >= 1, "{snapshot:?}");
+    assert!(snapshot.clients_disconnected >= 1, "{snapshot:?}");
+    assert_eq!(snapshot.active_clients, 0, "{snapshot:?}");
+    assert!(snapshot.toplevels_created >= 1, "{snapshot:?}");
+    assert!(snapshot.configures_sent >= 1, "{snapshot:?}");
+    assert!(snapshot.configures_acked >= 1, "{snapshot:?}");
+    assert!(snapshot.shm_buffers_attached >= 1, "{snapshot:?}");
+    assert!(snapshot.surfaces_mapped >= 1, "{snapshot:?}");
+    assert!(snapshot.toplevels_destroyed >= 1, "{snapshot:?}");
+    assert!(snapshot.surfaces_destroyed >= 1, "{snapshot:?}");
+
+    let pos = |event: LifecycleEvent| {
+        snapshot
+            .events
+            .iter()
+            .position(|candidate| *candidate == event)
+            .unwrap_or_else(|| panic!("missing lifecycle event {event:?}: {:?}", snapshot.events))
+    };
+    assert!(pos(LifecycleEvent::ClientInitialized) < pos(LifecycleEvent::ToplevelCreated));
+    assert!(pos(LifecycleEvent::ToplevelCreated) < pos(LifecycleEvent::ConfigureSent));
+    assert!(pos(LifecycleEvent::ConfigureSent) < pos(LifecycleEvent::ConfigureAcked));
+    assert!(pos(LifecycleEvent::ConfigureAcked) < pos(LifecycleEvent::ShmBufferAttached));
+    assert!(pos(LifecycleEvent::ShmBufferAttached) < pos(LifecycleEvent::SurfaceMapped));
+    assert!(pos(LifecycleEvent::SurfaceMapped) < pos(LifecycleEvent::ClientDisconnected));
+    assert!(snapshot.events.contains(&LifecycleEvent::ToplevelDestroyed));
+    assert!(snapshot.events.contains(&LifecycleEvent::SurfaceDestroyed));
+
+    assert!(runtime.display().accepted_clients() >= 1);
+
+    drop(runtime);
+    assert!(
+        !socket_path.exists(),
+        "socket path must be removed on drop: {}",
+        socket_path.display()
+    );
+    assert!(
+        !socket_dir.exists(),
+        "private socket directory must be removed on drop: {}",
+        socket_dir.display()
+    );
 }
 
-/// Full roundtrip: production constructor → client connects → registry query.
 #[test]
-fn test_full_protocol_roundtrip() {
-    let (display, dh, state_arc) = make_display();
-    let interfaces = run_test_client(display, dh, state_arc);
-
-    assert!(interfaces.iter().any(|s| s == "wl_compositor"), "Missing wl_compositor, got: {:?}", interfaces);
-    assert!(interfaces.iter().any(|s| s == "wl_shm"), "Missing wl_shm, got: {:?}", interfaces);
-    assert!(interfaces.iter().any(|s| s == "xdg_wm_base"), "Missing xdg_wm_base, got: {:?}", interfaces);
-    assert!(interfaces.iter().any(|s| s == "wl_output"), "Missing wl_output, got: {:?}", interfaces);
-    assert!(interfaces.iter().any(|s| s == "wl_seat"), "Missing wl_seat, got: {:?}", interfaces);
-}
-
-/// Test: production `WaylandDisplay::new()` creates a display that serves globals.
-#[test]
-fn test_wayland_display_new_serves_globals() {
-    let mut server = WaylandDisplay::new(Some("rwm-test-socket".into()))
+fn test_multiple_clients_over_listening_socket() {
+    let display = WaylandDisplay::new(Some("rwm-multi-client".into()))
         .expect("WaylandDisplay::new");
-    assert_eq!(server.socket_name(), "rwm-test-socket");
-    let _dh = server.dh();
-    server.flush().expect("flush with no clients");
+    let socket_path = display.socket_path().expect("socket_path").to_path_buf();
+    let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
+
+    let done_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let start = Instant::now();
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let path = socket_path.to_string_lossy().into_owned();
+        let done_count = Arc::clone(&done_count);
+        handles.push(thread::spawn(move || {
+            let result = registry_only_client(path);
+            done_count.fetch_add(1, Ordering::SeqCst);
+            result
+        }));
+    }
+
+    let deadline = start + Duration::from_secs(5);
+    runtime
+        .run_until(|| {
+            done_count.load(Ordering::SeqCst) == 2 || Instant::now() >= deadline
+        })
+        .expect("production loop run_until");
+    for handle in handles {
+        let interfaces = handle
+            .join()
+            .expect("client thread panicked")
+            .expect("registry client failed");
+        assert!(interfaces.iter().any(|name| name == "wl_compositor"));
+        assert!(interfaces.iter().any(|name| name == "xdg_wm_base"));
+    }
+
+    wait_for_cleanup(&mut runtime, Instant::now() + Duration::from_secs(5), false)
+        .expect("multi-client cleanup");
+    let snapshot = runtime.display().lifecycle();
+    assert_eq!(snapshot.clients_initialized, 2, "{snapshot:?}");
+    assert_eq!(snapshot.clients_disconnected, 2, "{snapshot:?}");
+    assert_eq!(snapshot.active_clients, 0, "{snapshot:?}");
+    assert_eq!(runtime.display().accepted_clients(), 2);
 }
 
-/// Test: multiple clients via socketpair — insert two, dispatch, verify both.
 #[test]
-fn test_multiple_clients_integration() {
-    let (mut display, mut dh, state_arc) = make_display();
-
-    let (server_stream1, client_stream1) =
-        UnixStream::pair().expect("socketpair 1");
-    let (server_stream2, client_stream2) =
-        UnixStream::pair().expect("socketpair 2");
-
-    {
-        let mut state_lock = state_arc.lock().unwrap();
-        let _ = dh.insert_client(server_stream1, Arc::new(RwmClientData::default()));
-        let _ = display.dispatch_clients(&mut *state_lock);
-    }
-
-    {
-        let mut state_lock = state_arc.lock().unwrap();
-        let _ = dh.insert_client(server_stream2, Arc::new(RwmClientData::default()));
-        let _ = display.dispatch_clients(&mut *state_lock);
-    }
-
-    {
-        let mut state_lock = state_arc.lock().unwrap();
-        let _ = display.dispatch_clients(&mut *state_lock);
-        let _ = display.flush_clients();
-    }
-
-    assert!(client_stream1.try_clone().is_ok());
-    assert!(client_stream2.try_clone().is_ok());
-}
-
-/// Test: verify output and seat globals are present alongside core globals.
-#[test]
-fn test_all_globals_present() {
-    let (display, dh, state_arc) = make_display();
-    let interfaces = run_test_client(display, dh, state_arc);
-
-    let expected = [
-        "wl_compositor", "wl_subcompositor", "wl_shm",
-        "xdg_wm_base", "wl_output", "zxdg_output_manager_v1", "wl_seat",
-    ];
-    for name in &expected {
-        assert!(
-            interfaces.iter().any(|s| s == *name),
-            "Missing global '{}' (got: {:?})", name, interfaces
-        );
-    }
-}
-
-/// Test: production `WaylandDisplay` returns correct socket name.
-#[test]
-fn test_display_socket_name() {
-    let display = WaylandDisplay::new(Some("custom-wayland".into()))
+fn test_clean_loop_signal_stop() {
+    let display = WaylandDisplay::new(Some("rwm-stop-test".into()))
         .expect("WaylandDisplay::new");
-    assert_eq!(display.socket_name(), "custom-wayland");
+    let socket_path = display.socket_path().expect("socket_path").to_path_buf();
+    let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
+    let stop = runtime.stop_handle();
+    let start = Instant::now();
+    let stopper = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !stop_path_ready(&socket_path) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        stop.stop();
+        stop.wakeup();
+    });
+    runtime.run().expect("runtime.run");
+    stopper.join().expect("stopper thread");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "loop signal stop took too long: {:?}",
+        start.elapsed()
+    );
 }
 
-/// Test: wl_subcompositor global from delegate_compositor.
-#[test]
-fn test_delegate_globals() {
-    let (display, dh, state_arc) = make_display();
-    let interfaces = run_test_client(display, dh, state_arc);
+fn stop_path_ready(path: &std::path::Path) -> bool {
+    path.exists()
+}
 
-    assert!(interfaces.iter().any(|s| s == "wl_subcompositor"),
-        "Missing wl_subcompositor (delegate_compositor). Got: {:?}", interfaces);
-    assert!(interfaces.iter().any(|s| s == "wl_seat"), "Missing wl_seat");
+#[test]
+fn test_display_rejects_invalid_socket_names() {
+    assert!(WaylandDisplay::new(Some("has/slash".into())).is_err());
+    assert!(WaylandDisplay::new(Some("..".into())).is_err());
+    assert!(WaylandDisplay::new(Some(String::new())).is_err());
 }
