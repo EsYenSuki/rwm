@@ -26,8 +26,9 @@ use smithay::input::keyboard::{FilterResult, Keycode, ModifiersState, XkbConfig}
 use smithay::input::pointer::{ButtonEvent, MotionEvent};
 use smithay::input::{Seat, SeatState};
 use smithay::output::Output;
-use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER};
+use smithay::utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER};
 use smithay::wayland::shell::xdg::{PopupSurface, PositionerState, ToplevelSurface};
+use smithay::wayland::compositor;
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason, ObjectId};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Display, DisplayHandle, ListeningSocket, Resource};
@@ -266,17 +267,28 @@ pub struct RwmState {
     /// The single toplevel that owns the output in fullscreen, if any.  The
     /// tiling tree is untouched, so exiting restores the normal layout.
     fullscreen: Option<LeafId>,
-    /// Active popup grab: the popup surface, its seat and the serial from
-    /// the grab request.  Used to dismiss the popup when the pointer
-    /// leaves the grab area.
+    /// Where each popup sits, keyed by its wl_surface: the parent surface and
+    /// the positioner geometry relative to the parent's origin.
+    popup_placements: HashMap<ObjectId, PopupPlacement>,
+    /// Active popup grab: the popup surface and the keyboard focus that was
+    /// active before the grab; restored on dismissal or destruction.
     popup_grab: Option<PopupGrab>,
 }
 
-/// Tracks an active xdg-popup grab.
+/// Where a popup sits so pointer hit testing can find it.
+struct PopupPlacement {
+    parent: ObjectId,
+    geometry: Rectangle<i32, Logical>,
+}
+
+/// Tracks an active xdg-popup grab.  The grabbed popup's surface ID and the
+/// keyboard focus state that was active before the grab are stored so that
+/// keyboard focus can be restored when the grab ends.
 struct PopupGrab {
+    /// The wl_surface ObjectId of the grabbed popup.
     surface: ObjectId,
-    seat: ObjectId,
-    serial: u32,
+    /// Keyboard focus that was active before the grab; restored on dismiss.
+    saved_keyboard_focus: Option<WlSurface>,
 }
 
 impl RwmState {
@@ -339,6 +351,7 @@ impl RwmState {
             bindings: crate::core::actions::bindings(),
             intercepted_keys: HashSet::new(),
             fullscreen: None,
+            popup_placements: HashMap::new(),
             popup_grab: None,
         })
     }
@@ -489,10 +502,56 @@ impl RwmState {
     }
 
     /// Pointer focus for `point`: the surface and its origin in compositor space.
+    /// Mapped popups are hit before tiles; the topmost popup is the last created.
     fn surface_at(&self, point: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
+        if let Some(hit) = self.popup_at(point) {
+            return Some(hit);
+        }
         let (leaf, rect) = self.leaf_at(point)?;
         let surface = self.toplevel_for_leaf(leaf)?.wl_surface().clone();
         Some((surface, (rect.x as f64, rect.y as f64).into()))
+    }
+
+    /// Topmost mapped popup containing `point`, with its origin in compositor
+    /// space.  The popup's parent must be a tiled toplevel with a known origin.
+    fn popup_at(&self, point: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
+        self.xdg_shell
+            .popup_surfaces()
+            .iter()
+            .rev()
+            .find_map(|popup| {
+                let wl = popup.wl_surface();
+                let placement = self.popup_placements.get(&wl.id())?;
+                if !surface_has_buffer(wl) {
+                    return None;
+                }
+                let leaf = self.leaf_by_surface.get(&placement.parent)?;
+                let (_, parent_rect) = self
+                    .workspace
+                    .layout(tiling_area(), &Gaps::default())
+                    .into_iter()
+                    .find(|(id, _)| id == leaf)?;
+                let origin = (
+                    (parent_rect.x + placement.geometry.loc.x) as f64,
+                    (parent_rect.y + placement.geometry.loc.y) as f64,
+                );
+                let (x0, y0) = origin;
+                let x1 = x0 + placement.geometry.size.w as f64;
+                let y1 = y0 + placement.geometry.size.h as f64;
+                let inside = point.x >= x0 && point.x < x1 && point.y >= y0 && point.y < y1;
+                inside.then(|| (wl.clone(), origin.into()))
+            })
+    }
+
+    /// Restore keyboard focus to a saved surface (or clear it if None).  Used
+    /// when a popup grab ends so the previously focused surface regains focus.
+    fn restore_keyboard_focus(&mut self, saved_focus: Option<WlSurface>) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        if keyboard.current_focus() != saved_focus {
+            keyboard.set_focus(self, saved_focus, SERIAL_COUNTER.next_serial());
+        }
     }
 
     /// Keyboard input.  Bound keys whose action is supported by Wayland run
@@ -568,18 +627,24 @@ impl RwmState {
         }
     }
 
+    /// Serial of the seat pointer's active grab (a held button press), if any.
+    #[cfg(test)]
+    pub fn pointer_grab_serial(&self) -> Option<u32> {
+        let pointer = self.seat.get_pointer()?;
+        pointer.with_grab(|serial, _| u32::from(serial))
+    }
+
     pub fn pointer_motion(&mut self, x: f64, y: f64, time: u32) {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
         let location: Point<f64, Logical> = (x, y).into();
         let focus = self.surface_at(location);
-        let serial = SERIAL_COUNTER.next_serial();
-        // Dismiss any active popup grab — if the pointer is no longer
-        // inside the grabbed popup's area.
-        if self.dismiss_active_popup_grab() {
-            pointer.frame(self);
-        }
+        let serial: smithay::utils::Serial = SERIAL_COUNTER.next_serial();
+        // Don't dismiss popup grabs on motion alone — only on outside
+        // button press (see pointer_button).  Motion is needed for the
+        // PopupPointerGrab default behavior in Smithay's seat code, but
+        // for explicit-grab validation we rely on the button handler.
         pointer.motion(self, focus, &MotionEvent { location, serial, time });
         pointer.frame(self);
     }
@@ -591,58 +656,42 @@ impl RwmState {
             return;
         };
         if pressed {
-            if let Some((leaf, _)) = self.leaf_at(pointer.current_location()) {
-                if self.workspace.focus(leaf) {
-                    self.reflow();
+            let loc = pointer.current_location();
+            let hit = self.surface_at(loc);
+            // A press outside the grabbed popup dismisses the grab, once:
+            // `take` clears it, so later presses find no grab.
+            if let Some(grab) = self.popup_grab.take() {
+                let inside_grab = hit.as_ref().is_some_and(|(s, _)| s.id() == grab.surface);
+                if inside_grab {
+                    self.popup_grab = Some(grab);
+                } else {
+                    if let Some(popup) = self.xdg_shell
+                        .popup_surfaces()
+                        .iter()
+                        .find(|p| p.wl_surface().id() == grab.surface)
+                    {
+                        popup.send_popup_done();
+                        self.tracker.record(LifecycleEvent::PopupDismissed);
+                    }
+                    // Restore the keyboard focus that was active before the grab.
+                    self.restore_keyboard_focus(grab.saved_keyboard_focus);
+                }
+            }
+
+            // A press over a popup belongs to the popup; only a press over a
+            // tile moves workspace focus.
+            if self.popup_at(loc).is_none() {
+                if let Some((leaf, _)) = self.leaf_at(loc) {
+                    if self.workspace.focus(leaf) {
+                        self.reflow();
+                    }
                 }
             }
         }
         let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
-        let serial = SERIAL_COUNTER.next_serial();
+        let serial: smithay::utils::Serial = SERIAL_COUNTER.next_serial();
         pointer.button(self, &ButtonEvent { serial, time, button, state });
         pointer.frame(self);
-    }
-
-    /// Dismiss any active popup grab and send `popup_done` to the grabbed
-    /// surface when the pointer is no longer inside it.  Returns true if
-    /// the popup was dismissed.
-    fn dismiss_active_popup_grab(&mut self) -> bool {
-        let Some(PopupGrab { surface: grab_surface, seat: grab_seats, serial: grab_serial }) =
-            self.popup_grab.take()
-        else {
-            return false;
-        };
-        let Some(pointer) = self.seat.get_pointer() else {
-            return true;
-        };
-        let loc = pointer.current_location();
-        let hit = self.leaf_at(loc);
-        if let Some((leaf, _)) = hit {
-            // If the grab was on a popup surface that maps to a different
-            // leaf, dismiss.  Otherwise restore the grab.
-            if !self.has_popup_leaf(leaf, &grab_surface) {
-                return true;
-            }
-            self.popup_grab = Some(PopupGrab {
-                surface: grab_surface,
-                seat: grab_seats,
-                serial: grab_serial,
-            });
-            return false;
-        }
-        // Pointer is not over any tiled surface — dismiss.
-        true
-    }
-
-    /// Whether a popup surface (`popup_surface_id`) maps to the given leaf.
-    fn has_popup_leaf(&self, leaf: LeafId, popup_surface_id: &ObjectId) -> bool {
-        self.xdg_shell
-            .popup_surfaces()
-            .iter()
-            .any(|popup| {
-                popup.wl_surface().id() == *popup_surface_id
-                    && self.leaf_by_surface.get(&popup.wl_surface().id()) == Some(&leaf)
-            })
     }
 
     /// Brings a toplevel's workspace state in line with its buffer and parent.
@@ -713,6 +762,21 @@ impl RwmState {
             (OUTPUT_W as i32, OUTPUT_H as i32).into(),
         );
         positioner.get_unconstrained_geometry(target)
+    }
+
+    /// Records where a popup sits so pointer hit testing can find it.  A popup
+    /// without a parent surface has no placement and is never hit.
+    fn place_popup(&mut self, surface: &PopupSurface, geometry: Rectangle<i32, Logical>) {
+        let Some(parent) = surface.get_parent_surface() else {
+            return;
+        };
+        self.popup_placements.insert(
+            surface.wl_surface().id(),
+            PopupPlacement {
+                parent: parent.id(),
+                geometry,
+            },
+        );
     }
 }
 
@@ -860,6 +924,7 @@ impl smithay::wayland::shell::xdg::XdgShellHandler for RwmState {
     ) {
         self.tracker.record(LifecycleEvent::PopupCreated);
         let geometry = self.popup_geometry(&surface, &positioner);
+        self.place_popup(&surface, geometry);
         surface.with_pending_state(|state| state.geometry = geometry);
         if surface.send_configure().is_ok() {
             self.tracker.record(LifecycleEvent::ConfigureSent);
@@ -868,10 +933,11 @@ impl smithay::wayland::shell::xdg::XdgShellHandler for RwmState {
 
     fn popup_destroyed(&mut self, surface: smithay::wayland::shell::xdg::PopupSurface) {
         self.tracker.record(LifecycleEvent::PopupDestroyed);
-        // Clear the grab if this popup was the grabbed one.
-        if let Some(ref grab) = self.popup_grab {
+        self.popup_placements.remove(&surface.wl_surface().id());
+        // Clear the grab if this popup was the grabbed one, restoring keyboard focus.
+        if let Some(grab) = self.popup_grab.take() {
             if grab.surface == surface.wl_surface().id() {
-                self.popup_grab = None;
+                self.restore_keyboard_focus(grab.saved_keyboard_focus);
             }
         }
     }
@@ -882,18 +948,147 @@ impl smithay::wayland::shell::xdg::XdgShellHandler for RwmState {
         seat: smithay::reexports::wayland_server::protocol::wl_seat::WlSeat,
         serial: smithay::utils::Serial,
     ) {
-        // Per xdg-shell protocol: serial must be non-zero (matches a configure).
         let serial_u32 = u32::from(serial);
+
+        // 1. Serial must be non-zero.  Per xdg-shell protocol, the serial must
+        //    have come from a user event (button press, key press, touch).
+        //    Serial 0 means the client didn't associate the grab with any
+        //    user action — this is a protocol violation.
         if serial_u32 == 0 {
             surface.send_popup_done();
+            self.tracker.record(LifecycleEvent::PopupDismissed);
             return;
         }
 
-        let surface_id = surface.wl_surface().id();
+        // 2. The seat must be alive.  Seat objects are server-created globals;
+        //    clients cannot forge seat objects — they come from the server.
+        //    If the seat is dead, the grab is invalid.
+        if !seat.is_alive() {
+            surface.send_popup_done();
+            self.tracker.record(LifecycleEvent::PopupDismissed);
+            return;
+        }
+
+        // 3. Check the popup is NOT committed (mapped) yet.  Per xdg-shell
+        //    spec, grab must happen before the popup is mapped.
+        let committed = compositor::with_states(surface.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<smithay::wayland::shell::xdg::XdgPopupSurfaceData>()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .committed
+        });
+        if committed {
+            surface.send_popup_done();
+            self.tracker.record(LifecycleEvent::PopupDismissed);
+            return;
+        }
+
+        // 4. The parent surface must be alive.  If the parent was destroyed,
+        //    the grab is invalid.  We use IsAlive trait on the parent WlSurface.
+        let parent_alive = surface.get_parent_surface()
+            .map(|p| p.is_alive())
+            .unwrap_or(false);
+        if !parent_alive {
+            surface.send_popup_done();
+            self.tracker.record(LifecycleEvent::PopupDismissed);
+            return;
+        }
+
+        // 5. Validate client identity: the popup and its parent must both
+        //    originate from the same Wayland client connection.  This
+        //    prevents cross-client grab injection.  We use ObjectId::
+        //    same_client_as() to verify the parent surface's ObjectId
+        //    shares the same client as the popup surface's ObjectId.
+        let popup_id = surface.wl_surface().id();
+        let client_ok = surface.get_parent_surface()
+            .map(|p| popup_id.same_client_as(&p.id()))
+            .unwrap_or(true);
+        if !client_ok {
+            surface.send_popup_done();
+            self.tracker.record(LifecycleEvent::PopupDismissed);
+            return;
+        }
+
+        // 6. No other grab should exist.  Only the topmost popup can grab.
+        if self.popup_grab.is_some() {
+            surface.send_popup_done();
+            self.tracker.record(LifecycleEvent::PopupDismissed);
+            return;
+        }
+
+        // 7. Seat identity: verify the requesting seat is the server seat.
+        //    This prevents cross-seat grab injection when multiple seats
+        //    exist.  Smithay's Seat::owns() checks whether the WlSeat
+        //    resource is associated with this Seat instance.
+        if !self.seat.owns(&seat) {
+            surface.send_popup_done();
+            self.tracker.record(LifecycleEvent::PopupDismissed);
+            return;
+        }
+
+        // 8. Active-seat provenance: verify the grab originated from a real
+        //    button event on the server seat.  After a button press, Smithay
+        //    installs an internal grab (ClickGrab) with that event's serial
+        //    and current focus.  We use grab_start_data() to check:
+        //    (a) an active grab exists (proving serial came from a real event),
+        //    (b) the focus at grab start is from the same client as the
+        //        popup, preventing cross-client grab injection.
+        let popup_id = surface.wl_surface().id();
+        if let Some(pointer) = self.seat.get_pointer() {
+            let sd = pointer.grab_start_data();
+            if let Some(start_data) = sd {
+                // An active grab exists — the serial was issued by a real
+                // button event on this seat.  Now check that the focus at
+                // grab start matches the popup's client.
+                // A press over no surface has no owning client, so the grab
+                // cannot be shared with any popup, even one holding the serial.
+                use smithay::wayland::seat::WaylandFocus;
+                let focus_client_ok = start_data
+                    .focus
+                    .as_ref()
+                    .and_then(|(focus, _)| focus.wl_surface())
+                    .map(|s| popup_id.same_client_as(&s.id()))
+                    .unwrap_or(false);
+                if !focus_client_ok {
+                    surface.send_popup_done();
+                    self.tracker.record(LifecycleEvent::PopupDismissed);
+                    return;
+                }
+
+                // 9. Exact serial match: verify the active grab's serial
+                //    equals the requested serial.  grab_start_data() only
+                //    proves SOME grab exists; has_grab(serial) proves the
+                //    grab's serial matches exactly, preventing serial reuse.
+                let has_it = pointer.has_grab(serial);
+                if !has_it {
+                    surface.send_popup_done();
+                    self.tracker.record(LifecycleEvent::PopupDismissed);
+                    return;
+                }
+            } else {
+                // No active grab — the serial could not be proven to come
+                // from a real button event on this seat.  Reject.
+                surface.send_popup_done();
+                self.tracker.record(LifecycleEvent::PopupDismissed);
+                return;
+            }
+        }
+
+        // All checks passed — accept the grab.  Save current keyboard focus
+        // and transfer it to the popup so the popup's client receives key events.
+        let popup_wl = surface.wl_surface().clone();
+        let mut saved_keyboard_focus: Option<WlSurface> = None;
+        if let Some(kb) = self.seat.get_keyboard() {
+            saved_keyboard_focus = kb.current_focus();
+            kb.set_focus(self, Some(popup_wl.clone()), SERIAL_COUNTER.next_serial());
+        }
+        let surface_id = popup_wl.id();
         self.popup_grab = Some(PopupGrab {
             surface: surface_id,
-            seat: seat.id(),
-            serial: serial_u32,
+            saved_keyboard_focus,
         });
     }
 
@@ -947,8 +1142,9 @@ impl smithay::wayland::shell::xdg::XdgShellHandler for RwmState {
             popup.send_popup_done();
             self.tracker.record(LifecycleEvent::PopupDismissed);
         }
-        // Any grab on a popup under this parent is invalidated.
-        if let Some(ref grab) = self.popup_grab {
+        // Any grab on a popup under this parent is invalidated; restore
+        // keyboard focus that was active before the grab.
+        if let Some(grab) = self.popup_grab.take() {
             if let Some(grab_parent) = self
                 .xdg_shell
                 .popup_surfaces()
@@ -957,8 +1153,13 @@ impl smithay::wayland::shell::xdg::XdgShellHandler for RwmState {
                 .and_then(|p| p.get_parent_surface())
             {
                 if grab_parent == wl {
-                    self.popup_grab = None;
+                    self.restore_keyboard_focus(grab.saved_keyboard_focus);
+                } else {
+                    // Grab's parent was not destroyed; put it back.
+                    self.popup_grab = Some(grab);
                 }
+            } else {
+                // Grab surface was already destroyed; nothing to restore.
             }
         }
         if let Some(leaf) = self.leaf_by_surface.remove(&wl.id()) {

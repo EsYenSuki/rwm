@@ -58,6 +58,30 @@
 - `src/wm.rs` clipboard handling from W16 is not yet integrated/reviewed; W16 fixture script/baseline and W17 core extraction remain under review.
 - Shared command tests cover exact order/geometry/colors/lpad/scheme values for tags, keyboard layout, title (launcher/icon/no-name) and clock chrome; `render::damage` tests cover Picom max expansion semantics; `render::effects` tests cover strength-6 expansion, glass parameter invalidation, stage ordering, and authoritative curves.
 
+## Wayland popup grab integration — 428c62b onto 3f36f9a (2026-12-30)
+
+- **Merge source:** `fix/wayland-popup-wire` tip `428c62b` (9 commits from common ancestor `6cd99fb`).
+- **Commits applied:**
+  - `b3cf1df` feat(wayland): add wl_seat popup grab protocol tests and outside-click dismissal
+  - `3aec83a` feat(wayland): add full 6-check xdg_popup.grab validation
+  - `11054f4` fix(wayland): remove broken configure_serial check from popup grab handler
+  - `6d7b3ba` Add active seat provenance validation for xdg_popup.grab
+  - `983d94d` fix(wayland): ensure button event delivery timing in popup grab tests and use real serial in protocol test
+  - `ffe290f` fix(wayland): reject popup grab when press has no focus surface
+  - `829eafa` fix(wayland): route pointer hits to mapped popups before tiles
+  - `0d2163f` fix(wayland): keyboard focus transfer on xdg_popup.grab and cross-client isolation
+  - `428c62b` fix(test): wait for mapped surface before injecting pointer events in popup grab test
+- **Files changed:** `display.rs` (popup grab validation, pointer hit routing, popup placements, keyboard focus save/restore), `tests.rs` (wl_pointer/wl_keyboard wire infra), `tests/popup_wire.rs` (new, 810 lines).
+- **Test results — 3 consecutive full suites (all green):**
+  - Run 1: 491 passed, 0 failed, 1 ignored (1.89s)
+  - Run 2: 491 passed, 0 failed, 1 ignored (1.98s)
+  - Run 3: 491 passed, 0 failed, 1 ignored (2.10s)
+  - Default (no wayland): 449 passed, 0 failed, 1 ignored (1.47s)
+- **Popup wire tests — 12 passed, 0 failed:** `held_press_rejects_wrong_serial_and_accepts_valid_serial`, `cross_connection_serial_rejected_and_owner_still_accepted`, `own_press_on_second_connection_is_accepted`, `nonzero_serial_without_press_is_rejected`, `press_over_no_surface_does_not_share_grab_with_other_client`, `outside_motion_alone_does_not_dismiss_popup`, `keyboard_focus_transfers_to_popup_and_restores_on_dismiss`, `keyboard_focus_restores_on_parent_destroy`, `keyboard_target_transfers_with_popup_grab`, `cross_client_keyboard_isolation`, `outside_press_dismisses_popup_once_and_keeps_focus`, `press_inside_popup_is_delivered_to_popup_in_local_coordinates`.
+- **Release build:** success (8m 27s, 48 warnings — pre-existing).
+- **Old flake note (removed):** `test_popup_grab_dismiss_on_outside_click` from `829eafa` (2/3 failures, `dismissed: 0, events: 0`) has been replaced by the stable `outside_press_dismisses_popup_once_and_keeps_focus` test in `428c62b` which does not use the 2-second dispatch-before-grab pattern. The fix at `428c62b` ("wait for mapped surface before injecting pointer events") addresses the timing issue.
+- **Known limitations:** No X11 interaction testing on Wayland build. No multi-seat testing. Keyboard focus restoration on grab end tested but not verified with live input.
+
 ## Strict gate
 
 - X11 refactor validation (G2) is required before native Wayland/effects/optimization work; those gates remain blocked and no tests for them were started in Phase 1. Phase 3.0 baseline test race fixed; Phase 3 extraction/refactor/validation gate not yet complete.

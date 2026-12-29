@@ -22,13 +22,15 @@ use crate::platform::wayland::display::{LifecycleEvent, SeatInput, WaylandDispla
 use crate::platform::wayland::event::WaylandRuntime;
 
 mod fullscreen;
+mod popup_wire;
 
 use wayland_client::globals::{registry_queue_init, Global, GlobalListContents};
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 
@@ -64,6 +66,29 @@ struct ClientState {
     popup_repositioned: HashMap<u32, u32>,
     /// xdg_popup protocol ids the server dismissed.
     popups_done: HashSet<u32>,
+    /// Every xdg_popup.popup_done received, in arrival order.
+    popup_done_events: Vec<u32>,
+    /// Last wl_pointer button serial captured from a button-press event.
+    /// Updated by the wl_pointer Dispatch impl when a Button event arrives.
+    last_button_serial: Option<u32>,
+    /// Every pressed wl_pointer.button, in arrival order.
+    button_presses: Vec<PressSeen>,
+    /// wl_surface protocol id the pointer is over, per the last enter/leave.
+    pointer_focus: Option<u32>,
+    /// `(surface, x, y)` for every wl_pointer.enter, in arrival order.
+    pointer_enters: Vec<(u32, f64, f64)>,
+    /// wl_surface protocol id the keyboard is focused on, per the last enter/leave.
+    keyboard_focus: Option<u32>,
+    /// `(surface,)` for every wl_keyboard.enter, in arrival order.
+    keyboard_enters: Vec<u32>,
+}
+
+/// A pressed wl_pointer.button and the surface it was delivered to.
+#[derive(Clone, Copy, Debug)]
+struct PressSeen {
+    serial: u32,
+    button: u32,
+    surface: Option<u32>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
@@ -249,6 +274,7 @@ impl Dispatch<xdg_popup::XdgPopup, ()> for ClientState {
             }
             xdg_popup::Event::PopupDone => {
                 state.popups_done.insert(id);
+                state.popup_done_events.push(id);
             }
             _ => {}
         }
@@ -274,22 +300,77 @@ struct KeyboardLogState {
 
 type KeyboardLog = Arc<Mutex<KeyboardLogState>>;
 
-impl Dispatch<wl_seat::WlSeat, KeyboardLog> for ClientState {
+impl Dispatch<wl_seat::WlSeat, ()> for ClientState {
     fn event(
         _state: &mut Self,
-        proxy: &wl_seat::WlSeat,
-        event: wl_seat::Event,
-        log: &KeyboardLog,
+        _proxy: &wl_seat::WlSeat,
+        _event: wl_seat::Event,
+        _data: &(),
         _conn: &Connection,
-        qhandle: &QueueHandle<Self>,
+        _qhandle: &QueueHandle<Self>,
     ) {
-        if let wl_seat::Event::Capabilities {
-            capabilities: WEnum::Value(caps),
-        } = event
-        {
-            if caps.contains(wl_seat::Capability::Keyboard) {
-                proxy.get_keyboard(qhandle, log.clone());
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        use wayland_client::WEnum;
+        match event {
+            wl_pointer::Event::Enter {
+                surface,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                let id = surface.id().protocol_id();
+                state.pointer_focus = Some(id);
+                state.pointer_enters.push((id, surface_x, surface_y));
             }
+            wl_pointer::Event::Leave { .. } => state.pointer_focus = None,
+            wl_pointer::Event::Button {
+                serial,
+                button,
+                state: button_state,
+                ..
+            } => {
+                state.last_button_serial = Some(serial);
+                if button_state == WEnum::Value(wl_pointer::ButtonState::Pressed) {
+                    state.button_presses.push(PressSeen {
+                        serial,
+                        button,
+                        surface: state.pointer_focus,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Enter { surface, .. } => {
+                let id = surface.id().protocol_id();
+                state.keyboard_focus = Some(id);
+                state.keyboard_enters.push(id);
+            }
+            wl_keyboard::Event::Leave { .. } => state.keyboard_focus = None,
+            _ => {}
         }
     }
 }
@@ -461,9 +542,11 @@ struct TestClient {
     qh: QueueHandle<ClientState>,
     compositor: wl_compositor::WlCompositor,
     wm_base: xdg_wm_base::XdgWmBase,
+    seat: wl_seat::WlSeat,
+    keyboard: wl_keyboard::WlKeyboard,
+    pointer: wl_pointer::WlPointer,
     shm: Shm,
     pools: Vec<RawPool>,
-    _seat: Option<wl_seat::WlSeat>,
 }
 
 /// A toplevel's wl_surface, xdg_surface and xdg_toplevel proxies.
@@ -474,13 +557,24 @@ struct Window {
 }
 
 impl TestClient {
+    /// Connects with basic `()` data for all seat objects.  Suitable for popup
+    /// wire tests that need wl_pointer button capture and keyboard enter/leave
+    /// tracking in ClientState.
     fn connect(socket_path: &str) -> Result<Self, String> {
-        Self::connect_with_keyboard(socket_path, None)
+        Self::connect_internal(socket_path, None)
     }
 
     /// Connects and, when `keyboard` is set, binds the seat so that its
-    /// `wl_keyboard` records wire events into that log.
+    /// `wl_keyboard` records wire events into that log.  Suitable for keyboard
+    /// wire tests that need full key event capture.
     fn connect_with_keyboard(
+        socket_path: &str,
+        keyboard: Option<KeyboardLog>,
+    ) -> Result<Self, String> {
+        Self::connect_internal(socket_path, keyboard)
+    }
+
+    fn connect_internal(
         socket_path: &str,
         keyboard: Option<KeyboardLog>,
     ) -> Result<Self, String> {
@@ -500,23 +594,25 @@ impl TestClient {
         let wl_shm_global: wl_shm::WlShm = globals
             .bind(&qh, 1..=1, ())
             .map_err(|err| format!("bind wl_shm: {err}"))?;
-        let seat = match keyboard {
-            Some(log) => Some(
-                globals
-                    .bind(&qh, 1..=7, log)
-                    .map_err(|err| format!("bind wl_seat: {err}"))?,
-            ),
-            None => None,
+        let seat: wl_seat::WlSeat = globals
+            .bind(&qh, 1..=9, ())
+            .map_err(|err| format!("bind wl_seat: {err}"))?;
+        let keyboard = match &keyboard {
+            Some(log) => seat.get_keyboard(&qh, log.clone()),
+            None => seat.get_keyboard(&qh, ()),
         };
+        let pointer = seat.get_pointer(&qh, ());
         Ok(Self {
             queue,
             state: ClientState::default(),
             qh,
             compositor,
             wm_base,
+            seat,
+            keyboard,
+            pointer,
             shm: Shm::from(wl_shm_global),
             pools: Vec::new(),
-            _seat: seat,
         })
     }
 
