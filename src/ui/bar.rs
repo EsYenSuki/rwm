@@ -667,63 +667,66 @@ pub(crate) fn status_commands(
         });
     }
 
-    // Custom root-window text: parse markup into GlyphRun/ScrollText commands.
-    // Built-in status (playing/typed) uses `Status::runs()` instead, so only
-    // parse when `Status.custom` is set — the caller already checks `status.custom`
-    // before calling this function, but guard here for callers that pass all-status.
-    if let Some(custom_text) = &status.custom {
+    // Custom status (raw markup string) — parse and emit commands.
+    if let Some(custom) = &status.custom {
+        // Replicate drw::status_contents logic via commands:
+        // parse_status -> iterate tokens -> emit commands.
+        use crate::services::status::StatusToken;
         let mut x = HORIZPADBAR / 2;
-        let text_y = BORDERPX + VERTPADBAR / 2;
-        let h = (sbh - VERTPADBAR).max(1) as u32;
-        let mut fg: Color = Color::from_rgba(norm.fg);
-        let mut bg: Color = Color::from_rgba(norm.bg);
+        let y = BORDERPX + VERTPADBAR / 2;
+        let content_h = sbh - VERTPADBAR;
+        let mut fg = norm.fg;
+        let mut bg = norm.bg;
+        let mut has_bg = false;
 
-        for token in crate::services::status::parse_status(custom_text) {
+        for token in crate::services::status::parse_status(custom) {
             match token {
-                crate::services::status::StatusToken::Fg(c) => {
-                    let r = ((c[0] * 255.0).round() as u32).clamp(0, 255);
-                    let g = ((c[1] * 255.0).round() as u32).clamp(0, 255);
-                    let b = ((c[2] * 255.0).round() as u32).clamp(0, 255);
-                    fg = Color::from_hex((r << 16) | (g << 8) | b);
-                }
-                crate::services::status::StatusToken::Bg(c) => {
-                    let r = ((c[0] * 255.0).round() as u32).clamp(0, 255);
-                    let g = ((c[1] * 255.0).round() as u32).clamp(0, 255);
-                    let b = ((c[2] * 255.0).round() as u32).clamp(0, 255);
-                    bg = Color::from_hex((r << 16) | (g << 8) | b);
-                }
-                crate::services::status::StatusToken::Reset => {
-                    fg = Color::from_rgba(norm.fg);
-                    bg = Color::from_rgba(norm.bg);
-                }
-                crate::services::status::StatusToken::ScrollText(s) => {
+                StatusToken::Text(s) => {
                     if !s.is_empty() {
                         let tw = m.text_width(&s);
-                        let cell_w = (tw + 2 * MPRIS_SCROLL_PAD).clamp(1, MPRIS_WIDTH);
-                        cmds.push(Command::ScrollText {
-                            rect: Rect { x, y: text_y, w: cell_w as u32, h },
-                            text: s,
-                            scroll: scroll,
-                        });
-                        x += cell_w;
-                    }
-                }
-                crate::services::status::StatusToken::Text(s) => {
-                    if !s.is_empty() {
-                        let tw = m.text_width(&s);
+                        let cell_bg = if has_bg { bg } else { norm.bg };
                         cmds.push(Command::GlyphRun {
-                            resource: ResourceId(0),
-                            rect: Rect { x, y: text_y, w: tw as u32, h },
+                            resource: crate::render::commands::ResourceId(0),
+                            rect: Rect { x, y, w: tw as u32, h: content_h.max(1) as u32 },
                             lpad: 0,
                             text: s,
-                            color: fg,
-                            background: Some(bg),
+                            color: Color::from_rgba(fg),
+                            background: Some(Color::from_rgba(cell_bg)),
                             opacity: 1.0,
                         });
                         x += tw;
                     }
                 }
-                _ => {}
+                StatusToken::ScrollText(s) => {
+                    let tw = m.text_width(&s);
+                    let cell_w = (tw + 2 * MPRIS_SCROLL_PAD).clamp(1, MPRIS_WIDTH);
+                    cmds.push(Command::ScrollText {
+                        rect: Rect { x, y, w: cell_w as u32, h: content_h.max(1) as u32 },
+                        text: s,
+                        scroll,
+                    });
+                    x += cell_w;
+                }
+                StatusToken::Fg(c) => fg = c,
+                StatusToken::Bg(c) => {
+                    bg = c;
+                    has_bg = true;
+                }
+                StatusToken::Reset => {
+                    fg = norm.fg;
+                    bg = norm.bg;
+                    has_bg = false;
+                }
+                StatusToken::Forward(f) => x += f,
+                StatusToken::Rect(rx, ry, rw, rh) => {
+                    cmds.push(Command::FillRect {
+                        rect: Rect {
+                            x: x + rx, y: y + ry,
+                            w: rw as u32, h: rh as u32,
+                        },
+                        color: Color::from_rgba(fg),
+                    });
+                }
             }
         }
         return cmds;
