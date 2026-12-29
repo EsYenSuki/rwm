@@ -6,7 +6,7 @@
 //! or X11 connection is used.  Client threads connect to the actual Unix socket
 //! path with `wayland-client`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +22,7 @@ use crate::platform::wayland::event::WaylandRuntime;
 
 use wayland_client::globals::{registry_queue_init, Global, GlobalListContents};
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::{
-    xdg_surface, xdg_toplevel, xdg_wm_base,
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
@@ -47,6 +47,14 @@ struct ClientState {
     surface_serials: HashMap<u32, u32>,
     /// Latest configure seen per xdg_toplevel protocol id.
     toplevel_configures: HashMap<u32, ToplevelSeen>,
+    /// Number of configure events per xdg_surface protocol id.
+    surface_configure_counts: HashMap<u32, usize>,
+    /// Latest (x, y, width, height) per xdg_popup protocol id.
+    popup_configures: HashMap<u32, (i32, i32, i32, i32)>,
+    /// Reposition tokens confirmed per xdg_popup protocol id.
+    popup_repositioned: HashMap<u32, u32>,
+    /// xdg_popup protocol ids the server dismissed.
+    popups_done: HashSet<u32>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
@@ -148,6 +156,10 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for ClientState {
         if let xdg_surface::Event::Configure { serial } = event {
             state.configure_serial = Some(serial);
             state.surface_serials.insert(proxy.id().protocol_id(), serial);
+            *state
+                .surface_configure_counts
+                .entry(proxy.id().protocol_id())
+                .or_default() += 1;
         }
     }
 }
@@ -178,6 +190,48 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
                     activated,
                 },
             );
+        }
+    }
+}
+
+impl Dispatch<xdg_positioner::XdgPositioner, ()> for ClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &xdg_positioner::XdgPositioner,
+        _event: xdg_positioner::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<xdg_popup::XdgPopup, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        proxy: &xdg_popup::XdgPopup,
+        event: xdg_popup::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        let id = proxy.id().protocol_id();
+        match event {
+            xdg_popup::Event::Configure {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                state.popup_configures.insert(id, (x, y, width, height));
+            }
+            xdg_popup::Event::Repositioned { token } => {
+                state.popup_repositioned.insert(id, token);
+            }
+            xdg_popup::Event::PopupDone => {
+                state.popups_done.insert(id);
+            }
+            _ => {}
         }
     }
 }
@@ -305,61 +359,132 @@ fn run_protocol_client(socket_path: String) -> Result<ClientReport, String> {
     })
 }
 
+/// One Wayland connection with its own bound globals and SHM pools.  Pools
+/// are kept alive until the test ends, since the server maps them on commit.
+struct TestClient {
+    queue: EventQueue<ClientState>,
+    state: ClientState,
+    qh: QueueHandle<ClientState>,
+    compositor: wl_compositor::WlCompositor,
+    wm_base: xdg_wm_base::XdgWmBase,
+    shm: Shm,
+    pools: Vec<RawPool>,
+}
+
+/// A toplevel's wl_surface, xdg_surface and xdg_toplevel proxies.
+struct Window {
+    surface: wl_surface::WlSurface,
+    xdg: xdg_surface::XdgSurface,
+    top: xdg_toplevel::XdgToplevel,
+}
+
+impl TestClient {
+    fn connect(socket_path: &str) -> Result<Self, String> {
+        let stream = UnixStream::connect(socket_path)
+            .map_err(|err| format!("connect {socket_path}: {err}"))?;
+        let conn = Connection::from_socket(stream)
+            .map_err(|err| format!("Connection::from_socket: {err}"))?;
+        let (globals, queue) = registry_queue_init::<ClientState>(&conn)
+            .map_err(|err| format!("registry_queue_init: {err}"))?;
+        let qh = queue.handle();
+        let compositor: wl_compositor::WlCompositor = globals
+            .bind(&qh, 1..=4, ())
+            .map_err(|err| format!("bind wl_compositor: {err}"))?;
+        let wm_base: xdg_wm_base::XdgWmBase = globals
+            .bind(&qh, 1..=6, ())
+            .map_err(|err| format!("bind xdg_wm_base: {err}"))?;
+        let wl_shm_global: wl_shm::WlShm = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|err| format!("bind wl_shm: {err}"))?;
+        Ok(Self {
+            queue,
+            state: ClientState::default(),
+            qh,
+            compositor,
+            wm_base,
+            shm: Shm::from(wl_shm_global),
+            pools: Vec::new(),
+        })
+    }
+
+    fn sync(&mut self) -> Result<(), String> {
+        roundtrip(&mut self.queue, &mut self.state)
+    }
+
+    /// Creates an unbuffered toplevel and waits for its initial configure.
+    fn create_window(&mut self) -> Result<Window, String> {
+        let surface = self.compositor.create_surface(&self.qh, ());
+        let xdg = self.wm_base.get_xdg_surface(&surface, &self.qh, ());
+        let top = xdg.get_toplevel(&self.qh, ());
+        surface.commit();
+        self.sync()?;
+        Ok(Window { surface, xdg, top })
+    }
+
+    /// Acknowledges the latest configure the server sent for `xdg`.
+    fn ack_latest(&self, xdg: &xdg_surface::XdgSurface) -> Result<(), String> {
+        let serial = self
+            .state
+            .surface_serials
+            .get(&xdg.id().protocol_id())
+            .copied()
+            .ok_or_else(|| "no configure to acknowledge".to_string())?;
+        xdg.ack_configure(serial);
+        Ok(())
+    }
+
+    /// Attaches a fresh 64x64 SHM buffer and commits, mapping the surface.
+    fn attach_buffer(&mut self, surface: &wl_surface::WlSurface) -> Result<(), String> {
+        let (width, height) = (64, 64);
+        let stride = width * 4;
+        let mut pool = RawPool::new((stride * height) as usize, &self.shm)
+            .map_err(|err| format!("create SHM pool: {err}"))?;
+        for byte in pool.mmap().iter_mut() {
+            *byte = 0xff;
+        }
+        let buffer = pool.create_buffer(0, width, height, stride, wl_shm::Format::Argb8888, (), &self.qh);
+        self.pools.push(pool);
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage(0, 0, width, height);
+        surface.commit();
+        self.sync()
+    }
+
+    /// Null-buffer commit: unmaps the surface without destroying its role.
+    fn detach_buffer(&mut self, surface: &wl_surface::WlSurface) -> Result<(), String> {
+        surface.attach(None, 0, 0);
+        surface.commit();
+        self.sync()
+    }
+
+    fn positioner(&self, size: (i32, i32), anchor: (i32, i32, i32, i32)) -> xdg_positioner::XdgPositioner {
+        let positioner = self.wm_base.create_positioner(&self.qh, ());
+        positioner.set_size(size.0, size.1);
+        positioner.set_anchor_rect(anchor.0, anchor.1, anchor.2, anchor.3);
+        positioner.set_anchor(xdg_positioner::Anchor::BottomRight);
+        positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
+        positioner
+    }
+}
+
+fn toplevel_seen(client: &TestClient, win: &Window) -> Result<ToplevelSeen, String> {
+    client
+        .state
+        .toplevel_configures
+        .get(&win.top.id().protocol_id())
+        .copied()
+        .ok_or_else(|| "no toplevel configure received".to_string())
+}
+
 /// Two toplevels over the real socket: the first maps full-size, the second
 /// reflows both to half width, then destroying the first gives the second the
 /// full output back.  Focus follows the newest toplevel.
 fn run_reflow_client(socket_path: String) -> Result<(), String> {
-    let stream = UnixStream::connect(&socket_path)
-        .map_err(|err| format!("connect {socket_path}: {err}"))?;
-    let conn = Connection::from_socket(stream)
-        .map_err(|err| format!("Connection::from_socket: {err}"))?;
-    let (globals, mut queue) = registry_queue_init::<ClientState>(&conn)
-        .map_err(|err| format!("registry_queue_init: {err}"))?;
-    let qh = queue.handle();
-    let mut state = ClientState::default();
-
-    let compositor: wl_compositor::WlCompositor = globals
-        .bind(&qh, 1..=4, ())
-        .map_err(|err| format!("bind wl_compositor: {err}"))?;
-    let wm_base: xdg_wm_base::XdgWmBase = globals
-        .bind(&qh, 1..=1, ())
-        .map_err(|err| format!("bind xdg_wm_base: {err}"))?;
-
-    let create = |state: &mut ClientState, queue: &mut EventQueue<ClientState>| {
-        let surface = compositor.create_surface(&qh, ());
-        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
-        let toplevel = xdg_surface.get_toplevel(&qh, ());
-        surface.commit();
-        roundtrip(queue, state).map(|_| (surface, xdg_surface, toplevel))
-    };
-    let ack = |state: &ClientState, xdg_surface: &xdg_surface::XdgSurface| -> Result<(), String> {
-        let serial = state
-            .surface_serials
-            .get(&xdg_surface.id().protocol_id())
-            .copied()
-            .ok_or_else(|| "no configure to acknowledge".to_string())?;
-        xdg_surface.ack_configure(serial);
-        Ok(())
-    };
-    let seen = |state: &ClientState, toplevel: &xdg_toplevel::XdgToplevel| {
-        state
-            .toplevel_configures
-            .get(&toplevel.id().protocol_id())
-            .copied()
-            .ok_or_else(|| "no toplevel configure received".to_string())
-    };
-
+    let mut client = TestClient::connect(&socket_path)?;
     let full = ToplevelSeen {
         size: (1920, 1080),
         activated: true,
     };
-    let (first_surface, first_xdg, first_top) = create(&mut state, &mut queue)?;
-    ack(&state, &first_xdg)?;
-    roundtrip(&mut queue, &mut state)?;
-    if seen(&state, &first_top)? != full {
-        return Err(format!("first toplevel expected {full:?}, got {:?}", seen(&state, &first_top)?));
-    }
-
     let half_active = ToplevelSeen {
         size: (960, 1080),
         activated: true,
@@ -368,34 +493,158 @@ fn run_reflow_client(socket_path: String) -> Result<(), String> {
         size: (960, 1080),
         activated: false,
     };
-    let (second_surface, second_xdg, second_top) = create(&mut state, &mut queue)?;
-    ack(&state, &second_xdg)?;
-    ack(&state, &first_xdg)?;
-    roundtrip(&mut queue, &mut state)?;
-    if seen(&state, &second_top)? != half_active {
-        return Err(format!("second toplevel expected {half_active:?}, got {:?}", seen(&state, &second_top)?));
-    }
-    if seen(&state, &first_top)? != half_idle {
-        return Err(format!("first toplevel expected reflow to {half_idle:?}, got {:?}", seen(&state, &first_top)?));
+
+    let first = client.create_window()?;
+    client.ack_latest(&first.xdg)?;
+    client.attach_buffer(&first.surface)?;
+    let seen = toplevel_seen(&client, &first)?;
+    if seen != full {
+        return Err(format!("first toplevel expected {full:?}, got {seen:?}"));
     }
 
-    first_top.destroy();
-    first_xdg.destroy();
-    first_surface.destroy();
-    roundtrip(&mut queue, &mut state)?;
-    ack(&state, &second_xdg)?;
-    roundtrip(&mut queue, &mut state)?;
-    if seen(&state, &second_top)? != full {
-        return Err(format!("remaining toplevel expected reflow to {full:?}, got {:?}", seen(&state, &second_top)?));
+    let second = client.create_window()?;
+    client.ack_latest(&second.xdg)?;
+    client.attach_buffer(&second.surface)?;
+    client.ack_latest(&first.xdg)?;
+    client.sync()?;
+    let seen = toplevel_seen(&client, &second)?;
+    if seen != half_active {
+        return Err(format!("second toplevel expected {half_active:?}, got {seen:?}"));
+    }
+    let seen = toplevel_seen(&client, &first)?;
+    if seen != half_idle {
+        return Err(format!("first toplevel expected reflow to {half_idle:?}, got {seen:?}"));
     }
 
-    drop(second_top);
-    drop(second_xdg);
-    drop(second_surface);
-    drop(compositor);
-    drop(wm_base);
-    drop(globals);
-    drop(queue);
+    first.top.destroy();
+    first.xdg.destroy();
+    first.surface.destroy();
+    client.sync()?;
+    client.ack_latest(&second.xdg)?;
+    client.sync()?;
+    let seen = toplevel_seen(&client, &second)?;
+    if seen != full {
+        return Err(format!("remaining toplevel expected reflow to {full:?}, got {seen:?}"));
+    }
+    Ok(())
+}
+
+/// Two independent connections driven over the real socket:
+///
+/// * A creates a toplevel and withholds its ack.  Its configure must not be
+///   repeated while B works, and it maps only after the ack and a buffer.
+/// * B maps, opens a popup (anchored, then repositioned), then unmaps and
+///   remaps through a null buffer.  Focus follows the newest mapping.
+/// * B destroys its toplevel: the popup is dismissed and A regains focus and
+///   full size.
+fn run_two_client_scenario(socket_path: String) -> Result<(), String> {
+    let mut a = TestClient::connect(&socket_path)?;
+    let mut b = TestClient::connect(&socket_path)?;
+
+    // A: initial configure, deliberately not acknowledged yet.
+    let a_win = a.create_window()?;
+    let a_initial = toplevel_seen(&a, &a_win)?;
+    if a_initial.size != (0, 0) || a_initial.activated {
+        return Err(format!("unmapped toplevel must get client-chosen size, got {a_initial:?}"));
+    }
+    let a_configures_before = a.state.surface_configure_counts[&a_win.xdg.id().protocol_id()];
+
+    // B: map a toplevel and confirm full-output placement.
+    let b_win = b.create_window()?;
+    b.ack_latest(&b_win.xdg)?;
+    b.attach_buffer(&b_win.surface)?;
+    let b_full = toplevel_seen(&b, &b_win)?;
+    if b_full.size != (1920, 1080) || !b_full.activated {
+        return Err(format!("B expected full focused, got {b_full:?}"));
+    }
+    if a.state.surface_configure_counts[&a_win.xdg.id().protocol_id()] != a_configures_before {
+        return Err("withheld-ack client received a repeated configure while unmapped".into());
+    }
+
+    // B: popup anchored at (10,20)+(5,5) bottom-right, placed at (15,25).
+    let b_popup_surface = b.compositor.create_surface(&b.qh, ());
+    let b_popup_xdg = b.wm_base.get_xdg_surface(&b_popup_surface, &b.qh, ());
+    let positioner = b.positioner((100, 50), (10, 20, 5, 5));
+    let popup = b_popup_xdg.get_popup(Some(&b_win.xdg), &positioner, &b.qh, ());
+    positioner.destroy();
+    b_popup_surface.commit();
+    b.sync()?;
+    let popup_id = popup.id().protocol_id();
+    if b.state.popup_configures.get(&popup_id) != Some(&(15, 25, 100, 50)) {
+        return Err(format!("popup expected (15,25,100,50), got {:?}", b.state.popup_configures.get(&popup_id)));
+    }
+
+    // B: reposition to anchor (30,40) -> placed at (35,45) with token 77.
+    let repositioner = b.positioner((100, 50), (30, 40, 5, 5));
+    popup.reposition(&repositioner, 77);
+    repositioner.destroy();
+    b.sync()?;
+    if b.state.popup_repositioned.get(&popup_id) != Some(&77) {
+        return Err(format!("popup reposition token 77 not confirmed: {:?}", b.state.popup_repositioned));
+    }
+    if b.state.popup_configures.get(&popup_id) != Some(&(35, 45, 100, 50)) {
+        return Err(format!("repositioned popup expected (35,45,100,50), got {:?}", b.state.popup_configures.get(&popup_id)));
+    }
+
+    // A: ack the withheld configure and map.  Both toplevels now split.
+    a.ack_latest(&a_win.xdg)?;
+    a.attach_buffer(&a_win.surface)?;
+    b.sync()?;
+    let a_split = toplevel_seen(&a, &a_win)?;
+    let b_split = toplevel_seen(&b, &b_win)?;
+    let half = (960, 1080);
+    if a_split != (ToplevelSeen { size: half, activated: true }) {
+        return Err(format!("A expected focused half after mapping, got {a_split:?}"));
+    }
+    if b_split != (ToplevelSeen { size: half, activated: false }) {
+        return Err(format!("B expected idle half after A mapped, got {b_split:?}"));
+    }
+
+    // B: null buffer unmaps; A reclaims the whole output and stays focused.
+    b.detach_buffer(&b_win.surface)?;
+    a.sync()?;
+    let a_full = toplevel_seen(&a, &a_win)?;
+    if a_full != (ToplevelSeen { size: (1920, 1080), activated: true }) {
+        return Err(format!("A expected full after B unmapped, got {a_full:?}"));
+    }
+
+    // B: remap with a new buffer; B becomes the newest and is focused.
+    b.ack_latest(&b_win.xdg)?;
+    b.attach_buffer(&b_win.surface)?;
+    a.sync()?;
+    let b_remapped = toplevel_seen(&b, &b_win)?;
+    let a_idle = toplevel_seen(&a, &a_win)?;
+    if b_remapped != (ToplevelSeen { size: half, activated: true }) {
+        return Err(format!("B expected focused half after remap, got {b_remapped:?}"));
+    }
+    if a_idle != (ToplevelSeen { size: half, activated: false }) {
+        return Err(format!("A expected idle half after B remap, got {a_idle:?}"));
+    }
+
+    // B: destroying its toplevel dismisses the child popup and refocuses A.
+    b_win.top.destroy();
+    b.sync()?;
+    if !b.state.popups_done.contains(&popup_id) {
+        return Err("parent toplevel destroy did not dismiss the popup".into());
+    }
+    popup.destroy();
+    b_popup_xdg.destroy();
+    b_popup_surface.destroy();
+    b_win.xdg.destroy();
+    b_win.surface.destroy();
+    b.sync()?;
+
+    a.sync()?;
+    let a_final = toplevel_seen(&a, &a_win)?;
+    if a_final != (ToplevelSeen { size: (1920, 1080), activated: true }) {
+        return Err(format!("A expected full focused after B destroyed, got {a_final:?}"));
+    }
+
+    a.ack_latest(&a_win.xdg)?;
+    a_win.top.destroy();
+    a_win.xdg.destroy();
+    a_win.surface.destroy();
+    a.sync()?;
     Ok(())
 }
 
@@ -622,6 +871,43 @@ fn test_toplevels_reflow_and_focus_over_listening_socket() {
     assert!(snapshot.toplevels_created >= 2, "{snapshot:?}");
     assert!(snapshot.toplevels_destroyed >= 2, "{snapshot:?}");
     assert_eq!(runtime.display().state().toplevel_count(), 0);
+}
+
+#[test]
+fn test_two_clients_withheld_ack_popup_unmap_remap_over_listening_socket() {
+    let display = WaylandDisplay::new(Some("rwm-two-client".into())).expect("WaylandDisplay::new");
+    let socket_path = display.socket_path().expect("socket_path").to_path_buf();
+    let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_for_client = Arc::clone(&done);
+    let path = socket_path.to_string_lossy().into_owned();
+    let client = thread::spawn(move || {
+        let result = run_two_client_scenario(path);
+        done_for_client.store(true, Ordering::SeqCst);
+        result
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    runtime
+        .run_until(|| done.load(Ordering::SeqCst) || Instant::now() >= deadline)
+        .expect("production loop run_until");
+    client
+        .join()
+        .expect("client thread panicked")
+        .expect("two-client scenario failed");
+
+    wait_for_cleanup(&mut runtime, Instant::now() + Duration::from_secs(5), true)
+        .expect("two-client cleanup");
+    let snapshot = runtime.display().lifecycle();
+    assert_eq!(snapshot.clients_initialized, 2, "{snapshot:?}");
+    assert!(snapshot.popups_created >= 1, "{snapshot:?}");
+    assert!(snapshot.popups_dismissed >= 1, "{snapshot:?}");
+    assert!(snapshot.popups_destroyed >= 1, "{snapshot:?}");
+    assert!(snapshot.surfaces_unmapped >= 1, "{snapshot:?}");
+    assert!(snapshot.toplevels_destroyed >= 2, "{snapshot:?}");
+    assert_eq!(runtime.display().state().toplevel_count(), 0);
+    assert_eq!(runtime.display().state().focused_leaf(), None);
 }
 
 #[test]

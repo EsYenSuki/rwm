@@ -3,6 +3,10 @@
 //! Leaves are opaque `LeafId`s chosen by the caller, so this module never
 //! sees a native window, surface or socket handle.  Wayland maps each
 //! toplevel to a `LeafId`, and X11 can use the same model later.
+//!
+//! Focus fallback follows the X11 `stack_order` policy: `stack` lists members
+//! newest-focus-first, so unmapping the focused member focuses the most
+//! recently used remaining member, not the last tree leaf.
 
 use std::collections::HashSet;
 
@@ -13,6 +17,8 @@ use crate::core::tree::{append, LeafId, Node};
 pub struct Workspace {
     tree: Option<Node>,
     members: HashSet<LeafId>,
+    /// Members in focus recency order, most recent first.
+    stack: Vec<LeafId>,
     focus: Option<LeafId>,
 }
 
@@ -27,18 +33,20 @@ impl Workspace {
         if self.members.insert(id) {
             self.tree = Some(append(self.tree.take(), id, area));
         }
+        self.touch(id);
         self.focus = Some(id);
     }
 
     /// Removes `id`.  If it had focus, focus moves to the most recently
-    /// ordered remaining member.  Returns false for unknown ids.
+    /// focused remaining member.  Returns false for unknown ids.
     pub fn unmap(&mut self, id: LeafId) -> bool {
         if !self.members.remove(&id) {
             return false;
         }
         self.tree = self.tree.take().and_then(|tree| tree.remove(id));
+        self.stack.retain(|&member| member != id);
         if self.focus == Some(id) {
-            self.focus = self.last_member();
+            self.focus = self.stack.first().copied();
         }
         true
     }
@@ -46,6 +54,7 @@ impl Workspace {
     /// Focuses a member.  Returns false when `id` is not in the workspace.
     pub fn focus(&mut self, id: LeafId) -> bool {
         if self.members.contains(&id) {
+            self.touch(id);
             self.focus = Some(id);
             true
         } else {
@@ -78,11 +87,9 @@ impl Workspace {
         out
     }
 
-    fn last_member(&self) -> Option<LeafId> {
-        let tree = self.tree.as_ref()?;
-        let mut leaves = Vec::with_capacity(self.members.len());
-        tree.leaves(&mut leaves);
-        leaves.last().copied()
+    fn touch(&mut self, id: LeafId) {
+        self.stack.retain(|&member| member != id);
+        self.stack.insert(0, id);
     }
 }
 
@@ -172,5 +179,20 @@ mod tests {
         assert!(ws.focus(1));
         assert_eq!(ws.focused(), Some(1));
         assert!(ws.contains(2));
+    }
+
+    #[test]
+    fn unmap_falls_back_to_most_recently_focused_not_last_leaf() {
+        let mut ws = Workspace::new();
+        ws.map(1, AREA);
+        ws.map(2, AREA);
+        ws.map(3, AREA);
+        assert!(ws.focus(1));
+        assert!(ws.unmap(1));
+        assert_eq!(ws.focused(), Some(3));
+        assert!(ws.focus(2));
+        ws.map(4, AREA);
+        assert!(ws.unmap(4));
+        assert_eq!(ws.focused(), Some(2));
     }
 }

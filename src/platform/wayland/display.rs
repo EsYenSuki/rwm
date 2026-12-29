@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use smithay::output::Output;
+use smithay::utils::{Logical, Rectangle};
+use smithay::wayland::shell::xdg::{PopupSurface, PositionerState};
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason, ObjectId};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Display, DisplayHandle, ListeningSocket, Resource};
@@ -46,8 +48,12 @@ pub enum LifecycleEvent {
     ConfigureAcked,
     ShmBufferAttached,
     SurfaceMapped,
+    SurfaceUnmapped,
     ToplevelDestroyed,
     SurfaceDestroyed,
+    PopupCreated,
+    PopupDismissed,
+    PopupDestroyed,
 }
 
 /// Point-in-time snapshot of the compositor's lifecycle counters and events.
@@ -61,8 +67,12 @@ pub struct LifecycleSnapshot {
     pub configures_acked: usize,
     pub shm_buffers_attached: usize,
     pub surfaces_mapped: usize,
+    pub surfaces_unmapped: usize,
     pub toplevels_destroyed: usize,
     pub surfaces_destroyed: usize,
+    pub popups_created: usize,
+    pub popups_dismissed: usize,
+    pub popups_destroyed: usize,
     pub events: Vec<LifecycleEvent>,
 }
 
@@ -76,8 +86,12 @@ struct LifecycleInner {
     configures_acked: usize,
     shm_buffers_attached: usize,
     surfaces_mapped: usize,
+    surfaces_unmapped: usize,
     toplevels_destroyed: usize,
     surfaces_destroyed: usize,
+    popups_created: usize,
+    popups_dismissed: usize,
+    popups_destroyed: usize,
     events: Vec<LifecycleEvent>,
 }
 
@@ -108,8 +122,12 @@ impl LifecycleTracker {
             LifecycleEvent::ConfigureAcked => inner.configures_acked += 1,
             LifecycleEvent::ShmBufferAttached => inner.shm_buffers_attached += 1,
             LifecycleEvent::SurfaceMapped => inner.surfaces_mapped += 1,
+            LifecycleEvent::SurfaceUnmapped => inner.surfaces_unmapped += 1,
             LifecycleEvent::ToplevelDestroyed => inner.toplevels_destroyed += 1,
             LifecycleEvent::SurfaceDestroyed => inner.surfaces_destroyed += 1,
+            LifecycleEvent::PopupCreated => inner.popups_created += 1,
+            LifecycleEvent::PopupDismissed => inner.popups_dismissed += 1,
+            LifecycleEvent::PopupDestroyed => inner.popups_destroyed += 1,
         }
         inner.events.push(event);
     }
@@ -125,8 +143,12 @@ impl LifecycleTracker {
             configures_acked: inner.configures_acked,
             shm_buffers_attached: inner.shm_buffers_attached,
             surfaces_mapped: inner.surfaces_mapped,
+            surfaces_unmapped: inner.surfaces_unmapped,
             toplevels_destroyed: inner.toplevels_destroyed,
             surfaces_destroyed: inner.surfaces_destroyed,
+            popups_created: inner.popups_created,
+            popups_dismissed: inner.popups_dismissed,
+            popups_destroyed: inner.popups_destroyed,
             events: inner.events.clone(),
         }
     }
@@ -270,26 +292,20 @@ impl RwmState {
     /// Recompute tiled geometry and send configure only where size or
     /// activation changed.  Configures are queued and flushed by the runtime.
     fn reflow(&mut self) {
-        let area = Rect {
-            x: 0,
-            y: 0,
-            w: OUTPUT_W,
-            h: OUTPUT_H,
-        };
-        let layout = self.workspace.layout(area, &Gaps::default());
+        let layout = self.workspace.layout(tiling_area(), &Gaps::default());
         let focused = self.workspace.focused();
         for toplevel in self.xdg_shell.toplevel_surfaces() {
             let Some(&leaf) = self.leaf_by_surface.get(&toplevel.wl_surface().id()) else {
                 continue;
             };
-            let Some((_, rect)) = layout.iter().find(|(id, _)| *id == leaf) else {
-                continue;
-            };
-            let size = (rect.w as i32, rect.h as i32);
+            let size = layout
+                .iter()
+                .find(|(id, _)| *id == leaf)
+                .map(|(_, rect)| (rect.w as i32, rect.h as i32));
             let activated = focused == Some(leaf);
             toplevel.with_pending_state(|state| {
                 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
-                state.size = Some(size.into());
+                state.size = size.map(Into::into);
                 if activated {
                     state.states.set(xdg_toplevel::State::Activated);
                 } else {
@@ -301,6 +317,70 @@ impl RwmState {
             }
         }
     }
+
+    /// Brings a toplevel's workspace membership in line with its buffer state
+    /// and transient status: a buffer maps a tiled toplevel, a null buffer or
+    /// a parent unmaps it.  Reflows only when membership changed.
+    fn sync_mapping(&mut self, surface: &WlSurface) {
+        let Some(&leaf) = self.leaf_by_surface.get(&surface.id()) else {
+            return;
+        };
+        let tiled = self
+            .xdg_shell
+            .toplevel_surfaces()
+            .iter()
+            .any(|toplevel| toplevel.wl_surface() == surface && toplevel.parent().is_none());
+        let wants_map = tiled && surface_has_buffer(surface);
+        if wants_map == self.workspace.contains(leaf) {
+            return;
+        }
+        if wants_map {
+            self.workspace.map(leaf, tiling_area());
+            self.tracker.record(LifecycleEvent::SurfaceMapped);
+        } else {
+            self.workspace.unmap(leaf);
+            self.tracker.record(LifecycleEvent::SurfaceUnmapped);
+        }
+        self.reflow();
+    }
+
+    /// Positioner geometry relative to the parent, constrained to the output
+    /// when the parent's placement is known.
+    fn popup_geometry(&self, surface: &PopupSurface, positioner: &PositionerState) -> Rectangle<i32, Logical> {
+        let origin = surface
+            .get_parent_surface()
+            .and_then(|parent| self.leaf_by_surface.get(&parent.id()).copied())
+            .and_then(|leaf| {
+                self.workspace
+                    .layout(tiling_area(), &Gaps::default())
+                    .into_iter()
+                    .find(|(id, _)| *id == leaf)
+                    .map(|(_, rect)| (rect.x, rect.y))
+            })
+            .unwrap_or((0, 0));
+        let target = Rectangle::new(
+            (-origin.0, -origin.1).into(),
+            (OUTPUT_W as i32, OUTPUT_H as i32).into(),
+        );
+        positioner.get_unconstrained_geometry(target)
+    }
+}
+
+fn tiling_area() -> Rect {
+    Rect {
+        x: 0,
+        y: 0,
+        w: OUTPUT_W,
+        h: OUTPUT_H,
+    }
+}
+
+/// Whether the surface currently has a non-null buffer attached.
+fn surface_has_buffer(surface: &WlSurface) -> bool {
+    smithay::backend::renderer::utils::with_renderer_surface_state(surface, |state| {
+        state.buffer().is_some()
+    })
+    .unwrap_or(false)
 }
 
 // ─── Smithay handler traits ────────────────────────────────────────────────
@@ -353,8 +433,8 @@ impl smithay::wayland::compositor::CompositorHandler for RwmState {
 
         if valid_shm && is_toplevel {
             self.tracker.record(LifecycleEvent::ShmBufferAttached);
-            self.tracker.record(LifecycleEvent::SurfaceMapped);
         }
+        self.sync_mapping(surface);
     }
 
     fn destroyed(&mut self, _surface: &WlSurface) {
@@ -388,23 +468,29 @@ impl smithay::wayland::shell::xdg::XdgShellHandler for RwmState {
         let leaf = self.next_leaf;
         self.next_leaf = self.next_leaf.wrapping_add(1);
         self.leaf_by_surface.insert(surface.wl_surface().id(), leaf);
-        self.workspace.map(
-            leaf,
-            Rect {
-                x: 0,
-                y: 0,
-                w: OUTPUT_W,
-                h: OUTPUT_H,
-            },
-        );
         self.reflow();
+    }
+
+    fn parent_changed(&mut self, surface: smithay::wayland::shell::xdg::ToplevelSurface) {
+        let wl = surface.wl_surface().clone();
+        self.sync_mapping(&wl);
     }
 
     fn new_popup(
         &mut self,
-        _surface: smithay::wayland::shell::xdg::PopupSurface,
-        _positioner: smithay::wayland::shell::xdg::PositionerState,
+        surface: smithay::wayland::shell::xdg::PopupSurface,
+        positioner: smithay::wayland::shell::xdg::PositionerState,
     ) {
+        self.tracker.record(LifecycleEvent::PopupCreated);
+        let geometry = self.popup_geometry(&surface, &positioner);
+        surface.with_pending_state(|state| state.geometry = geometry);
+        if surface.send_configure().is_ok() {
+            self.tracker.record(LifecycleEvent::ConfigureSent);
+        }
+    }
+
+    fn popup_destroyed(&mut self, _surface: smithay::wayland::shell::xdg::PopupSurface) {
+        self.tracker.record(LifecycleEvent::PopupDestroyed);
     }
 
     fn grab(
@@ -417,10 +503,14 @@ impl smithay::wayland::shell::xdg::XdgShellHandler for RwmState {
 
     fn reposition_request(
         &mut self,
-        _surface: smithay::wayland::shell::xdg::PopupSurface,
-        _positioner: smithay::wayland::shell::xdg::PositionerState,
-        _token: u32,
+        surface: smithay::wayland::shell::xdg::PopupSurface,
+        positioner: smithay::wayland::shell::xdg::PositionerState,
+        token: u32,
     ) {
+        let geometry = self.popup_geometry(&surface, &positioner);
+        surface.with_pending_state(|state| state.geometry = geometry);
+        surface.send_repositioned(token);
+        self.tracker.record(LifecycleEvent::ConfigureSent);
     }
 
     fn ack_configure(
@@ -433,8 +523,22 @@ impl smithay::wayland::shell::xdg::XdgShellHandler for RwmState {
 
     fn toplevel_destroyed(&mut self, surface: smithay::wayland::shell::xdg::ToplevelSurface) {
         self.tracker.record(LifecycleEvent::ToplevelDestroyed);
-        if let Some(leaf) = self.leaf_by_surface.remove(&surface.wl_surface().id()) {
-            self.workspace.unmap(leaf);
+        let wl = surface.wl_surface().clone();
+        let children: Vec<_> = self
+            .xdg_shell
+            .popup_surfaces()
+            .iter()
+            .filter(|popup| popup.get_parent_surface().as_ref() == Some(&wl))
+            .cloned()
+            .collect();
+        for popup in children {
+            popup.send_popup_done();
+            self.tracker.record(LifecycleEvent::PopupDismissed);
+        }
+        if let Some(leaf) = self.leaf_by_surface.remove(&wl.id()) {
+            if self.workspace.unmap(leaf) {
+                self.tracker.record(LifecycleEvent::SurfaceUnmapped);
+            }
             self.reflow();
         }
     }
