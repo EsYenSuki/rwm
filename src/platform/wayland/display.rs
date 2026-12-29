@@ -1,28 +1,168 @@
 //! Smithay display server setup.
 //!
-//! Creates the Wayland display socket and initializes the compositor state
-//! with xdg-shell, outputs, and seat support.
+//! Creates the Wayland listening socket inside a private temporary directory
+//! (never mutating `WAYLAND_DISPLAY` or `XDG_RUNTIME_DIR`) and initializes the
+//! compositor state.
+//!
+//! `wayland_server::Display::new()` creates an anonymous display with **no**
+//! listening socket.  A real socket is created with
+//! `ListeningSocket::bind_absolute()`, registered as a calloop source, and
+//! connections are accepted via `.accept()` → `DisplayHandle::insert_client()`.
+//!
+//! Smithay's `Display<D>` does **not** store `D` internally — `D` is passed
+//! to `dispatch_clients(&mut D)` so the compositor owns the state separately.
 
-use std::env;
+use std::ffi::OsStr;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use smithay::output::Output;
-use smithay::reexports::wayland_server::{Client, DisplayHandle};
+use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::{Client, Display, DisplayHandle, ListeningSocket};
 
-/// User data attached to each Wayland client.
-pub struct RwmClientData {
-    compositor_state: smithay::wayland::compositor::CompositorClientState,
+// ─── Lifecycle tracking ────────────────────────────────────────────────────
+
+/// Explicit observable protocol/lifecycle transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleEvent {
+    ClientInitialized,
+    ClientDisconnected,
+    ToplevelCreated,
+    ConfigureSent,
+    ConfigureAcked,
+    ShmBufferAttached,
+    SurfaceMapped,
+    ToplevelDestroyed,
+    SurfaceDestroyed,
 }
-impl Default for RwmClientData {
-    fn default() -> Self {
-        Self {
-            compositor_state: Default::default(),
+
+/// Point-in-time snapshot of the compositor's lifecycle counters and events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LifecycleSnapshot {
+    pub clients_initialized: usize,
+    pub clients_disconnected: usize,
+    pub active_clients: usize,
+    pub toplevels_created: usize,
+    pub configures_sent: usize,
+    pub configures_acked: usize,
+    pub shm_buffers_attached: usize,
+    pub surfaces_mapped: usize,
+    pub toplevels_destroyed: usize,
+    pub surfaces_destroyed: usize,
+    pub events: Vec<LifecycleEvent>,
+}
+
+#[derive(Debug, Default)]
+struct LifecycleInner {
+    clients_initialized: usize,
+    clients_disconnected: usize,
+    active_clients: usize,
+    toplevels_created: usize,
+    configures_sent: usize,
+    configures_acked: usize,
+    shm_buffers_attached: usize,
+    surfaces_mapped: usize,
+    toplevels_destroyed: usize,
+    surfaces_destroyed: usize,
+    events: Vec<LifecycleEvent>,
+}
+
+/// Shared tracker used both by `RwmState` and per-client `RwmClientData`.
+#[derive(Debug, Default)]
+pub struct LifecycleTracker {
+    inner: Mutex<LifecycleInner>,
+}
+
+impl LifecycleTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn record(&self, event: LifecycleEvent) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        match event {
+            LifecycleEvent::ClientInitialized => {
+                inner.clients_initialized += 1;
+                inner.active_clients += 1;
+            }
+            LifecycleEvent::ClientDisconnected => {
+                inner.clients_disconnected += 1;
+                inner.active_clients = inner.active_clients.saturating_sub(1);
+            }
+            LifecycleEvent::ToplevelCreated => inner.toplevels_created += 1,
+            LifecycleEvent::ConfigureSent => inner.configures_sent += 1,
+            LifecycleEvent::ConfigureAcked => inner.configures_acked += 1,
+            LifecycleEvent::ShmBufferAttached => inner.shm_buffers_attached += 1,
+            LifecycleEvent::SurfaceMapped => inner.surfaces_mapped += 1,
+            LifecycleEvent::ToplevelDestroyed => inner.toplevels_destroyed += 1,
+            LifecycleEvent::SurfaceDestroyed => inner.surfaces_destroyed += 1,
+        }
+        inner.events.push(event);
+    }
+
+    pub fn snapshot(&self) -> LifecycleSnapshot {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        LifecycleSnapshot {
+            clients_initialized: inner.clients_initialized,
+            clients_disconnected: inner.clients_disconnected,
+            active_clients: inner.active_clients,
+            toplevels_created: inner.toplevels_created,
+            configures_sent: inner.configures_sent,
+            configures_acked: inner.configures_acked,
+            shm_buffers_attached: inner.shm_buffers_attached,
+            surfaces_mapped: inner.surfaces_mapped,
+            toplevels_destroyed: inner.toplevels_destroyed,
+            surfaces_destroyed: inner.surfaces_destroyed,
+            events: inner.events.clone(),
         }
     }
 }
-impl smithay::reexports::wayland_server::backend::ClientData for RwmClientData {}
 
-/// State type for the Wayland compositor.
+// ─── Per-client data ────────────────────────────────────────────────────────
+
+/// Data Smithay attaches to each connected Wayland client.
+pub struct RwmClientData {
+    compositor_state: smithay::wayland::compositor::CompositorClientState,
+    tracker: Arc<LifecycleTracker>,
+}
+
+impl RwmClientData {
+    pub fn new(tracker: Arc<LifecycleTracker>) -> Self {
+        Self {
+            compositor_state: Default::default(),
+            tracker,
+        }
+    }
+}
+
+impl std::fmt::Debug for RwmClientData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RwmClientData").finish_non_exhaustive()
+    }
+}
+
+impl ClientData for RwmClientData {
+    fn initialized(&self, _client_id: ClientId) {
+        self.tracker.record(LifecycleEvent::ClientInitialized);
+    }
+
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {
+        self.tracker.record(LifecycleEvent::ClientDisconnected);
+    }
+}
+
+// ─── Compositor state ──────────────────────────────────────────────────────
+
+/// State type that is passed to `Display::dispatch_clients()`.
+///
+/// Smithay stores client/globals inside the `Display`, but the compositor's
+/// own state (compositor, shm, xdg_shell, output, seat) lives here.  The
+/// handler trait implementations access it through `&mut self`.
 pub struct RwmState {
     xdg_shell: smithay::wayland::shell::xdg::XdgShellState,
     compositor: smithay::wayland::compositor::CompositorState,
@@ -30,18 +170,21 @@ pub struct RwmState {
     output: smithay::wayland::output::OutputManagerState,
     output_instance: Output,
     seat: smithay::input::SeatState<Self>,
+    tracker: Arc<LifecycleTracker>,
 }
 
 impl RwmState {
-    /// Create RwmState and register all globals (compositor, shm, xdg-shell,
-    /// output, output-manager, seat).
-    pub fn new_with_globals(dh: &DisplayHandle) -> Self {
-        let xdg_shell =
-            smithay::wayland::shell::xdg::XdgShellState::new::<RwmState>(dh);
-        let compositor =
-            smithay::wayland::compositor::CompositorState::new::<RwmState>(dh);
-        let shm =
-            smithay::wayland::shm::ShmState::new::<RwmState>(dh, vec![]);
+    /// Create the compositor state and register all globals.
+    pub fn new_with_globals(dh: &DisplayHandle, tracker: Arc<LifecycleTracker>) -> Self {
+        let xdg_shell = smithay::wayland::shell::xdg::XdgShellState::new::<RwmState>(dh);
+        let compositor = smithay::wayland::compositor::CompositorState::new::<RwmState>(dh);
+        let shm = smithay::wayland::shm::ShmState::new::<RwmState>(
+            dh,
+            vec![
+                smithay::reexports::wayland_server::protocol::wl_shm::Format::Argb8888,
+                smithay::reexports::wayland_server::protocol::wl_shm::Format::Xrgb8888,
+            ],
+        );
 
         let output = Output::new(
             "RWM".into(),
@@ -54,7 +197,10 @@ impl RwmState {
         );
         output.create_global::<RwmState>(dh);
         output.change_current_state(
-            Some(smithay::output::Mode { size: (1920, 1080).into(), refresh: 60000 }),
+            Some(smithay::output::Mode {
+                size: (1920, 1080).into(),
+                refresh: 60000,
+            }),
             Some(smithay::utils::Transform::Normal),
             Some(smithay::output::Scale::Integer(1)),
             Some((0, 0).into()),
@@ -67,27 +213,40 @@ impl RwmState {
         let _seat = seat.new_wl_seat(dh, "default");
 
         Self {
-            xdg_shell, compositor, shm, output: output_manager,
-            output_instance: output, seat,
+            xdg_shell,
+            compositor,
+            shm,
+            output: output_manager,
+            output_instance: output,
+            seat,
+            tracker,
         }
+    }
+
+    /// Number of tracked xdg_toplevel surfaces.
+    pub fn toplevel_count(&self) -> usize {
+        self.xdg_shell.toplevel_surfaces().len()
     }
 
     pub fn output(&self) -> &Output {
         &self.output_instance
     }
 
-    /// Return the number of tracked xdg_toplevel surfaces.
-    pub fn toplevel_count(&self) -> usize {
-        self.xdg_shell.toplevel_surfaces().len()
+    pub fn update_output(&self, mode: smithay::output::Mode, scale: smithay::output::Scale) {
+        self.output_instance.change_current_state(
+            Some(mode),
+            Some(smithay::utils::Transform::Normal),
+            Some(scale),
+            Some((0, 0).into()),
+        );
     }
 
-    pub fn update_output(&self, mode: smithay::output::Mode, scale: smithay::output::Scale) {
-        self.output_instance
-            .change_current_state(Some(mode), Some(smithay::utils::Transform::Normal), Some(scale), Some((0, 0).into()));
+    pub fn tracker(&self) -> &Arc<LifecycleTracker> {
+        &self.tracker
     }
 }
 
-// ─── Smithay Handler Traits ────────────────────────────────────────────────
+// ─── Smithay handler traits ────────────────────────────────────────────────
 
 impl smithay::wayland::compositor::CompositorHandler for RwmState {
     fn compositor_state(&mut self) -> &mut smithay::wayland::compositor::CompositorState {
@@ -103,9 +262,47 @@ impl smithay::wayland::compositor::CompositorHandler for RwmState {
 
     fn new_surface(&mut self, _surface: &WlSurface) {}
 
-    fn commit(&mut self, _surface: &WlSurface) {}
+    fn commit(&mut self, surface: &WlSurface) {
+        smithay::backend::renderer::utils::on_commit_buffer_handler::<RwmState>(surface);
 
-    fn destroyed(&mut self, _surface: &WlSurface) {}
+        let valid_shm = smithay::backend::renderer::utils::with_renderer_surface_state(
+            surface,
+            |state| {
+                let buffer = state.buffer()?;
+                if state.surface_size().is_none() {
+                    return None;
+                }
+                smithay::wayland::shm::with_buffer_contents(buffer, |_ptr, len, data| {
+                    let row_bytes = (data.width as usize).saturating_mul(4);
+                    data.width > 0
+                        && data.height > 0
+                        && data.stride as usize >= row_bytes
+                        && data.offset >= 0
+                        && (data.offset as usize)
+                            + (data.height as usize).saturating_mul(data.stride as usize)
+                            <= len
+                })
+                .ok()
+            },
+        )
+        .flatten()
+        .unwrap_or(false);
+
+        let is_toplevel = self
+            .xdg_shell
+            .toplevel_surfaces()
+            .iter()
+            .any(|toplevel| toplevel.wl_surface() == surface);
+
+        if valid_shm && is_toplevel {
+            self.tracker.record(LifecycleEvent::ShmBufferAttached);
+            self.tracker.record(LifecycleEvent::SurfaceMapped);
+        }
+    }
+
+    fn destroyed(&mut self, _surface: &WlSurface) {
+        self.tracker.record(LifecycleEvent::SurfaceDestroyed);
+    }
 }
 
 impl smithay::wayland::shm::ShmHandler for RwmState {
@@ -130,22 +327,49 @@ impl smithay::wayland::shell::xdg::XdgShellHandler for RwmState {
     }
 
     fn new_toplevel(&mut self, surface: smithay::wayland::shell::xdg::ToplevelSurface) {
+        self.tracker.record(LifecycleEvent::ToplevelCreated);
         surface.with_pending_state(|state| {
             use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
             state.states.set(xdg_toplevel::State::Activated);
         });
         surface.send_configure();
+        self.tracker.record(LifecycleEvent::ConfigureSent);
     }
 
-    fn new_popup(&mut self, _surface: smithay::wayland::shell::xdg::PopupSurface, _positioner: smithay::wayland::shell::xdg::PositionerState) {}
+    fn new_popup(
+        &mut self,
+        _surface: smithay::wayland::shell::xdg::PopupSurface,
+        _positioner: smithay::wayland::shell::xdg::PositionerState,
+    ) {
+    }
 
     fn grab(
-        &mut self, _surface: smithay::wayland::shell::xdg::PopupSurface,
+        &mut self,
+        _surface: smithay::wayland::shell::xdg::PopupSurface,
         _seat: smithay::reexports::wayland_server::protocol::wl_seat::WlSeat,
         _serial: smithay::utils::Serial,
-    ) {}
+    ) {
+    }
 
-    fn reposition_request(&mut self, _surface: smithay::wayland::shell::xdg::PopupSurface, _positioner: smithay::wayland::shell::xdg::PositionerState, _token: u32) {}
+    fn reposition_request(
+        &mut self,
+        _surface: smithay::wayland::shell::xdg::PopupSurface,
+        _positioner: smithay::wayland::shell::xdg::PositionerState,
+        _token: u32,
+    ) {
+    }
+
+    fn ack_configure(
+        &mut self,
+        _surface: WlSurface,
+        _configure: smithay::wayland::shell::xdg::Configure,
+    ) {
+        self.tracker.record(LifecycleEvent::ConfigureAcked);
+    }
+
+    fn toplevel_destroyed(&mut self, _surface: smithay::wayland::shell::xdg::ToplevelSurface) {
+        self.tracker.record(LifecycleEvent::ToplevelDestroyed);
+    }
 }
 
 impl smithay::input::SeatHandler for RwmState {
@@ -157,9 +381,26 @@ impl smithay::input::SeatHandler for RwmState {
         &mut self.seat
     }
 
-    fn focus_changed(&mut self, _seat: &smithay::input::Seat<Self>, _focused: Option<&Self::KeyboardFocus>) {}
-    fn cursor_image(&mut self, _seat: &smithay::input::Seat<Self>, _image: smithay::input::pointer::CursorImageStatus) {}
-    fn led_state_changed(&mut self, _seat: &smithay::input::Seat<Self>, _led_state: smithay::input::keyboard::LedState) {}
+    fn focus_changed(
+        &mut self,
+        _seat: &smithay::input::Seat<Self>,
+        _focused: Option<&Self::KeyboardFocus>,
+    ) {
+    }
+
+    fn cursor_image(
+        &mut self,
+        _seat: &smithay::input::Seat<Self>,
+        _image: smithay::input::pointer::CursorImageStatus,
+    ) {
+    }
+
+    fn led_state_changed(
+        &mut self,
+        _seat: &smithay::input::Seat<Self>,
+        _led_state: smithay::input::keyboard::LedState,
+    ) {
+    }
 }
 
 smithay::delegate_compositor!(RwmState);
@@ -170,68 +411,241 @@ smithay::delegate_xdg_shell!(RwmState);
 
 // ─── Display wrapper ───────────────────────────────────────────────────────
 
+static SOCKET_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn create_private_socket_dir() -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
+    let base = std::env::temp_dir();
+    if !base.is_absolute() {
+        return Err("Wayland socket temp directory is not absolute".into());
+    }
+
+    for _ in 0..64 {
+        let unique = SOCKET_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("rwm-wl-{}-{unique}", std::process::id()));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(Box::new(err)),
+        }
+    }
+    Err("could not create a unique private Wayland socket directory".into())
+}
+
+fn validate_display_name(display_name: Option<String>) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let name = display_name.unwrap_or_else(|| format!("rwm-wayland-{}", std::process::id()));
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\0')
+    {
+        return Err(format!("invalid Wayland socket name '{name}'").into());
+    }
+    Ok(name)
+}
+
+fn check_socket_path_len(path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Linux sockaddr_un.sun_path is 108 bytes including the trailing NUL.
+    if path.as_os_str().as_bytes().len() >= 108 {
+        return Err(format!("Wayland socket path is too long: {}", path.display()).into());
+    }
+    Ok(())
+}
+
 /// Smithay Wayland compositor display.
+///
+/// Owns the anonymous `Display<RwmState>` (protocol state machine), a
+/// `ListeningSocket` bound to a private temp directory, and the `RwmState`.
+/// No `WAYLAND_DISPLAY` or `XDG_RUNTIME_DIR` environment variable is mutated.
 pub struct WaylandDisplay {
-    display: smithay::reexports::wayland_server::Display<RwmState>,
+    /// Smithay display — owns client list, globals.
+    display: Display<RwmState>,
+    /// Listening socket — `None` only if constructed without one.
+    socket: Option<ListeningSocket>,
+    /// Private socket directory (removed on drop).
+    socket_dir: Option<PathBuf>,
+    /// Full socket path on disk.
+    socket_path: Option<PathBuf>,
+    /// Compositor state — passed to `dispatch_clients`.
     state: RwmState,
-    socket_name: String,
+    /// Shared lifecycle tracker (also held by each `RwmClientData`).
+    tracker: Arc<LifecycleTracker>,
+    /// Errors recorded from calloop callbacks.
+    errors: Vec<String>,
+    /// Number of accepted connections (diagnostics).
+    accepted_clients: usize,
+    /// Shutdown requested flag shared with `WaylandPlatform`.
+    shutdown: Arc<AtomicBool>,
 }
 
 impl WaylandDisplay {
-    /// Create a new Wayland display socket.
-    ///
-    /// Sets `WAYLAND_DISPLAY` so client libraries auto-connect.
-    pub fn new(display_name: Option<String>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let socket_name = display_name.unwrap_or_else(|| String::from("wayland-0"));
+    /// Create a new Wayland display, binding a listening socket inside a
+    /// private `0700` directory under the temp directory.
+    pub fn new(
+        display_name: Option<String>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let name = validate_display_name(display_name)?;
+        let dir = create_private_socket_dir()?;
+        let socket_path = dir.join(&name);
+        if let Err(err) = check_socket_path_len(&socket_path) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(err);
+        }
 
-        unsafe { std::env::set_var("WAYLAND_DISPLAY", &socket_name) };
+        let result = (|| -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+            let socket = ListeningSocket::bind_absolute(socket_path.clone())?;
+            let display = Display::<RwmState>::new()?;
+            let dh = display.handle();
+            let tracker = Arc::new(LifecycleTracker::new());
+            let state = RwmState::new_with_globals(&dh, tracker.clone());
+            Ok(Self {
+                display,
+                socket: Some(socket),
+                socket_dir: Some(dir.clone()),
+                socket_path: Some(socket_path),
+                state,
+                tracker,
+                errors: Vec::new(),
+                accepted_clients: 0,
+                shutdown: Arc::new(AtomicBool::new(false)),
+            })
+        })();
 
-        let display = smithay::reexports::wayland_server::Display::<RwmState>::new()?;
-        let dh = display.handle();
-        let state = RwmState::new_with_globals(&dh);
-
-        Ok(Self { display, state, socket_name })
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        result
     }
 
-    /// Return the socket name.
+    /// Accept one pending connection and insert it into the display.
+    pub fn accept_client(&mut self) -> io::Result<bool> {
+        let Some(socket) = self.socket.as_ref() else {
+            return Ok(false);
+        };
+        let Some(stream) = socket.accept()? else {
+            return Ok(false);
+        };
+        let data = Arc::new(RwmClientData::new(self.tracker.clone()));
+        let _client = self.display.handle().insert_client(stream, data)?;
+        self.accepted_clients += 1;
+        Ok(true)
+    }
+
+    /// Accept all pending connections, returning how many were inserted.
+    pub fn accept_all_clients(&mut self) -> io::Result<usize> {
+        let mut accepted = 0;
+        while self.accept_client()? {
+            accepted += 1;
+        }
+        Ok(accepted)
+    }
+
+    /// Full socket path on disk.
+    pub fn socket_path(&self) -> Option<&Path> {
+        self.socket_path.as_deref()
+    }
+
+    /// Private socket directory.
+    pub fn socket_dir(&self) -> Option<&Path> {
+        self.socket_dir.as_deref()
+    }
+
+    /// Socket filename (e.g. "rwm-wayland-12345").
     pub fn socket_name(&self) -> &str {
-        &self.socket_name
+        self.socket_path
+            .as_ref()
+            .and_then(|p| p.file_name().and_then(OsStr::to_str))
+            .unwrap_or("")
+    }
+
+    /// Borrow the listening socket (for calloop source creation).
+    pub fn listening_socket(&self) -> Option<&ListeningSocket> {
+        self.socket.as_ref()
     }
 
     /// Get the display handle.
-    pub fn dh(&self) -> smithay::reexports::wayland_server::DisplayHandle {
+    pub fn dh(&self) -> DisplayHandle {
         self.display.handle()
     }
 
-    /// Flush pending events to connected clients.
-    pub fn flush(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        self.display.dispatch_clients(&mut self.state)?;
-        self.display.flush_clients()?;
-        Ok(())
+    /// Lifecycle snapshot for diagnostics and tests.
+    pub fn lifecycle(&self) -> LifecycleSnapshot {
+        self.tracker.snapshot()
     }
 
-    /// Dispatch client events and flush. Returns number of events.
-    pub fn dispatch(&mut self) -> Result<usize, Box<dyn std::error::Error>> {
+    /// Shared lifecycle tracker.
+    pub fn tracker(&self) -> Arc<LifecycleTracker> {
+        self.tracker.clone()
+    }
+
+    /// Number of accepted connections since creation.
+    pub fn accepted_clients(&self) -> usize {
+        self.accepted_clients
+    }
+
+    /// Borrow compositor state.
+    pub fn state(&self) -> &RwmState {
+        &self.state
+    }
+
+    /// Request a clean shutdown of the production loop.
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether shutdown has been requested.
+    pub fn is_shutdown_requested(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+
+    /// Flush pending events to clients.
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.display.flush_clients()
+    }
+
+    /// Dispatch pending client requests and flush queued events.
+    pub fn dispatch(&mut self) -> io::Result<usize> {
         let count = self.display.dispatch_clients(&mut self.state)?;
         self.display.flush_clients()?;
         Ok(count)
     }
 
-    /// Check if the display is open.
-    pub fn is_open(&self) -> bool {
-        true
+    pub(crate) fn dispatch_clients(&mut self) -> io::Result<usize> {
+        self.display.dispatch_clients(&mut self.state)
     }
 
-    /// Create a calloop event source for this display's socket.
-    ///
-    /// The returned source should be registered with calloop; when it fires,
-    /// the event loop should call `dispatch()` or `flush()` on this display.
-    pub fn create_event_source(&self) -> crate::platform::wayland::event::WaylandEventSource {
+    pub(crate) fn record_error(&mut self, context: &str, err: io::Error) {
+        self.errors.push(format!("{context}: {err}"));
+    }
+
+    pub(crate) fn take_errors(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.errors)
+    }
+
+    /// Create a calloop event source for the listening socket.
+    pub fn create_listen_source(
+        &self,
+    ) -> io::Result<Option<crate::platform::wayland::event::WaylandListenSource>> {
+        let Some(socket) = self.socket.as_ref() else {
+            return Ok(None);
+        };
+        crate::platform::wayland::event::WaylandListenSource::new(socket).map(Some)
+    }
+
+    /// Create a calloop event source for the display (client poll fd).
+    pub fn create_dispatch_source(
+        &self,
+    ) -> io::Result<crate::platform::wayland::event::WaylandEventSource> {
         crate::platform::wayland::event::WaylandEventSource::new(&self.display)
     }
 }
 
-/// Get the current `WAYLAND_DISPLAY` value.
-pub fn display_name() -> Option<String> {
-    env::var("WAYLAND_DISPLAY").ok()
+impl Drop for WaylandDisplay {
+    fn drop(&mut self) {
+        // Close the listening socket first so its Drop removes socket + lock files.
+        let _ = self.socket.take();
+        if let Some(dir) = self.socket_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
