@@ -1077,11 +1077,10 @@ pub(crate) fn mpris_panel_commands(
     let fg = scheme_title().fg;
 
     // Control buttons as GlyphRun commands.
-    // Restore original FontAwesome codepoints (exact UTF-8 scalar values from
-    // 4a436bd: decoding original glyphs with ord() → f04b=play when playing,
-    // f04c=pause when not playing, f048=previous, f051=next).
-    // Current code was broken: play/pause swapped AND previous/next wrong.
-    let playback_text = if playing { "\u{f04b}" } else { "\u{f04c}" };
+    // Expanded panel transport: display the ACTION (pause while playing, play while paused).
+    // 4a436bd authoritative semantics: playing=true→U+F04C(pause), playing=false→U+F04B(play).
+    // Previous=U+F048, next=U+F051 (unchanged).
+    let playback_text = if playing { "\u{f04c}" } else { "\u{f04b}" };
     let prev_text = "\u{f048}"; // previous (FA f048, NOT f04a)
     let next_text = "\u{f051}"; // next (FA f051, NOT f04e)
 
@@ -2687,7 +2686,7 @@ mod tests {
     ///   previous      → "\u{f048}"
     ///   next          → "\u{f051}"
     ///
-    /// Previous code had f04c/f04b (swapped) and f04a/f04e (wrong glyphs).
+    /// 5a4519a had f04b/f04c (swapped) and f04a/f04e (wrong glyphs); now restored.
     #[test]
     fn mpris_panel_glyphs_exact_original_codepoints() {
         let m = FixedMetrics::new(10, 19, 19);
@@ -2729,7 +2728,7 @@ mod tests {
         }
         if let Some(t) = pause_x_glyph {
             let scalars: Vec<u32> = t.chars().map(|c| c as u32).collect();
-            assert_eq!(scalars, vec![0xF04C], "paused glyph scalar must be 0xF04C");
+            assert_eq!(scalars, vec![0xF04B], "playing=false glyph scalar must be 0xF04B (play)");
         }
 
         // Verify previous and next are NOT f04a/f04e (wrong glyphs)
@@ -2797,10 +2796,10 @@ mod tests {
     //  (next)         | U+F051  | next track      | f04e (wrong)        | ✓ f051
     // Original glyph  | U+code  | Description     | Current (broken) | Current (fixed)
     // ──────────────────────────────────────────────────────────────────────
-    //  (playing=TRUE) | U+F04B  | play icon       | (swapped)         | ✓ f04b
-    //  (playing=FALSE)| U+F04C  | pause icon      | (swapped)         | ✓ f04c
-    //  (previous)     | U+F048  | previous track  | f04a (wrong)      | ✓ f048
-    //  (next)         | U+F051  | next track      | f04e (wrong)      | ✓ f051
+    //  (playing=TRUE) | U+F04C  | pause icon      | f04b (swapped)      | ✓ f04c
+    //  (playing=FALSE)| U+F04B  | play icon       | f04c (swapped)      | ✓ f04b
+    //  (previous)     | U+F048  | previous track  | f04a (wrong)        | ✓ f048
+    //  (next)         | U+F051  | next track      | f04e (wrong)        | ✓ f051
 
     // ========================================================================
     // Progress fill regression — ScrollText progress overlay
