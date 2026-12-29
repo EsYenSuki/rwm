@@ -2176,8 +2176,8 @@ mod tests {
         let cmds_30 = mpris_panel_commands(&m, 400, 30, &status, 0.5, None, true, 7, None);
         // 38px bar → bh=38, panel_h=76, control_y=42
         let cmds_38 = mpris_panel_commands(&m, 400, 38, &status, 0.5, None, true, 23, None);
-        let cmds_30 = mpris_panel_commands(&m, 400, 30, &status, 0.5, None, true);
-        let cmds_30 = mpris_panel_commands(&m, 400, 30, &status, 0.5, None, true, 7);
+        let cmds_30 = mpris_panel_commands(&m, 400, 30, &status, 0.5, None, true, 0, None);
+        let cmds_30 = mpris_panel_commands(&m, 400, 30, &status, 0.5, None, true, 7, None);
         // 38px bar → bh=38, panel_h=76, control_y=42
         let cmds_38 = mpris_panel_commands(&m, 400, 38, &status, 0.5, None, true, 23, None);
 
@@ -2218,12 +2218,12 @@ mod tests {
         let cmds_small = mpris_panel_commands(&m, 400, 20, &status, 0.5, None, true, 0, None);
         let cmds_medium = mpris_panel_commands(&m, 400, 30, &status, 0.5, None, true, 0, None);
         let cmds_large = mpris_panel_commands(&m, 400, 38, &status, 0.5, None, true, 0, None);
-        let cmds_small = mpris_panel_commands(&m, 400, 20, &status, 0.5, None, true);
-        let cmds_medium = mpris_panel_commands(&m, 400, 30, &status, 0.5, None, true);
-        let cmds_large = mpris_panel_commands(&m, 400, 38, &status, 0.5, None, true);
-        let cmds_small = mpris_panel_commands(&m, 400, 20, &status, 0.5, None, true, 0);
-        let cmds_medium = mpris_panel_commands(&m, 400, 30, &status, 0.5, None, true, 0);
-        let cmds_large = mpris_panel_commands(&m, 400, 38, &status, 0.5, None, true, 0);
+        let cmds_small = mpris_panel_commands(&m, 400, 20, &status, 0.5, None, true, 0, None);
+        let cmds_medium = mpris_panel_commands(&m, 400, 30, &status, 0.5, None, true, 0, None);
+        let cmds_large = mpris_panel_commands(&m, 400, 38, &status, 0.5, None, true, 0, None);
+        let cmds_small = mpris_panel_commands(&m, 400, 20, &status, 0.5, None, true, 0, None);
+        let cmds_medium = mpris_panel_commands(&m, 400, 30, &status, 0.5, None, true, 0, None);
+        let cmds_large = mpris_panel_commands(&m, 400, 38, &status, 0.5, None, true, 0, None);
 
         // Border FillRect height should equal panel_h = bh * 2
         let border_rects: Vec<_> = cmds_small.iter()
@@ -2277,8 +2277,8 @@ mod tests {
 
         for volume in [0.0, 0.25, 0.5, 0.75, 1.0] {
             let cmds = mpris_panel_commands(&m, 400, bh, &status, volume, None, true, 0, None);
-            let cmds = mpris_panel_commands(&m, 400, bh, &status, volume, None, true);
-            let cmds = mpris_panel_commands(&m, 400, bh, &status, volume, None, true, 0);
+            let cmds = mpris_panel_commands(&m, 400, bh, &status, volume, None, true, 0, None);
+            let cmds = mpris_panel_commands(&m, 400, bh, &status, volume, None, true, 0, None);
 
             // Find fill bar (color 0xa6e3a1) and knob (color 0xb8e9b4)
             let fill_colors: Vec<_> = cmds.iter()
@@ -2321,8 +2321,8 @@ mod tests {
         let playing = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 17, None);
         // playing=false → show PLAY icon (f04b)
         let paused = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, false, 17, None);
-        let playing = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true);
-        let playing = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 17);
+        let playing = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 0, None);
+        let playing = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 17, None);
         // playing=false → show PLAY icon (f04b)
         let paused = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, false, 17, None);
 
@@ -2350,9 +2350,6 @@ mod tests {
         // Playing → PAUSE icon (f04c), Paused → PLAY icon (f04b)
         assert_eq!(play_glyph, Some("\u{f04c}"), "playing=true: playback must show PAUSE icon f04c");
         assert_eq!(pause_glyph, Some("\u{f04b}"), "playing=false: playback must show PLAY icon f04b");
-        // Playing → PAUSE icon, Paused → PLAY icon
-        assert_eq!(play_glyph, Some("\u{f04b}"), "playing: playback button must be f04b (play, original 4a436bd)");
-        assert_eq!(pause_glyph, Some("\u{f04c}"), "paused: playback button must be f04c (pause, original 4a436bd)");
 
         // Previous and next must be consistent (not toggling)
         let prev_glyph = playing.iter()
@@ -2366,8 +2363,6 @@ mod tests {
 
         assert_eq!(prev_glyph, Some("\u{f048}"), "previous must be f048 (original 4a436bd)");
         assert_eq!(next_glyph, Some("\u{f051}"), "next must be f051 (original 4a436bd)");
-        assert_eq!(prev_glyph, Some("\u{f04a}"), "previous must be f04a");
-        assert_eq!(next_glyph, Some("\u{f04e}"), "next must be f04e");
     }
 
     /// ScrollText foreground color is preserved from status run — not white.
@@ -2393,8 +2388,8 @@ mod tests {
         };
 
         let cmds = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 23, None);
-        let cmds = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true);
-        let cmds = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 23);
+        let cmds = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 0, None);
+        let cmds = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 23, None);
 
         // Find ScrollText command
         let scroll_cmds: Vec<_> = cmds.iter()
@@ -2433,7 +2428,7 @@ mod tests {
         };
 
         let cmds = status_commands(&m, Some(&status), 300, 35, 42, None);
-        let cmds = status_commands(&m, Some(&status), 300, 35, 42);
+        let cmds = status_commands(&m, Some(&status), 300, 35, 42, None);
 
         let scroll_fg: Vec<_> = cmds.iter()
             .filter_map(|c| if let Command::ScrollText { fg, .. } = c { Some(*fg) } else { None })
@@ -2483,7 +2478,7 @@ mod tests {
         let cmds_17 = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 17, None);
         // Offset 23 (different tick position)
         let cmds_23 = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 23, None);
-        let cmds_17 = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 17);
+        let cmds_17 = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 17, None);
         // Offset 23 (different tick position)
         let cmds_23 = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 23, None);
 
@@ -2710,11 +2705,6 @@ mod tests {
             "playing=true: must be U+F04C (pause icon, action=PAUSE)");
         assert_eq!(pause_x_glyph, Some("\u{f04b}"),
             "playing=false: must be U+F04B (play icon, action=PLAY)");
-        // Verify exact scalar values match original 4a436bd
-        assert_eq!(play_x_glyph, Some("\u{f04b}"),
-            "playing: must be U+F04B (original decodes to f04b)");
-        assert_eq!(pause_x_glyph, Some("\u{f04c}"),
-            "paused: must be U+F04C (original decodes to f04c)");
 
         // Verify codepoint values directly (not just character equality)
         if let Some(t) = play_x_glyph {
