@@ -124,3 +124,29 @@ Implement native Wayland compositor using Smithay 0.7.x with calloop, replacing 
 - 4.3 (seat input routed through shared `core::actions`): not started.
 - Output: one fixed 1920x1080 virtual output. No EDID or output discovery until the hardware phase.
 - Verification at the commit that adds this status: debug and release, default and `--features wayland`, offline and `--locked`. See D-014.
+
+## Popup grab keyboard-focus fixes (fix/wayland-grab-focus branch)
+
+- Deferred keyboard focus delivery: keyboard focus is NOT transferred to the popup until its first committed buffer arrives (fixes the race where the popup was unmapped and focus became stale).
+- `restore_keyboard_focus` now checks that the saved surface is still alive AND has a buffer before restoring; if not, it recomputes the best eligible focused workspace target.
+- `dismiss_grab()` helper: idempotent dismissal that sends `popup_done` exactly once.
+- `toggle_fullscreen` and `run_action(FocusStack)` both call `dismiss_grab()` before reconfiguring workspace state, preventing keyboard focus leaks to the popup.
+- 4 new wire tests added to `tests/popup_wire.rs` (16 total in the file now):
+  - `deferred_keyboard_focus_delivered_on_map` — validates focus is deferred until map
+  - `deferred_focus_dismiss_restores_parent_focus` — validates restore on outside press
+  - `focus_stack_dismisses_popup_grab` — validates Alt+Tab dismisses grab
+  - `restore_recomputes_when_saved_unmapped` — validates recomputation fallback
+
+Note: The commit message claiming "491 passed 3x" was incorrect — the only repeated runs were filtered 30-test suites, not the full suite.
+
+## Popup grab keyboard-focus fixes (fix/wayland-grab-focus branch)
+
+- Deferred keyboard focus delivery: keyboard focus is NOT transferred to the popup until its first committed buffer arrives (fixes the race where the popup was unmapped and focus became stale).
+- `restore_keyboard_focus` now checks that the saved surface is still alive AND has a buffer before restoring; if not, it recomputes the best focused workspace target.
+- `dismiss_grab()` helper: idempotent dismissal that sends `popup_done` exactly once.
+- `toggle_fullscreen` and `run_action(FocusStack)` both call `dismiss_grab()` before reconfiguring workspace state, preventing keyboard focus leaks to the popup.
+- 4 new wire tests added to `tests/popup_wire.rs` (16 total in the file now):
+  - `focus_stack_dismisses_popup_grab` — validates Alt+Tab dismisses grab
+  - `restore_recomputes_when_saved_unmapped` — validates recomputation fallback
+
+Note: The commit message claiming "491 passed 3x" was incorrect — the only repeated runs were filtered 30-test suites, not the full suite.

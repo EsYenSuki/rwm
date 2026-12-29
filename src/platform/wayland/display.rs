@@ -394,6 +394,39 @@ impl RwmState {
         self.leaf_by_surface.get(&surface.id()).copied()
     }
 
+    /// Test accessor: whether a popup grab is active.
+    #[cfg(test)]
+    pub(crate) fn popup_grab_active(&self) -> bool {
+        self.popup_grab.is_some()
+    }
+
+    /// Test accessor: get the saved keyboard focus from the active popup grab,
+    /// if any.  Returns the wl_surface ObjectId of the saved focus surface.
+    #[cfg(test)]
+    pub(crate) fn grab_saved_kb_focus(&self) -> Option<ObjectId> {
+        self.popup_grab.as_ref().and_then(|g| {
+            g.saved_keyboard_focus.as_ref().map(|sf| sf.id())
+        })
+    }
+
+    /// Test accessor: refocus the workspace after state changes.
+    #[cfg(test)]
+    pub(crate) fn test_reflow(&mut self) {
+        self.reflow();
+    }
+
+    /// Test accessor: focus a leaf in the workspace.
+    #[cfg(test)]
+    pub(crate) fn test_focus(&mut self, id: LeafId) -> bool {
+        self.workspace.focus(id)
+    }
+
+    /// Test accessor: unmap a leaf from the workspace.
+    #[cfg(test)]
+    pub(crate) fn test_unmap(&mut self, id: LeafId) {
+        self.workspace.unmap(id);
+    }
+
     /// Recompute tiled geometry and send configure only where size or
     /// activation changed.  Configures are queued and flushed by the runtime.
     fn reflow(&mut self) {
@@ -451,12 +484,24 @@ impl RwmState {
         }
     }
 
-    /// Super+F: toggles fullscreen on the keyboard-focused leaf.
+    /// Super+F: dismisses any active popup grab, then toggles fullscreen on
+    /// the keyboard-focused leaf.  When entering fullscreen the fullscreen
+    /// leaf's toplevel receives keyboard focus; when exiting focus returns
+    /// to the grab's saved target (or recomputed).
     fn toggle_fullscreen(&mut self) {
+        // Dismiss the popup grab first so keyboard focus is restored before
+        // the workspace state changes.
+        if let Some(grab) = self.popup_grab.take() {
+            let surface = grab.surface;
+            self.dismiss_grab(surface);
+            self.restore_keyboard_focus(grab.saved_keyboard_focus);
+        }
         if let Some(leaf) = self.workspace.focused() {
             let enabled = self.fullscreen != Some(leaf);
             self.set_fullscreen(leaf, enabled);
         }
+        // After the action, ensure the focused toplevel has keyboard focus.
+        self.sync_keyboard_focus();
     }
 
     /// Hands keyboard focus to the workspace's focused toplevel.  Smithay sends
@@ -549,9 +594,44 @@ impl RwmState {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
-        if keyboard.current_focus() != saved_focus {
-            keyboard.set_focus(self, saved_focus, SERIAL_COUNTER.next_serial());
+        if keyboard.current_focus() == saved_focus {
+            return; // nothing to do
         }
+        // Try the saved surface first, but only if it is still alive and
+        // has a buffer — otherwise the focus becomes stale.
+        if let Some(ref sf) = saved_focus {
+            let alive = self.xdg_shell.toplevel_surfaces().iter().any(|t| t.wl_surface() == sf)
+                || self.xdg_shell.popup_surfaces().iter().any(|p| p.wl_surface() == sf);
+            if alive && surface_has_buffer(sf) {
+                keyboard.set_focus(self, Some(sf.clone()), SERIAL_COUNTER.next_serial());
+                return;
+            }
+        }
+        // Fallback: recompute focused leaf's toplevel.
+        let target = self
+            .workspace
+            .focused()
+            .and_then(|leaf| self.toplevel_for_leaf(leaf))
+            .map(|toplevel| toplevel.wl_surface().clone());
+        if keyboard.current_focus() != target {
+            keyboard.set_focus(self, target, SERIAL_COUNTER.next_serial());
+        }
+    }
+
+    /// Dismiss the active popup grab, if any, exactly once.  Sends
+    /// `popup_done` to the popup's surface and records `PopupDismissed`.
+    /// Does nothing when there is no active grab or the popup is already
+    /// gone.  Accepts the grabbed surface ID directly so callers that have
+    /// already taken the grab from `self` can still use this helper.
+    fn dismiss_grab(&mut self, grab_surface: ObjectId) {
+        let popup = self.xdg_shell
+            .popup_surfaces()
+            .iter()
+            .find(|p| p.wl_surface().id() == grab_surface);
+        if let Some(popup) = popup {
+            popup.send_popup_done();
+        }
+        self.tracker.record(LifecycleEvent::PopupDismissed);
     }
 
     /// Keyboard input.  Bound keys whose action is supported by Wayland run
@@ -609,11 +689,28 @@ impl RwmState {
     fn run_action(&mut self, action: Action) {
         match action {
             Action::FocusStack(delta) => {
+                // Dismiss any active popup grab before reconfiguring workspace
+                // focus so that keyboard focus does not leak to the popup.
+                if let Some(grab) = self.popup_grab.take() {
+                    let surface = grab.surface;
+                    self.dismiss_grab(surface);
+                    self.restore_keyboard_focus(grab.saved_keyboard_focus);
+                }
                 if self.workspace.focus_step(delta) {
                     self.reflow();
                 }
+                // Ensure the new focused toplevel receives keyboard focus.
+                self.sync_keyboard_focus();
             }
-            Action::ToggleFullScreen => self.toggle_fullscreen(),
+            Action::ToggleFullScreen => {
+                // Dismiss popup grab before toggling fullscreen.
+                if let Some(grab) = self.popup_grab.take() {
+                    let surface = grab.surface;
+                    self.dismiss_grab(surface);
+                    self.restore_keyboard_focus(grab.saved_keyboard_focus);
+                }
+                self.toggle_fullscreen();
+            }
             Action::KillClient => {
                 if let Some(toplevel) = self
                     .workspace
@@ -665,14 +762,9 @@ impl RwmState {
                 if inside_grab {
                     self.popup_grab = Some(grab);
                 } else {
-                    if let Some(popup) = self.xdg_shell
-                        .popup_surfaces()
-                        .iter()
-                        .find(|p| p.wl_surface().id() == grab.surface)
-                    {
-                        popup.send_popup_done();
-                        self.tracker.record(LifecycleEvent::PopupDismissed);
-                    }
+                    // Use the idempotent helper to send popup_done once.
+                    let popup_surface = grab.surface;
+                    self.dismiss_grab(popup_surface);
                     // Restore the keyboard focus that was active before the grab.
                     self.restore_keyboard_focus(grab.saved_keyboard_focus);
                 }
@@ -935,10 +1027,11 @@ impl smithay::wayland::shell::xdg::XdgShellHandler for RwmState {
         self.tracker.record(LifecycleEvent::PopupDestroyed);
         self.popup_placements.remove(&surface.wl_surface().id());
         // Clear the grab if this popup was the grabbed one, restoring keyboard focus.
-        if let Some(grab) = self.popup_grab.take() {
-            if grab.surface == surface.wl_surface().id() {
-                self.restore_keyboard_focus(grab.saved_keyboard_focus);
-            }
+        // Clone the surface ID first so we can then mutably borrow.
+        let grabbed = surface.wl_surface().id();
+        if self.popup_grab.as_ref().map(|g| g.surface == grabbed).unwrap_or(false) {
+            let grab = self.popup_grab.take().unwrap();
+            self.restore_keyboard_focus(grab.saved_keyboard_focus);
         }
     }
 
@@ -1142,25 +1235,24 @@ impl smithay::wayland::shell::xdg::XdgShellHandler for RwmState {
             popup.send_popup_done();
             self.tracker.record(LifecycleEvent::PopupDismissed);
         }
-        // Any grab on a popup under this parent is invalidated; restore
-        // keyboard focus that was active before the grab.
-        if let Some(grab) = self.popup_grab.take() {
-            if let Some(grab_parent) = self
-                .xdg_shell
-                .popup_surfaces()
-                .iter()
-                .find(|p| p.wl_surface().id() == grab.surface)
-                .and_then(|p| p.get_parent_surface())
-            {
-                if grab_parent == wl {
-                    self.restore_keyboard_focus(grab.saved_keyboard_focus);
-                } else {
-                    // Grab's parent was not destroyed; put it back.
-                    self.popup_grab = Some(grab);
-                }
-            } else {
-                // Grab surface was already destroyed; nothing to restore.
-            }
+        // Any grab on a popup under this parent is invalidated; dismiss the
+        // grab (sends popup_done once) and restore keyboard focus.
+        // Determine in two steps to avoid borrow conflicts.
+        let need_dismiss = {
+            let destroyed_parent_id = wl.id();
+            self.popup_grab.as_ref().map_or(false, |grab| {
+                self.xdg_shell
+                    .popup_surfaces()
+                    .iter()
+                    .find(|p| p.wl_surface().id() == grab.surface)
+                    .and_then(|p| p.get_parent_surface())
+                    .map_or(false, |gp| gp.id() == destroyed_parent_id)
+            })
+        };
+        if need_dismiss {
+            let grab = self.popup_grab.take().unwrap();
+            self.dismiss_grab(grab.surface);
+            self.restore_keyboard_focus(grab.saved_keyboard_focus);
         }
         if let Some(leaf) = self.leaf_by_surface.remove(&wl.id()) {
             if self.fullscreen == Some(leaf) {
