@@ -202,29 +202,32 @@ pub struct ClientState {
     pub fullscreen: bool,
 }
 
-/// Whether the current selection on a monitor should be kept.
-/// Returns true when `current` is the window ID of a client that is:
-/// - on the correct monitor (`mi`),
-/// - not a PiP wallpaper,
-/// - and visible (tags match, not hidden).
+/// Focus choice shared by X11 and Wayland.
 ///
-/// The closure receives the client's index into the `clients` slice and
-/// the `ClientState`, so the caller can do indexed lookups (e.g., into
-/// a parallel visibility vector).
+/// `ordered` lists every candidate in stacking order (newest first) with
+/// whether it is currently eligible to take focus.  `current` is kept while it
+/// is eligible, wherever it sits in the order; otherwise the first eligible
+/// candidate wins.  Candidates the caller left out count as ineligible.
 ///
-/// **parity test:** returns the same value as `ensure_sel()`'s `keep`
-/// variable in `wm.rs` for identical inputs.
-pub fn should_keep_current_selection(
-    current: Option<u64>,
-    clients: &[ClientState],
-    mi: usize,
-    visible_fn: impl Fn(usize, &ClientState) -> bool,
-) -> bool {
-    current.is_some_and(|w| {
-        clients.iter().enumerate().any(|(idx, s)| {
-            s.win == w && s.mon == mi && !s.pip_wallpaper && visible_fn(idx, s)
-        })
-    })
+/// The iterator is consumed without allocating, so this is cheap to call on
+/// every focus-relevant event.
+pub fn choose_focus<T: Copy + PartialEq>(
+    current: Option<T>,
+    ordered: impl IntoIterator<Item = (T, bool)>,
+) -> Option<T> {
+    let mut first = None;
+    for (candidate, eligible) in ordered {
+        if !eligible {
+            continue;
+        }
+        if Some(candidate) == current {
+            return Some(candidate);
+        }
+        if first.is_none() {
+            first = Some(candidate);
+        }
+    }
+    first
 }
 
 // ── Fullscreen filtering policy ────────────────────────────────────────────
@@ -527,61 +530,48 @@ mod tests {
         );
     }
 
-    // ── should_keep_current_selection parity tests ─────────────────────────
+    // ── choose_focus tests ─────────────────────────────────────────────────
 
     #[test]
-    fn keep_current_selection_all_conditions_met() {
-        let clients = vec![
-            ClientState { win: 1, mon: 0, pip_wallpaper: false, fullscreen: false },
-            ClientState { win: 2, mon: 0, pip_wallpaper: false, fullscreen: false },
-        ];
-        // visible_fn returns true for both clients at their indices
-        assert!(should_keep_current_selection(Some(1), &clients, 0, |_idx, _s| true));
+    fn choose_focus_keeps_eligible_current_even_when_not_first() {
+        let order = [(1u64, true), (2, true), (3, true)];
+        assert_eq!(choose_focus(Some(3), order), Some(3));
     }
 
     #[test]
-    fn keep_current_selection_wrong_monitor_blocks() {
-        let clients = vec![
-            ClientState { win: 1, mon: 1, pip_wallpaper: false, fullscreen: false },
-        ];
-        // Client is on mon 1, but we check mon 0
-        assert!(!should_keep_current_selection(Some(1), &clients, 0, |_idx, _s| true));
-        // Client is on mon 1, we check mon 1 — should keep
-        assert!(should_keep_current_selection(Some(1), &clients, 1, |_idx, _s| true));
+    fn choose_focus_falls_back_to_first_eligible_in_stack_order() {
+        // Divergent from tree order: the stack says 4 before 2.
+        let order = [(4u64, true), (2, true), (1, true)];
+        assert_eq!(choose_focus(Some(9), order), Some(4));
+        assert_eq!(choose_focus(None, order), Some(4));
     }
 
     #[test]
-    fn keep_current_selection_hidden_blocks() {
-        let clients = vec![
-            ClientState { win: 1, mon: 0, pip_wallpaper: false, fullscreen: false },
-        ];
-        assert!(should_keep_current_selection(Some(1), &clients, 0, |_idx, _s| true));
-        assert!(!should_keep_current_selection(Some(1), &clients, 0, |_idx, _s| false));
+    fn choose_focus_skips_ineligible_candidates() {
+        // Floating-but-visible is eligible; hidden, off-tag or pip is not.
+        let order = [(1u64, false), (2, false), (3, true)];
+        assert_eq!(choose_focus(Some(1), order), Some(3));
     }
 
     #[test]
-    fn keep_current_selection_none_current_returns_false() {
-        let clients = vec![
-            ClientState { win: 1, mon: 0, pip_wallpaper: false, fullscreen: false },
-        ];
-        assert!(!should_keep_current_selection(None, &clients, 0, |_idx, _s| true));
+    fn choose_focus_drops_ineligible_current() {
+        let order = [(1u64, true), (2, false)];
+        assert_eq!(choose_focus(Some(2), order), Some(1));
     }
 
     #[test]
-    fn keep_current_selection_finds_client_in_stack() {
-        let clients = vec![
-            ClientState { win: 1, mon: 0, pip_wallpaper: true, fullscreen: false }, // pip
-            ClientState { win: 2, mon: 0, pip_wallpaper: false, fullscreen: false }, // first real
-            ClientState { win: 3, mon: 0, pip_wallpaper: false, fullscreen: false }, // second
-        ];
-        // Selection on pip is lost (pip blocks internally)
-        assert!(!should_keep_current_selection(Some(1), &clients, 0, |_idx, _s| true));
-        // Selection on win 2 is kept
-        assert!(should_keep_current_selection(Some(2), &clients, 0, |_idx, _s| true));
-        // Selection on win 3 is kept
-        assert!(should_keep_current_selection(Some(3), &clients, 0, |_idx, _s| true));
-        // Selection on non-existent win 99 is not kept
-        assert!(!should_keep_current_selection(Some(99), &clients, 0, |_idx, _s| true));
+    fn choose_focus_none_when_no_candidate_eligible() {
+        let order = [(1u64, false), (2, false)];
+        assert_eq!(choose_focus(Some(1), order), None);
+        assert_eq!(choose_focus::<u64>(None, std::iter::empty()), None);
+    }
+
+    #[test]
+    fn choose_focus_is_stable_on_repeated_calls() {
+        let order = [(5u64, true), (6, true)];
+        let first = choose_focus(Some(6), order);
+        assert_eq!(first, Some(6));
+        assert_eq!(choose_focus(first, order), Some(6));
     }
 
     // ── fullscreen_windows_on_monitor parity tests ─────────────────────────

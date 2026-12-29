@@ -11,6 +11,7 @@
 use std::collections::HashSet;
 
 use crate::core::geometry::{Gaps, Rect};
+use crate::core::policy::choose_focus;
 use crate::core::tree::{append, LeafId, Node};
 
 #[derive(Default)]
@@ -27,12 +28,14 @@ impl Workspace {
         Self::default()
     }
 
-    /// Adds `id` beside the tree and focuses it.  Mapping an existing member
-    /// only refocuses it.
+    /// Adds a new member beside the tree and gives it focus (adoption focus).
+    /// Mapping a member that is already present changes nothing, so a
+    /// recommit cannot steal focus or reshape the layout.
     pub fn map(&mut self, id: LeafId, area: Rect) {
-        if self.members.insert(id) {
-            self.tree = Some(append(self.tree.take(), id, area));
+        if !self.members.insert(id) {
+            return;
         }
+        self.tree = Some(append(self.tree.take(), id, area));
         self.touch(id);
         self.focus = Some(id);
     }
@@ -46,7 +49,7 @@ impl Workspace {
         self.tree = self.tree.take().and_then(|tree| tree.remove(id));
         self.stack.retain(|&member| member != id);
         if self.focus == Some(id) {
-            self.focus = self.stack.first().copied();
+            self.focus = choose_focus(None, self.stack.iter().map(|&member| (member, true)));
         }
         true
     }
@@ -133,13 +136,36 @@ mod tests {
     }
 
     #[test]
-    fn remapping_existing_member_only_refocuses() {
+    fn remapping_existing_member_does_not_steal_focus() {
         let mut ws = Workspace::new();
         ws.map(1, AREA);
         ws.map(2, AREA);
         ws.map(1, AREA);
+        ws.map(1, AREA);
         assert_eq!(ws.len(), 2);
-        assert_eq!(ws.focused(), Some(1));
+        assert_eq!(ws.focused(), Some(2));
+        assert_eq!(ws.layout(AREA, &no_gaps()).len(), 2);
+    }
+
+    #[test]
+    fn unmap_fallback_follows_stack_not_tree_order() {
+        let mut ws = Workspace::new();
+        for id in 1..=4 {
+            ws.map(id, AREA);
+        }
+        assert!(ws.focus(1));
+        assert!(ws.unmap(1));
+        // Stack is [1, 4, 3, 2]; tree-first would pick 2.
+        assert_eq!(ws.focused(), Some(4));
+    }
+
+    #[test]
+    fn unmapping_unfocused_member_keeps_focus() {
+        let mut ws = Workspace::new();
+        ws.map(1, AREA);
+        ws.map(2, AREA);
+        assert!(ws.unmap(1));
+        assert_eq!(ws.focused(), Some(2));
     }
 
     #[test]

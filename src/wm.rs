@@ -503,8 +503,7 @@ use crate::core::policy::{
     map_allowed as policy_map_allowed,
     requests_fullscreen_size as policy_requests_fullscreen_size,
     should_apply_float_policy as policy_should_apply_float_policy,
-    should_keep_current_selection,
-    fullscreen_windows_on_monitor, wants_floating_policy, ClientState,
+    choose_focus, fullscreen_windows_on_monitor, wants_floating_policy, ClientState,
 };
 
 /// Menus, context popups and tooltips. These are the windows a tray app maps
@@ -4561,26 +4560,13 @@ impl Wm {
 
     /// Picks the first visible client on `mi` when the selection is hidden.
     fn ensure_sel(&mut self, mi: usize) {
-        let current = self.monitors[mi].sel.map(|w| w as u64);
-        // Build ClientState slice with pre-computed visibility
-        let client_count = self.clients.len();
-        let mut states = Vec::with_capacity(client_count);
-        let mut visibilities = Vec::with_capacity(client_count);
-        for c in &self.clients {
-            states.push(crate::core::policy::ClientState {
-                win: c.win as u64,
-                mon: c.mon,
-                pip_wallpaper: c.pip_wallpaper,
-                fullscreen: c.fullscreen,
-            });
-            visibilities.push(policy_is_visible(c.sticky, c.tags, self.tags_of(c.mon), c.hidden));
-        }
-        let keep = should_keep_current_selection(
-            current, &states, mi, |idx, _s| visibilities[idx]
+        self.monitors[mi].sel = choose_focus(
+            self.monitors[mi].sel,
+            self.clients
+                .iter()
+                .filter(|c| c.mon == mi)
+                .map(|c| (c.win, !c.pip_wallpaper && self.is_visible(c))),
         );
-        if !keep {
-            self.monitors[mi].sel = self.stack_order(mi).first().copied();
-        }
     }
 
     /// Whether an EnterNotify on `win` should leave the current selection
