@@ -79,14 +79,14 @@ No work may cross a later gate before the preceding gate is satisfied.
 ## D-012 — Phase 4.1 Smithay baseline + session management + protocol tests
 
 - Implemented Smithay 0.7.1 + calloop 0.14 Wayland backend under `refactor/phase4-wayland`.
-- Platform module: `src/platform/mod.rs` (Platform trait, PlatformEvent, ScrollAxis), `src/platform/wayland/{mod,display,event}.rs`, `src/platform/x11.rs`.
+- Platform module at D-012 time: `src/platform/mod.rs` (Platform trait, PlatformEvent, ScrollAxis), `src/platform/wayland/{mod,display,event}.rs`, `src/platform/x11.rs`. The no-op `Platform` trait, `PlatformEvent`, `PlatformInstance`, and `platform/x11.rs` were removed in the D-014 review fixes; `platform/mod.rs` now only holds `Backend` and `parse_backend`.
 - `RwmState::new_with_globals()` registers compositor, shm, xdg-shell v1, output, xdg-output-v1 (z-prefixed), seat, subcompositor globals.
 - `WaylandDisplay` manages socket creation, `dispatch_clients()` + `flush_clients()` (both required for roundtrip), event source via `BorrowedFd` → `calloop::generic::Generic<OwnedFd>`.
 - `commit()` handler delegates to server-side xdg-toplevel processing (no longer empty).
 - `client_compositor_state()` uses `RwmClientData` key instead of panicking.
 - `new_toplevel()` sends initial configure with `Activated` state.
 - Feature gate: `default = ["x11"]`, `wayland = ["dep:smithay", ...]`. Feature-off build succeeds. Release build with `--features wayland` succeeds.
-- Integration tests: real socketpair + concurrent server/client threads with registry roundtrip. All 413 tests pass (1 ignored MPRIS).
+- Integration tests: real socketpair + concurrent server/client threads with registry roundtrip. The 413 count was an early-4.1 snapshot and is not a current figure; current counts are recorded in D-014.
 - MPRIS test fix: canonicalize temp dir base for percent-encoded file URL resolution.
 - Three commits: Cargo.toml gate → platform module → tests+MPRIS fix.
 
@@ -102,3 +102,14 @@ No work may cross a later gate before the preceding gate is satisfied.
 - Added renderer-neutral `render` contracts and `ui` bar model/layout, then rewired X11 adapters one component at a time (tags, keyboard layout, title, clock visualizer chrome) while preserving Xft metrics, clipping, caches, XRender picture paths, and window identities. Shared commands carry no native handles; `GlyphRun` retains `lpad`/background semantics so X11 output stays pixel-identical.
 - Picom spot-check of `backend/gl/blur.c:1507–1513` showed intermediate blur/glass region expansion is `max(blur_expand, ceil(strength*3.6), noise_radius)`, not a sum. The shared `DamageExpansion::total_padding` seam and tests were corrected accordingly; contract/Picom compatibility docs updated (`3417b65`, `dbb476f`).
 - W16 fixture follow-up and W17 core extraction remain isolated on their own branches/worktrees; only reviewed changes are integrated into `refactor/phase3-x11`. Gate 3 remains open pending fixture accuracy, release build, Picom/performance evidence, and independent review.
+
+## D-014 — Phase 4.2 review fixes: runtime safety, shared focus policy, fixed output
+
+- **Output:** the Wayland compositor exposes one fixed virtual output (`OUTPUT_W`/`OUTPUT_H` = 1920x1080). There is no EDID, connector, or mode discovery until the DRM/KMS hardware phase; nothing in 4.2 reads real output hardware.
+- **Lifecycle diagnostics:** `LifecycleTracker` keeps exact counters that change only on real transitions (`sync_mapping` fires on a mapped-state change, not on every commit). Its event history is bounded to the most recent `EVENT_HISTORY` (256) entries.
+- **Loop errors:** the display retains only the first fatal error from a calloop callback; later errors are dropped. Transient I/O (`WouldBlock`, `Interrupted`, `ConnectionAborted`) is not recorded. The loop stops promptly on a fatal error and the runtime propagates it.
+- **Tests:** every client runs on a detached worker through `run_clients_on_loop`, which arms an in-loop calloop timer as the deadline and reads results with `recv_timeout`. Stalled workers are abandoned, never joined. A negative test (`test_stalled_client_is_abandoned_at_loop_deadline`) checks that a hung client is cut off at the deadline. The stop test uses the same in-loop timer, which removes the earlier race with `run()` startup.
+- **Shared focus decision:** `core::policy::choose_focus(current, ordered)` is the one pure selection rule. It keeps `current` while eligible, else takes the first eligible candidate in stacking order, with no allocation. X11 `ensure_sel` calls it with `clients` order (newest first, raised windows moved to the front), filtered to the monitor, eligible = not pip-wallpaper and visible. Wayland `Workspace` uses it for unmap fallback over its recency stack. This replaces `should_keep_current_selection`, which is removed.
+- **Focus rules:** mapping a member already present is a no-op (no focus steal, no layout change). Adoption of a new member focuses it. Explicit `focus()` moves focus. Fullscreen `focusstack` keeps its separate code path.
+- **Not done:** X11 `ensure_sel` is covered by the shared pure tests, not by a live X11 test (no Xvfb or host display allowed). Wayland workspace does not yet separate layout leaves from the stack structurally; the stack is a separate field, and that is all for now.
+- **Platform stubs:** removed the no-op `Platform` trait layer and `platform/x11.rs` (dead code; the X11 backend runs through `wm.rs`).
