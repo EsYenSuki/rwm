@@ -273,6 +273,9 @@ pub struct RwmState {
     /// Active popup grab: the popup surface and the keyboard focus that was
     /// active before the grab; restored on dismissal or destruction.
     popup_grab: Option<PopupGrab>,
+    /// Last grabbed popup surface (saved when grab is dismissed), used to
+    /// avoid sending duplicate popup_done in toplevel_destroyed children loop.
+    last_grabbed_popup: Option<ObjectId>,
 }
 
 /// Where a popup sits so pointer hit testing can find it.
@@ -353,6 +356,7 @@ impl RwmState {
             fullscreen: None,
             popup_placements: HashMap::new(),
             popup_grab: None,
+            last_grabbed_popup: None,
         })
     }
 
@@ -606,12 +610,20 @@ impl RwmState {
     /// gone.  Accepts the grabbed surface ID directly so callers that have
     /// already taken the grab from `self` can still use this helper.
     fn dismiss_grab(&mut self, grab_surface: ObjectId) {
+        // Save the grabbed popup so toplevel_destroyed can skip it in the
+        // children loop (avoiding duplicate popup_done).
+        self.last_grabbed_popup = Some(grab_surface.clone());
         let popup = self.xdg_shell
             .popup_surfaces()
             .iter()
             .find(|p| p.wl_surface().id() == grab_surface);
         if let Some(popup) = popup {
             popup.send_popup_done();
+        }
+        // End the Smithay pointer grab so the serial is no longer active.
+        if let Some(pointer) = self.seat.get_pointer() {
+            let serial: smithay::utils::Serial = SERIAL_COUNTER.next_serial();
+            pointer.unset_grab(self, serial, 0);
         }
         self.tracker.record(LifecycleEvent::PopupDismissed);
     }
@@ -1227,11 +1239,26 @@ impl smithay::wayland::shell::xdg::XdgShellHandler for RwmState {
     fn toplevel_destroyed(&mut self, surface: smithay::wayland::shell::xdg::ToplevelSurface) {
         self.tracker.record(LifecycleEvent::ToplevelDestroyed);
         let wl = surface.wl_surface().clone();
+        // Send popup_done to child popups whose parent was destroyed.
+        // Skip the grabbed popup — its popup_done is sent by grab dismissal
+        // (which may have already fired before toplevel_destroyed runs,
+        // e.g. when Alt+Tab triggers FocusStack which dismisses the grab
+        // before the parent is destroyed).  We save the last grabbed surface
+        // in dismiss_grab so we can reference it here even after the grab
+        // state is cleared.
         let children: Vec<_> = self
             .xdg_shell
             .popup_surfaces()
             .iter()
-            .filter(|popup| popup.get_parent_surface().as_ref() == Some(&wl))
+            .filter(|popup| {
+                let is_child = popup.get_parent_surface().as_ref() == Some(&wl);
+                if !is_child {
+                    return false;
+                }
+                // Skip the grabbed popup if it's the one whose parent was
+                // destroyed — grab dismissal handles popup_done.
+                self.last_grabbed_popup.as_ref().map_or(true, |g| *g != popup.wl_surface().id())
+            })
             .cloned()
             .collect();
         for popup in children {
@@ -1254,7 +1281,8 @@ impl smithay::wayland::shell::xdg::XdgShellHandler for RwmState {
         };
         if need_dismiss {
             let grab = self.popup_grab.take().unwrap();
-            self.dismiss_grab(grab.surface);
+            // popup_done was already sent in the children loop above;
+            // just clear the grab state and restore keyboard focus.
             self.restore_keyboard_focus(grab.saved_keyboard_focus);
         }
         if let Some(leaf) = self.leaf_by_surface.remove(&wl.id()) {

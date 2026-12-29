@@ -1499,54 +1499,6 @@ fn test_transient_child_keeps_client_geometry_and_focus_returns_to_parent() {
     assert_eq!(runtime.display().state().toplevel_count(), 0);
 }
 
-/// Alt+Tab keyboard input: two toplevels map, Alt+Shift+Tab shifts focus
-/// from the newest (B) to the older (A).  The client connects, creates
-/// windows, blocks in `blocking_dispatch`, then the test injects input,
-/// which causes the server to send enter events back.  After receiving
-/// them the client sets the flag to indicate focus changed.
-fn run_keyboard_alt_tab_client(
-    path: String,
-    focused: Arc<std::sync::atomic::AtomicBool>,
-) -> Result<(), String> {
-    let mut client = TestClient::connect(&path)?;
-
-    let full = ToplevelSeen { size: (1920, 1080), activated: true };
-    let half = ToplevelSeen { size: (960, 1080), activated: true };
-    let half_idle = ToplevelSeen { size: (960, 1080), activated: false };
-
-    let win_a = client.create_window()?;
-    client.ack_latest(&win_a.xdg)?;
-    client.attach_buffer(&win_a.surface)?;
-    if toplevel_seen(&client, &win_a)? != full {
-        return Err("A pre-B wrong state".into());
-    }
-
-    let win_b = client.create_window()?;
-    client.ack_latest(&win_b.xdg)?;
-    client.attach_buffer(&win_b.surface)?;
-    client.ack_latest(&win_a.xdg)?;
-    client.sync()?;
-    if toplevel_seen(&client, &win_b)? != half {
-        return Err("B wrong state".into());
-    }
-    if toplevel_seen(&client, &win_a)? != half_idle {
-        return Err("A wrong state".into());
-    }
-
-    // Wait for enter events that carry the new focus state.
-    loop {
-        client.queue.blocking_dispatch(&mut client.state).expect("client dispatch");
-        let b = toplevel_seen(&client, &win_b)?;
-        if !b.activated {
-            let a = toplevel_seen(&client, &win_a)?;
-            if a.activated {
-                focused.store(true, std::sync::atomic::Ordering::SeqCst);
-                return Ok(());
-            }
-        }
-    }
-}
-
 /// Pointer button on a tiled window: move to A's tile, press button 1.
 /// A should receive the enter event and become focused.
 fn run_pointer_test_client(

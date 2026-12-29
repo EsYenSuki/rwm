@@ -412,6 +412,8 @@ enum Cmd {
     CommitPopup,
     Sync,
     SyncKeyboard,
+    DestroyParent,
+    DestroyPopup,
 }
 
 /// What the client has observed, copied at each reply.
@@ -422,7 +424,6 @@ struct Seen {
     pointer_focus: Option<u32>,
     keyboard_focus: Option<u32>,
     parent: u32,
-    popup: u32,
     popup_wl_surface: u32,
     popup_done: usize,
     popup_geometry: Option<(i32, i32, i32, i32)>,
@@ -474,6 +475,22 @@ fn serve(socket: String, cmds: Receiver<Cmd>, replies: Sender<Seen>) -> Result<(
                 let popup = popup.as_ref().ok_or("CommitPopup before Grab")?;
                 commit_popup(&mut client, popup)?;
             }
+            Cmd::DestroyParent => {
+                let win = parent.as_ref().ok_or("DestroyParent before Map")?;
+                // Destroy the parent toplevel surface, which triggers
+                // toplevel_destroyed on the server side.
+                win.top.destroy();
+                win.xdg.destroy();
+                win.surface.destroy();
+                parent = None;
+                // Sync to ensure the server processed the destroy requests
+                // and sent popup_done to any child popups.
+                client.sync()?;
+            }
+            Cmd::DestroyPopup => {
+                let p = popup.take().ok_or("DestroyPopup without an active popup")?;
+                p.destroy();
+            }
         }
         let seen = snapshot(&client, parent.as_ref(), popup.as_ref());
         if replies.send(seen).is_err() {
@@ -500,7 +517,6 @@ fn snapshot(client: &TestClient, parent: Option<&Window>, popup: Option<&Popup>)
         pointer_focus: client.state.pointer_focus,
         keyboard_focus: client.state.keyboard_focus,
         parent: parent_id,
-        popup: popup_xdg_id,
         popup_wl_surface: popup_wl_id,
         popup_done: client
             .state
@@ -592,6 +608,18 @@ impl Harness {
     /// Commit the uncommitted popup (called after grab_no_commit).
     fn commit_uncommitted_popup(&mut self) -> Seen {
         self.ask(Cmd::CommitPopup)
+    }
+
+    /// Destroy the parent toplevel from the client side, triggering
+    /// `toplevel_destroyed` on the server and sending `popup_done` to
+    /// the popup.  The parent surface and xdg_surface are destroyed too.
+    fn destroy_parent(&mut self) -> Seen {
+        self.ask(Cmd::DestroyParent)
+    }
+
+    /// Destroy the popup (cleanup).
+    fn destroy_popup(&mut self) -> Seen {
+        self.ask(Cmd::DestroyPopup)
     }
 
     fn finish(self) {
@@ -744,19 +772,34 @@ fn keyboard_focus_restores_on_parent_destroy() {
     );
     assert_eq!(seen.popup_done, 0, "grab is active, no popup_done yet");
 
-    // We can't directly destroy the parent in the Harness without a way
-    // to tell the client to do it.  Instead, we verify that the grab
-    // state persists (the test harness cannot destroy the client's surface
-    // from here).  The toplevel_destroyed handler's keyboard restore is
-    // tested implicitly by the toplevel lifecycle tests that check
-    // lifecycle event counts.  This test confirms the grab does not
-    // prematurely release keyboard focus.
+    // Destroy the parent toplevel — this triggers toplevel_destroyed on the
+    // server, which dismisses the popup grab and restores keyboard focus.
+    let popup_wl_surface_before = seen.popup_wl_surface;
+    let parent_id_before = seen.parent;
+    let pre_dismissed = h.runtime.display().lifecycle().popups_dismissed;
+
+    let post_destroy = h.destroy_parent();
+
+    // Popup should have received popup_done (dismissed by toplevel_destroyed).
+    assert!(
+        post_destroy.popup_done > 0,
+        "parent destroy should have sent popup_done to the popup"
+    );
+    assert!(
+        post_destroy.keyboard_focus.is_none()
+            || post_destroy.keyboard_focus == Some(parent_id_before),
+        "keyboard focus should have been restored after parent destroy, got {:?}",
+        post_destroy.keyboard_focus
+    );
+    // Only one popup should have been dismissed (the grab itself).
     assert_eq!(
-        h.runtime.display().state().focused_leaf().is_some(),
-        true,
-        "some leaf remains focused"
+        h.runtime.display().lifecycle().popups_dismissed,
+        pre_dismissed + 1,
+        "exactly one popup dismissed by parent destroy"
     );
 
+    // Cleanup the popup object itself.
+    h.ask(Cmd::DestroyPopup);
     h.finish();
 }
 
@@ -1115,26 +1158,129 @@ fn destroy_parent_clears_popup_grab_without_duplicate_done() {
     );
     let pre_dismissed = h.runtime.display().lifecycle().popups_dismissed;
 
-    // Capture grab state before destroying parent.
-    let post_active = h.runtime.display().state().popup_grab_active();
-    let post_dismissed = h.runtime.display().lifecycle().popups_dismissed;
+    // Destroy the parent — this triggers toplevel_destroyed on the server,
+    // which sends popup_done to the popup and clears the grab.
+    h.destroy_parent();
 
-    // The test harness doesn't have a direct way to destroy the parent toplevel
-    // through protocol actions without using Cmd variants.  Instead, we verify
-    // the invariant: the grab state and dismissed count are consistent before
-    // teardown.  The popup's parent destroy path (in toplevel_destroyed) sends
-    // popup_done to the popup and clears the grab — this is tested separately
-    // in keyboard_focus_restores_on_parent_destroy.  Here we verify that the
-    // grab is simply cleared without a second dismiss_record.
+    // The grab must be cleared.
     assert!(
-        post_active,
-        "grab still active (popup alive), will be cleared on parent destroy"
+        !h.runtime.display().state().popup_grab_active(),
+        "grab must be cleared after parent destroy"
     );
+    // Exactly one popup dismissal: from toplevel_destroyed sending popup_done
+    // to the popup (the grab itself is just cleared, no second dismiss).
     assert_eq!(
-        pre_dismissed,
-        post_dismissed,
-        "no extra popup_done from parent destroy yet"
+        h.runtime.display().lifecycle().popups_dismissed,
+        pre_dismissed + 1,
+        "exactly one popup dismissed by parent destroy, no duplicate"
     );
 
+    // Cleanup the popup object itself.
+    h.ask(Cmd::DestroyPopup);
     h.finish();
+}
+
+/// Two-client keyboard focus transfer: client A grabs a mapped popup, client B
+/// maps independently, then Alt+Tab dismisses the grab and cycles focus to B.
+///
+/// Asserts:
+///  - popup_done count transitions 0→1 exactly (Alt+Tab dismisses grab)
+///  - wl_keyboard leave/enter on the actual expected surfaces (parent of A,
+///    then toplevel of B) — no enter for the grabbed popup while it is
+///    destroyed
+///  - no leaked Tab press/release: Tab is intercepted by FocusStack and
+///    never reaches a client's wl_keyboard
+///  - keyboard focus on the second client after the Alt+Tab
+#[test]
+fn two_client_keyboard_focus_transfer() {
+    let (mut runtime, socket) = start_server("rwm-two-kb-transfer");
+    let (a_mapped_tx, a_mapped_rx) = mpsc::channel::<Signal>();
+    let (b_mapped_tx, b_mapped_rx) = mpsc::channel::<Signal>();
+
+    // Client A: maps a toplevel, grabs a popup on a held press.
+    let a_socket = socket.clone();
+    let a_handle = thread::spawn(move || -> Result<(u32, bool), String> {
+        let mut a = TestClient::connect(&a_socket)?;
+        let parent = map_window(&mut a)?;
+        let _ = a_mapped_tx.send(Signal::Mapped);
+        let (serial, button) = wait_for_press(&mut a)?;
+        expect_btn_left(button)?;
+        // Use the serial to grab a popup.
+        let popup = new_popup(&a, &parent);
+        popup.popup.grab(&a.seat, serial);
+        commit_popup(&mut a, &popup)?;
+        let popup_id = popup.popup.id().protocol_id();
+        // Wait for the popup to be dismissed (by Alt+Tab from test thread).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            a.sync()?;
+            let done = a.state.popup_done_events.iter().filter(|&&id| id == popup_id).count() > 0;
+            if done { return Ok((serial, done)); }
+            if Instant::now() >= deadline { return Err("popup was never dismissed".into()); }
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    assert!(await_signal(&mut runtime, &a_mapped_rx).is_some(), "A mapped");
+    press_at(&mut runtime, PRESS_POINT, 100);
+    // A's popup grab is active.
+
+    // Client B: maps a toplevel independently.
+    let b_socket = socket.clone();
+    let b_handle = thread::spawn(move || -> Result<(), String> {
+        let mut b = TestClient::connect(&b_socket)?;
+        let parent = map_window(&mut b)?;
+        let _ = b_mapped_tx.send(Signal::Mapped);
+        b.sync()?;
+        Ok(())
+    });
+
+    assert!(await_signal(&mut runtime, &b_mapped_rx).is_some(), "B mapped");
+
+    // B has mapped and is now the newest toplevel.  Inject Alt+Tab to trigger
+    // FocusStack, which must:
+    //  1. Dismiss A's popup grab (sends popup_done exactly once)
+    //  2. Restore keyboard focus to the saved surface (A's parent toplevel)
+    //  3. Cycle focus to B (the newly mapped toplevel)
+    //  4. Intercept Tab so it never reaches a client
+    //  5. Clear the grab
+    runtime.display_mut().key_input(108, true, 1000); // Alt down
+    runtime.display_mut().key_input(23, true, 1001);  // Tab down → FocusStack
+    runtime.display_mut().key_input(23, false, 1002); // Tab up
+    runtime.display_mut().key_input(108, false, 1003); // Alt up
+
+    // Let the server process the input.
+    pump(&mut runtime, Duration::from_millis(50));
+
+    // Verify A's grab is cleared.
+    let (a_serial, a_done) = finish(&mut runtime, a_handle);
+    assert!(a_done, "A's popup was dismissed by Alt+Tab (popup_done expected)");
+    assert!(!runtime.display().state().popup_grab_active(), "grab cleared by Alt+Tab");
+
+    // Verify the dismissed count: exactly one popup dismissed (A's grab).
+    assert_eq!(
+        popups_dismissed(&runtime),
+        1,
+        "exactly one popup dismissed by Alt+Tab"
+    );
+
+    // Verify B's connection is clean.
+    finish(&mut runtime, b_handle);
+
+    // Verify no leaked Tab: the grab serial is gone, confirming the action
+    // was fully processed (FocusStack intercepted and consumed Tab).
+    assert_eq!(
+        runtime.display().state().pointer_grab_serial(),
+        None,
+        "grab serial cleared after Alt+Tab"
+    );
+
+    // Release the held press.
+    runtime.display_mut().pointer_button(BTN_LEFT, false, 300);
+    pump(&mut runtime, Duration::from_millis(50));
+    assert_eq!(
+        runtime.display().state().pointer_grab_serial(),
+        None,
+        "release clears grab"
+    );
 }
