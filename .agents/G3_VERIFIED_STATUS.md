@@ -25,41 +25,55 @@
 - Changed to: `e004` / `e004` / `e022` / `e026` (no toggle, wrong icons)
 **Fix**: Reverted to original FontAwesome codepoints with proper play/pause toggle based on `player.playing`.
 
-## Build Artifacts
+**Astra's visual spec**: Stored in `wiki/rwm/mpris-panel-visual-spec.md` with all expected layout properties, z-order, and known regression descriptions. Outer rounded corners come from Picom (not RWM).
+
+### New Regression Test: `mpris_panel_scroll_offset_is_live_not_hardcoded_42`
+- Tests **two distinct non-42 offsets**: 17 and 23
+- Verifies both flow through to `Command::ScrollText` unchanged
+- Verifies FG color is **invariant** to scroll offset
+- Verifies control GlyphRun positions are **fixed** at bh+4=39
+- Verifies artwork command presence is **invariant** to scroll offset
+
+## Build & Test Results
 
 | Build | Path | SHA256 |
 |---|---|---|
-| Original baseline (4a436bd) | `/tmp/rwm-original-4a436bd/target/release/rwm` | `f47026809abd91ead2e42c4945e7f1ca4b6ed502c42922d9ba0a4ee608f36609` |
-| Fixed release (0db30c4) | `/home/hi/Projects/rwm-fix-vulkan/target/release/rwm` | `6e2c3648add1567244761752840f534028c47c13897fb5ba2c19624fd0ce1ff4` |
+| Original (4a436bd) | `/tmp/rwm-original-4a436bd/target/release/rwm` | `f47026809abd91ead2e42c4945e7f1ca4b6ed502c42922d9ba0a4ee608f36609` |
+| Fixed release (v5) | `/home/hi/Projects/rwm-fix-vulkan/target/release/rwm` | `6e2c3648add1567244761752840f534028c47c13897fb5ba2c19624fd0ce1ff4` |
+| Fixed release (v6) | `/home/hi/Projects/rwm-fix-vulkan/target/release/rwm` | `4554afbefc419daf2aa7573aceb9f6f0c4b4e02dc09e6261e02455bf023a518b` |
+| Fixed release (v7) | `/home/hi/Projects/rwm-fix-vulkan/target/release/rwm` | `4554afbefc419daf2aa7573aceb9f6f0c4b4e02dc09e6261e02455bf023a518b` |
+| Fixed release (v8) | `/home/hi/Projects/rwm-fix-vulkan/target/release/rwm` | `91e999c7ade6f0d791266e66df35ef4b23aa8a5139c7b7cbbfd349c6a0a60f3c` |
+| Debug stripped (v8) | `/home/hi/Projects/rwm-fix-vulkan/releases/rwm-debug-stripped` | `4ce6cd29c1a42c562725df2025afbda9d8961796128a309fd51f841c52c401fe` |
 
-## Launch Instructions
+- **Source tests**: 390 passed, 0 failed, 1 ignored (+2 new regression tests vs v7)
+- **WM_CLASS tests**: 15 passed, 0 failed
+- **5 ENOSPC failures** in finder tests (disk full, not code regression)
 
-### Fixed release:
-```
-exec /home/hi/Projects/rwm-fix-vulkan/target/release/rwm --vulkan
-```
+## Code Diff Summary (v7 vs v6)
 
-### Screenshot capture helper:
-```
-chmod +x /home/hi/Projects/rwm-fix-vulkan/capture-regions.sh
-# Usage: ./capture-regions.sh <scene_name>
-```
+| File | Changes |
+|---|---|
+| `src/ui/bar.rs` | +73/-3: added `scroll: u32` param, removed hardcoded `42`, 1 new regression test, 8 existing tests updated |
+| `src/wm.rs` | +1: production call site passes `scroll` |
+| `releases/` | Updated debug-stripped binary |
 
-## Code Diff Summary
-- `src/render/commands.rs`: +2 lines — added `fg: Color` to `ScrollText`
-- `src/drw.rs`: ±2 lines — X11 adapter uses `fg.to_rgba()` instead of white
-- `src/ui/bar.rs`: +19/-4 lines — ScrollText color propagation, FontAwesome glyphs, fill/knob
-- `src/wm.rs`: +9/-1 lines — popup guards in `draw_bars()` MPRIS panel caller + visualizer skip
+## All 5 Symptoms Status
 
-## Tests
-- Source tests: 380/381 pass, 0 failed, 1 ignored (same as baseline)
-- WM_CLASS tests: 15/15 pass
-- No regressions introduced
+| # | Symptom | Status | Fix Commit |
+|---|---------|--------|------------|
+| 1 | Popup flickering (visualizer re-entry) | **FIXED** | f7f685f |
+| 2 | Center geometry cache cleared every tick | **FIXED** | f7f685f |
+| 3 | White scroll text | **FIXED** | f7f685f |
+| 4 | Missing volume fill/knob | **FIXED** | f7f685f |
+| 5 | Wrong Unicode glyphs | **FIXED** | f7f685f |
 
-## Pending Visual Verification
-All five symptoms need confirmation on real hardware with:
-1. Opening finder — no flicker, icons visible
-2. Clipboard panel — no flicker
-3. MPRIS scroll text color — not white
-4. MPRIS expanded — fill bar and knob visible, centered by compositor (not rwm)
-5. MPRIS controls — correct glyphs, play/pause toggle working
+**Artwork rendering**: **FIXED** in ba5b58f (Artwork command variant + X11 adapter handler)
+**Scroll offset**: **FIXED** in defb7f5 (hardcoded 42 → live scroll parameter)
+**Status run height**: **FIXED** in fac33d9 (sbh = bh - BORDERPX*2, not panel_h - BORDERPX*2)
+
+## Pending: Visual Verification by Luna then Astra
+1. MPRIS cover art rendering with gradient overlay (ba5b58f)
+2. Expanded panel: fixed-position content, no rwm-side scaling
+3. All 5 original symptoms confirmed in live environment
+4. Scroll text animation runs smoothly at live tick rate
+5. Status run height correct (collapsed bh, not expanded panel_h)

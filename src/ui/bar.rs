@@ -1135,8 +1135,11 @@ pub(crate) fn mpris_panel_commands(
         opacity: 1.0,
     });
 
-    // Status runs.
-    let sbh = panel_h - BORDERPX * 2;
+    // Status runs: use collapsed-bar height (bh, not panel_h) so the
+    // top row stays at original collapsed height and doesn't encroach
+    // on the lower slider row.  Original mpris_panel used sbh = bh -
+    // BORDERPX*2, same as the regular bar.
+    let sbh = bh - BORDERPX * 2;
     let y = BORDERPX + VERTPADBAR / 2;
     let content_h = sbh - VERTPADBAR;
     let mut x = HORIZPADBAR / 2;
