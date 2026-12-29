@@ -165,6 +165,16 @@ pub enum Action {
     Spawn(&'static str),
 }
 
+/// Actions supported by the Wayland implementation.  Unsupported actions
+/// are forwarded to the client so they are not silently dropped by a
+/// binding match.
+impl Action {
+    /// Returns `true` if this compositor handles this action natively.
+    pub fn is_wayland_supported(self) -> bool {
+        matches!(self, Action::FocusStack(_) | Action::KillClient)
+    }
+}
+
 /// A single keybinding: modifier mask, keysym, and action.
 #[derive(Clone, Copy, Debug)]
 pub struct Key {

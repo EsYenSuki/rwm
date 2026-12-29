@@ -249,6 +249,17 @@ pub struct RwmState {
     /// Keycodes (XKB, evdev + 8) whose press was consumed by a binding.  Their
     /// release is consumed too, so a client never sees half a key pair.
     intercepted_keys: HashSet<u32>,
+    /// Active popup grab: the popup surface, its seat and the serial from
+    /// the grab request.  Used to dismiss the popup when the pointer
+    /// leaves the grab area.
+    popup_grab: Option<PopupGrab>,
+}
+
+/// Tracks an active xdg-popup grab.
+struct PopupGrab {
+    surface: ObjectId,
+    seat: ObjectId,
+    serial: u32,
 }
 
 impl RwmState {
@@ -310,6 +321,7 @@ impl RwmState {
             next_leaf: 1,
             bindings: crate::core::actions::bindings(),
             intercepted_keys: HashSet::new(),
+            popup_grab: None,
         })
     }
 
@@ -414,8 +426,10 @@ impl RwmState {
         Some((surface, (rect.x as f64, rect.y as f64).into()))
     }
 
-    /// Keyboard input.  Bound keys run their shared action and are never
-    /// forwarded to the client; a bound press also swallows its release.
+    /// Keyboard input.  Bound keys whose action is supported by Wayland run
+    /// their shared action and are never forwarded to the client; a bound
+    /// press also swallows its release.  Unsupported actions are forwarded
+    /// to the client so they are not silently dropped.
     pub fn key_input(&mut self, code: u32, pressed: bool, time: u32) {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
@@ -444,12 +458,16 @@ impl RwmState {
                         .find(|key| key.keysym == sym && key.mods == mask)
                         .map(|key| key.action)
                 });
+                // Only intercept keys that trigger actions supported by this
+                // Wayland implementation.  Unsupported actions (View, Tag,
+                // Spawn, …) are forwarded to the client so they are not
+                // silently dropped.
                 match action {
-                    Some(action) => {
+                    Some(action) if action.is_wayland_supported() => {
                         rwm.intercepted_keys.insert(code);
                         FilterResult::Intercept(Some(action))
                     }
-                    None => FilterResult::Forward,
+                    _ => FilterResult::Forward,
                 }
             },
         );
@@ -487,6 +505,11 @@ impl RwmState {
         let location: Point<f64, Logical> = (x, y).into();
         let focus = self.surface_at(location);
         let serial = SERIAL_COUNTER.next_serial();
+        // Dismiss any active popup grab — if the pointer is no longer
+        // inside the grabbed popup's area.
+        if self.dismiss_active_popup_grab() {
+            pointer.frame(self);
+        }
         pointer.motion(self, focus, &MotionEvent { location, serial, time });
         pointer.frame(self);
     }
@@ -508,6 +531,48 @@ impl RwmState {
         let serial = SERIAL_COUNTER.next_serial();
         pointer.button(self, &ButtonEvent { serial, time, button, state });
         pointer.frame(self);
+    }
+
+    /// Dismiss any active popup grab and send `popup_done` to the grabbed
+    /// surface when the pointer is no longer inside it.  Returns true if
+    /// the popup was dismissed.
+    fn dismiss_active_popup_grab(&mut self) -> bool {
+        let Some(PopupGrab { surface: grab_surface, seat: grab_seats, serial: grab_serial }) =
+            self.popup_grab.take()
+        else {
+            return false;
+        };
+        let Some(pointer) = self.seat.get_pointer() else {
+            return true;
+        };
+        let loc = pointer.current_location();
+        let hit = self.leaf_at(loc);
+        if let Some((leaf, _)) = hit {
+            // If the grab was on a popup surface that maps to a different
+            // leaf, dismiss.  Otherwise restore the grab.
+            if !self.has_popup_leaf(leaf, &grab_surface) {
+                return true;
+            }
+            self.popup_grab = Some(PopupGrab {
+                surface: grab_surface,
+                seat: grab_seats,
+                serial: grab_serial,
+            });
+            return false;
+        }
+        // Pointer is not over any tiled surface — dismiss.
+        true
+    }
+
+    /// Whether a popup surface (`popup_surface_id`) maps to the given leaf.
+    fn has_popup_leaf(&self, leaf: LeafId, popup_surface_id: &ObjectId) -> bool {
+        self.xdg_shell
+            .popup_surfaces()
+            .iter()
+            .any(|popup| {
+                popup.wl_surface().id() == *popup_surface_id
+                    && self.leaf_by_surface.get(&popup.wl_surface().id()) == Some(&leaf)
+            })
     }
 
     /// Brings a toplevel's workspace state in line with its buffer and parent.
@@ -727,16 +792,35 @@ impl smithay::wayland::shell::xdg::XdgShellHandler for RwmState {
         }
     }
 
-    fn popup_destroyed(&mut self, _surface: smithay::wayland::shell::xdg::PopupSurface) {
+    fn popup_destroyed(&mut self, surface: smithay::wayland::shell::xdg::PopupSurface) {
         self.tracker.record(LifecycleEvent::PopupDestroyed);
+        // Clear the grab if this popup was the grabbed one.
+        if let Some(ref grab) = self.popup_grab {
+            if grab.surface == surface.wl_surface().id() {
+                self.popup_grab = None;
+            }
+        }
     }
 
     fn grab(
         &mut self,
-        _surface: smithay::wayland::shell::xdg::PopupSurface,
-        _seat: smithay::reexports::wayland_server::protocol::wl_seat::WlSeat,
-        _serial: smithay::utils::Serial,
+        surface: smithay::wayland::shell::xdg::PopupSurface,
+        seat: smithay::reexports::wayland_server::protocol::wl_seat::WlSeat,
+        serial: smithay::utils::Serial,
     ) {
+        // Per xdg-shell protocol: serial must be non-zero (matches a configure).
+        let serial_u32 = u32::from(serial);
+        if serial_u32 == 0 {
+            surface.send_popup_done();
+            return;
+        }
+
+        let surface_id = surface.wl_surface().id();
+        self.popup_grab = Some(PopupGrab {
+            surface: surface_id,
+            seat: seat.id(),
+            serial: serial_u32,
+        });
     }
 
     fn reposition_request(
@@ -772,6 +856,20 @@ impl smithay::wayland::shell::xdg::XdgShellHandler for RwmState {
         for popup in children {
             popup.send_popup_done();
             self.tracker.record(LifecycleEvent::PopupDismissed);
+        }
+        // Any grab on a popup under this parent is invalidated.
+        if let Some(ref grab) = self.popup_grab {
+            if let Some(grab_parent) = self
+                .xdg_shell
+                .popup_surfaces()
+                .iter()
+                .find(|p| p.wl_surface().id() == grab.surface)
+                .and_then(|p| p.get_parent_surface())
+            {
+                if grab_parent == wl {
+                    self.popup_grab = None;
+                }
+            }
         }
         if let Some(leaf) = self.leaf_by_surface.remove(&wl.id()) {
             if self.workspace.unmap(leaf) {
