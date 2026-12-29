@@ -101,31 +101,14 @@ fn monitor_rects(conn: &RustConnection, root: Window, screen: Rect) -> Result<Ve
     Ok(rects)
 }
 
-fn main() -> Result {
-    // `--vulkan` selects the Vulkan zero-copy (DRI3/DMABUF) rendering backend.
-    // Other arguments are shell commands started at launch, e.g. `rwm --vulkan xterm "firefox"`.
-    let mut vulkan = false;
-    let mut cmds = Vec::new();
-    for arg in env::args().skip(1) {
-        if arg == "--vulkan" {
-            vulkan = true;
-        } else if arg == "--help" || arg == "-h" {
-            eprintln!("Usage: rwm [--vulkan] [command ...]");
-            eprintln!("  --vulkan  Use Vulkan zero-copy (DRI3 DMA-BUF) rendering backend");
-            return Ok(());
-        } else {
-            cmds.push(arg);
-        }
-    }
-    crate::config::set_vulkan_backend(vulkan);
+/// X11 event loop — existing behaviour, unchanged.
+fn run_x11(cmds: &[String], vulkan: bool) -> Result {
     if vulkan {
         eprintln!("rwm: Vulkan backend requested (--vulkan), using zero-copy DRI3 DMA-BUF surface path");
     }
     for cmd in cmds {
-        wm::spawn(&cmd)?;
+        wm::spawn(cmd)?;
     }
-    // One Xlib display serves cursors, fonts and all drawing. x11rb handles
-    // window management on its own connection, as in AnDWM's single `dpy`.
     unsafe {
         x11::xlib::XInitThreads();
         for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
@@ -157,17 +140,9 @@ fn main() -> Result {
     let rects = monitor_rects(&conn, root, screen)?;
     let mut wm = Wm::new(conn, root, rects, min_kc, max_kc)?;
     finder::prewarm_icons();
-    // `next_tick()` returns a deadline relative to the moment it is called, so
-    // keep the one computed after the last refresh instead of asking again at
-    // the top of every loop. Otherwise the BAR_TICK deadline is always 16 ms in
-    // the future and only the stale 1 s status deadline can trigger a refresh.
     let mut next_refresh = wm.next_tick();
 
-
     loop {
-        // A signal interrupts poll() with EINTR; check the flag on every turn
-        // so Drop can reparent tray icons back to root before the connection
-        // closes. Without this, `kill rwm` would strand them in the tray window.
         if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
             break;
         }
@@ -186,13 +161,8 @@ fn main() -> Result {
             }
             event = next;
         }
-        // Pointer crossings, fullscreen toggles and tag changes can all change
-        // whether the pointer's monitor is fullscreen. Apply that before the
-        // refresh/deadline check so the 60 fps bar tick stops or resumes on the
-        // same loop iteration as the event, not a tick later.
         wm.sync_bar_suspended();
         if wm.restart {
-            // exec() does not run Drop, so release grabs and bar windows first.
             wm.shutdown();
             let exe = env::current_exe()?;
             let err = Command::new(exe).args(env::args().skip(1)).exec();
@@ -206,15 +176,206 @@ fn main() -> Result {
             wm.refresh()?;
             next_refresh = wm.next_tick();
         }
-        // Handlers and refresh queue X requests (bar redraws, selection
-        // replies). The wait below only polls the socket, so flush first or a
-        // reply can sit in x11rb's buffer until an unrelated later request
-        // flushes it, delaying the client waiting on it.
         wm.conn.flush()?;
-        // All animated bar values advance on the single deadline refresh()
-        // just computed. Block on the X connection until then or an event.
         wm.wait_event_with_touchpad(next_refresh.saturating_duration_since(Instant::now()))?;
         wm.present_ready_frames()?;
     }
     Ok(())
+}
+
+/// Validate Wayland-specific startup options that are not supported yet.
+///
+/// The compositor renderer is GLES in Phase 4; internal RWM bar/UI Vulkan is
+/// pending, so `--vulkan` on Wayland must fail explicitly instead of silently
+/// ignoring the flag or touching X11.
+fn validate_wayland_startup(vulkan: bool, cmds: &[String]) -> std::result::Result<(), String> {
+    if vulkan {
+        return Err(
+            "--vulkan is not supported on the Wayland backend yet: the hybrid UI \
+             (GLES compositor with Vulkan bar/widgets) is not implemented; omit --vulkan"
+                .into(),
+        );
+    }
+    if let Some(cmd) = cmds.first() {
+        return Err(format!(
+            "Wayland backend cannot spawn startup command '{cmd}' yet"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "wayland")]
+fn run_wayland(cmds: &[String], vulkan: bool) -> Result {
+    use platform::wayland::{WaylandPlatform, WaylandRuntime};
+
+    validate_wayland_startup(vulkan, cmds)?;
+    // Compositor scene is GLES-only in Phase 4; do not enable X11/bar Vulkan.
+    crate::config::set_vulkan_backend(false);
+
+    let platform = WaylandPlatform::new(None).map_err(|e| e.to_string())?;
+    let socket_path = platform
+        .socket_path()
+        .map(std::path::Path::to_path_buf)
+        .ok_or("Wayland display has no listening socket path")?;
+    eprintln!(
+        "rwm: Wayland compositor listening on {}",
+        socket_path.display()
+    );
+
+    unsafe {
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::signal(
+                sig,
+                on_shutdown_signal as *const () as libc::sighandler_t,
+            );
+        }
+    }
+
+    let display = platform.into_display();
+    let mut runtime = WaylandRuntime::new(display)?;
+    runtime.run_until(|| SHUTDOWN_REQUESTED.load(Ordering::SeqCst))?;
+    eprintln!("rwm: Wayland compositor shutting down");
+    Ok(())
+}
+
+#[cfg(not(feature = "wayland"))]
+fn run_wayland(_cmds: &[String], _vulkan: bool) -> Result {
+    Err(
+        "Wayland backend requested but the `wayland` feature is not enabled; \
+         rebuild with `--features wayland` or use `--backend x11`"
+            .into(),
+    )
+}
+
+fn print_usage() {
+    eprintln!("Usage: rwm [--backend x11|wayland] [--vulkan] [command ...]");
+    eprintln!("  --backend x11|wayland  Select display backend (default: x11)");
+    eprintln!("  --vulkan               Use Vulkan zero-copy (DRI3 DMA-BUF) rendering");
+}
+
+/// Parsed command line. `--vulkan` is orthogonal to `--backend`, so both are
+/// accepted in any order and anything else is a startup command (X11 only).
+#[derive(Debug, PartialEq, Eq)]
+struct Cli {
+    backend: platform::Backend,
+    vulkan: bool,
+    help: bool,
+    cmds: Vec<String>,
+}
+
+fn parse_cli(args: &[String]) -> std::result::Result<Cli, String> {
+    let (backend, remaining) = platform::parse_backend(args)?;
+    let mut cli = Cli {
+        backend,
+        vulkan: false,
+        help: false,
+        cmds: Vec::new(),
+    };
+    for arg in remaining {
+        match arg.as_str() {
+            "--vulkan" => cli.vulkan = true,
+            "--help" | "-h" => cli.help = true,
+            _ => cli.cmds.push(arg),
+        }
+    }
+    Ok(cli)
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+
+    let cli = match parse_cli(&args) {
+        Ok(cli) => cli,
+        Err(err) => {
+            eprintln!("rwm: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    if cli.help {
+        print_usage();
+        return;
+    }
+
+    let result: Result = match cli.backend {
+        platform::Backend::X11 => {
+            crate::config::set_vulkan_backend(cli.vulkan);
+            run_x11(&cli.cmds, cli.vulkan)
+        }
+        platform::Backend::Wayland => run_wayland(&cli.cmds, cli.vulkan),
+    };
+
+    if let Err(e) = result {
+        eprintln!("rwm: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn vulkan_and_backend_are_order_independent() {
+        let expected = Cli {
+            backend: platform::Backend::Wayland,
+            vulkan: true,
+            help: false,
+            cmds: Vec::new(),
+        };
+        for order in [
+            args(&["--backend", "wayland", "--vulkan"]),
+            args(&["--vulkan", "--backend", "wayland"]),
+            args(&["--backend=wayland", "--vulkan"]),
+            args(&["--vulkan", "--backend=wayland"]),
+        ] {
+            assert_eq!(parse_cli(&order).unwrap(), expected, "order {order:?}");
+        }
+    }
+
+    #[test]
+    fn x11_defaults_are_preserved_without_flags() {
+        let cli = parse_cli(&args(&["xterm", "firefox"])).unwrap();
+        assert_eq!(cli.backend, platform::Backend::X11);
+        assert!(!cli.vulkan);
+        assert_eq!(cli.cmds, args(&["xterm", "firefox"]));
+    }
+
+    #[test]
+    fn x11_vulkan_keeps_commands_in_order() {
+        let cli = parse_cli(&args(&["--vulkan", "xterm", "--backend", "x11", "app"])).unwrap();
+        assert_eq!(cli.backend, platform::Backend::X11);
+        assert!(cli.vulkan);
+        assert_eq!(cli.cmds, args(&["xterm", "app"]));
+    }
+
+    #[test]
+    fn invalid_backend_is_rejected_before_startup() {
+        assert!(parse_cli(&args(&["--backend", "drm"])).is_err());
+        assert!(parse_cli(&args(&["--vulkan", "--backend"])).is_err());
+    }
+
+    #[test]
+    fn wayland_vulkan_is_explicitly_unsupported() {
+        let err = validate_wayland_startup(true, &[]).unwrap_err();
+        assert!(err.contains("--vulkan"), "unexpected error: {err}");
+        assert!(err.contains("GLES"), "unexpected error: {err}");
+        assert!(err.contains("hybrid UI"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn wayland_startup_commands_are_explicitly_unsupported() {
+        let cmds = vec!["xterm".to_string()];
+        let err = validate_wayland_startup(false, &cmds).unwrap_err();
+        assert!(err.contains("xterm"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn wayland_default_startup_is_valid() {
+        assert!(validate_wayland_startup(false, &[]).is_ok());
+    }
 }
