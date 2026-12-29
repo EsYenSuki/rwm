@@ -21,6 +21,8 @@ use smithay_client_toolkit::shm::{raw::RawPool, Shm};
 use crate::platform::wayland::display::{LifecycleEvent, SeatInput, WaylandDisplay};
 use crate::platform::wayland::event::WaylandRuntime;
 
+mod fullscreen;
+
 use wayland_client::globals::{registry_queue_init, Global, GlobalListContents};
 use smithay_client_toolkit::reexports::protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
@@ -34,6 +36,8 @@ use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum
 
 /// `XDG_TOPLEVEL_STATE_ACTIVATED` from the xdg-shell protocol.
 const XDG_TOPLEVEL_STATE_ACTIVATED: u32 = 4;
+/// `XDG_TOPLEVEL_STATE_FULLSCREEN` from the xdg-shell protocol.
+const XDG_TOPLEVEL_STATE_FULLSCREEN: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ToplevelSeen {
@@ -50,6 +54,8 @@ struct ClientState {
     surface_serial_log: HashMap<u32, Vec<u32>>,
     /// Latest configure seen per xdg_toplevel protocol id.
     toplevel_configures: HashMap<u32, ToplevelSeen>,
+    /// Latest fullscreen state seen per xdg_toplevel protocol id.
+    toplevel_fullscreen: HashMap<u32, bool>,
     /// Number of configure events per xdg_surface protocol id.
     surface_configure_counts: HashMap<u32, usize>,
     /// Latest (x, y, width, height) per xdg_popup protocol id.
@@ -187,10 +193,15 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
             states,
         } = event
         {
-            let activated = states.chunks_exact(4).any(|chunk| {
-                u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
-                    == XDG_TOPLEVEL_STATE_ACTIVATED
-            });
+            let has = |wanted: u32| {
+                states.chunks_exact(4).any(|chunk| {
+                    u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) == wanted
+                })
+            };
+            let activated = has(XDG_TOPLEVEL_STATE_ACTIVATED);
+            state
+                .toplevel_fullscreen
+                .insert(proxy.id().protocol_id(), has(XDG_TOPLEVEL_STATE_FULLSCREEN));
             state.toplevel_configures.insert(
                 proxy.id().protocol_id(),
                 ToplevelSeen {

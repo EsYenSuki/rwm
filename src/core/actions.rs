@@ -171,7 +171,10 @@ pub enum Action {
 impl Action {
     /// Returns `true` if this compositor handles this action natively.
     pub fn is_wayland_supported(self) -> bool {
-        matches!(self, Action::FocusStack(_) | Action::KillClient)
+        matches!(
+            self,
+            Action::FocusStack(_) | Action::KillClient | Action::ToggleFullScreen
+        )
     }
 }
 

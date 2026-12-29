@@ -263,6 +263,9 @@ pub struct RwmState {
     /// XKB keycodes whose press was consumed by a binding.  Their release is
     /// consumed too, so a client never sees half a key pair.
     intercepted_keys: HashSet<Keycode>,
+    /// The single toplevel that owns the output in fullscreen, if any.  The
+    /// tiling tree is untouched, so exiting restores the normal layout.
+    fullscreen: Option<LeafId>,
     /// Active popup grab: the popup surface, its seat and the serial from
     /// the grab request.  Used to dismiss the popup when the pointer
     /// leaves the grab area.
@@ -335,6 +338,7 @@ impl RwmState {
             next_leaf: 1,
             bindings: crate::core::actions::bindings(),
             intercepted_keys: HashSet::new(),
+            fullscreen: None,
             popup_grab: None,
         })
     }
@@ -366,6 +370,17 @@ impl RwmState {
         self.workspace.focused()
     }
 
+    /// Toplevel currently owning the output in fullscreen, if any.
+    pub fn fullscreen_leaf(&self) -> Option<LeafId> {
+        self.fullscreen
+    }
+
+    /// Leaf whose surface holds pointer focus, if any.
+    pub fn pointer_focus_leaf(&self) -> Option<LeafId> {
+        let surface = self.seat.get_pointer()?.current_focus()?;
+        self.leaf_by_surface.get(&surface.id()).copied()
+    }
+
     /// Recompute tiled geometry and send configure only where size or
     /// activation changed.  Configures are queued and flushed by the runtime.
     fn reflow(&mut self) {
@@ -375,10 +390,16 @@ impl RwmState {
             let Some(&leaf) = self.leaf_by_surface.get(&toplevel.wl_surface().id()) else {
                 continue;
             };
-            let size = layout
-                .iter()
-                .find(|(id, _)| *id == leaf)
-                .map(|(_, rect)| (rect.w as i32, rect.h as i32));
+            let fullscreen = self.fullscreen == Some(leaf);
+            let size = if fullscreen {
+                let area = tiling_area();
+                Some((area.w as i32, area.h as i32))
+            } else {
+                layout
+                    .iter()
+                    .find(|(id, _)| *id == leaf)
+                    .map(|(_, rect)| (rect.w as i32, rect.h as i32))
+            };
             let activated = focused == Some(leaf);
             toplevel.with_pending_state(|state| {
                 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
@@ -388,12 +409,41 @@ impl RwmState {
                 } else {
                     state.states.unset(xdg_toplevel::State::Activated);
                 }
+                if fullscreen {
+                    state.states.set(xdg_toplevel::State::Fullscreen);
+                } else {
+                    state.states.unset(xdg_toplevel::State::Fullscreen);
+                }
             });
             if toplevel.send_pending_configure().is_some() {
                 self.tracker.record(LifecycleEvent::ConfigureSent);
             }
         }
         self.sync_keyboard_focus();
+    }
+
+    /// Puts `leaf` in or out of fullscreen.  Entering replaces any previous
+    /// fullscreen leaf, which goes back to its tiled size on the same reflow.
+    fn set_fullscreen(&mut self, leaf: LeafId, enabled: bool) {
+        let next = if enabled {
+            Some(leaf)
+        } else if self.fullscreen == Some(leaf) {
+            None
+        } else {
+            return;
+        };
+        if next != self.fullscreen {
+            self.fullscreen = next;
+            self.reflow();
+        }
+    }
+
+    /// Super+F: toggles fullscreen on the keyboard-focused leaf.
+    fn toggle_fullscreen(&mut self) {
+        if let Some(leaf) = self.workspace.focused() {
+            let enabled = self.fullscreen != Some(leaf);
+            self.set_fullscreen(leaf, enabled);
+        }
     }
 
     /// Hands keyboard focus to the workspace's focused toplevel.  Smithay sends
@@ -423,14 +473,19 @@ impl RwmState {
     /// Tiled leaf whose rectangle contains `point`, with that rectangle.
     /// Untiled (transient) toplevels have no rectangle and are not hit-tested.
     fn leaf_at(&self, point: Point<f64, Logical>) -> Option<(LeafId, Rect)> {
+        let contains = |rect: &Rect| {
+            let (x0, y0) = (rect.x as f64, rect.y as f64);
+            let (x1, y1) = (x0 + rect.w as f64, y0 + rect.h as f64);
+            point.x >= x0 && point.x < x1 && point.y >= y0 && point.y < y1
+        };
+        if let Some(leaf) = self.fullscreen {
+            let area = tiling_area();
+            return contains(&area).then_some((leaf, area));
+        }
         self.workspace
             .layout(tiling_area(), &Gaps::default())
             .into_iter()
-            .find(|(_, rect)| {
-                let (x0, y0) = (rect.x as f64, rect.y as f64);
-                let (x1, y1) = (x0 + rect.w as f64, y0 + rect.h as f64);
-                point.x >= x0 && point.x < x1 && point.y >= y0 && point.y < y1
-            })
+            .find(|(_, rect)| contains(rect))
     }
 
     /// Pointer focus for `point`: the surface and its origin in compositor space.
@@ -499,6 +554,7 @@ impl RwmState {
                     self.reflow();
                 }
             }
+            Action::ToggleFullScreen => self.toggle_fullscreen(),
             Action::KillClient => {
                 if let Some(toplevel) = self
                     .workspace
@@ -609,6 +665,10 @@ impl RwmState {
         };
         let mut changed = false;
         if !surface_has_buffer(surface) {
+            if self.fullscreen == Some(leaf) {
+                self.fullscreen = None;
+                changed = true;
+            }
             if self.workspace.unmap(leaf) {
                 self.tracker.record(LifecycleEvent::SurfaceUnmapped);
                 changed = true;
@@ -857,6 +917,22 @@ impl smithay::wayland::shell::xdg::XdgShellHandler for RwmState {
         self.tracker.record(LifecycleEvent::ConfigureAcked);
     }
 
+    fn fullscreen_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
+    ) {
+        if let Some(&leaf) = self.leaf_by_surface.get(&surface.wl_surface().id()) {
+            self.set_fullscreen(leaf, true);
+        }
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        if let Some(&leaf) = self.leaf_by_surface.get(&surface.wl_surface().id()) {
+            self.set_fullscreen(leaf, false);
+        }
+    }
+
     fn toplevel_destroyed(&mut self, surface: smithay::wayland::shell::xdg::ToplevelSurface) {
         self.tracker.record(LifecycleEvent::ToplevelDestroyed);
         let wl = surface.wl_surface().clone();
@@ -886,6 +962,9 @@ impl smithay::wayland::shell::xdg::XdgShellHandler for RwmState {
             }
         }
         if let Some(leaf) = self.leaf_by_surface.remove(&wl.id()) {
+            if self.fullscreen == Some(leaf) {
+                self.fullscreen = None;
+            }
             if self.workspace.unmap(leaf) {
                 self.tracker.record(LifecycleEvent::SurfaceUnmapped);
             }
