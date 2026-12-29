@@ -1495,69 +1495,76 @@ fn run_pointer_test_client(
 /// Single-window Alt+Tab: no focus change expected.  The client creates
 /// a single window, blocks in the event loop, and the test verifies via
 /// server state.
-fn run_alt_tab_single_client(path: String) -> Result<(), String> {
+fn run_alt_tab_single_client(
+    path: String,
+    reports: &std::sync::mpsc::Sender<Result<(), String>>,
+) -> Result<(), String> {
     let mut client = TestClient::connect(&path)?;
 
     let win = client.create_window()?;
     client.ack_latest(&win.xdg)?;
     client.attach_buffer(&win.surface)?;
     client.sync()?;
+    reports.send(Ok(())).map_err(|_| "main thread stopped".to_string())?;
 
-    // Block — test verifies server state instead of client state.
-    loop {
-        client.queue.blocking_dispatch(&mut client.state).expect("client dispatch");
-    }
+    // Block until the server drops the socket at test teardown.
+    while client.queue.blocking_dispatch(&mut client.state).is_ok() {}
+    Ok(())
 }
 
 /// Unmodified Tab (no Alt): should not trigger any binding.  The client
 /// creates a single window, blocks in the event loop, and the test verifies
 /// via server state.
-fn run_nobind_client(path: String) -> Result<(), String> {
+fn run_nobind_client(
+    path: String,
+    reports: &std::sync::mpsc::Sender<Result<(), String>>,
+) -> Result<(), String> {
     let mut client = TestClient::connect(&path)?;
 
     let win = client.create_window()?;
     client.ack_latest(&win.xdg)?;
     client.attach_buffer(&win.surface)?;
     client.sync()?;
+    reports.send(Ok(())).map_err(|_| "main thread stopped".to_string())?;
 
-    // Block — test verifies server state instead of client state.
+    // Block until the server drops the socket at test teardown.
+    while client.queue.blocking_dispatch(&mut client.state).is_ok() {}
+    Ok(())
+}
+
+// ─── Test entries ─────────────────────────────────────────────────────────
+
+/// Drives the server until the client reports on `reports`.  Client errors,
+/// a client that exits without reporting, server dispatch errors and the
+/// deadline all fail the test.
+fn pump_until_report<T: std::fmt::Debug>(
+    runtime: &mut WaylandRuntime,
+    reports: &std::sync::mpsc::Receiver<Result<T, String>>,
+    what: &str,
+) -> T {
+    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        client.queue.blocking_dispatch(&mut client.state).expect("client dispatch");
+        runtime
+            .dispatch_bounded(Duration::from_millis(10))
+            .expect("server dispatch");
+        match reports.try_recv() {
+            Ok(Ok(report)) => return report,
+            Ok(Err(err)) => panic!("client failed while waiting for {what}: {err}"),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                panic!("client exited without reporting {what}")
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
     }
 }
 
-// ─── Test wrappers ────────────────────────────────────────────────────────
-
-/// Two-phase test: run_client_on_loop starts the server loop and client,
-/// then the test injects input and flushes while the loop runs, and the
-/// client sees the events through blocking_dispatch.
-// ─── Test entries ─────────────────────────────────────────────────────────
-
-/// Helper: drive the server loop until the client thread either reports
-/// completion (sent on `rx`) or a timeout elapses.  The client is blocked
-/// in `blocking_dispatch` waiting for enter events, so it won't send on the
-/// channel until those events arrive — meaning a timeout here is success.
+/// Waits until the single-window client has mapped its window and reported.
 fn setup_client_for_input(
     runtime: &mut WaylandRuntime,
     rx: &std::sync::mpsc::Receiver<Result<(), String>>,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let _ = runtime.dispatch_bounded(Duration::ZERO);
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        // If the client finishes its setup early (non-blocking), it will
-        // send on the channel.  That means it didn't block in
-        // blocking_dispatch as expected, so we keep waiting.
-        if rx.recv_timeout(remaining).is_ok() {
-            // Client returned — retry: drive the loop a bit more to let
-            // things settle, then give up.
-            std::thread::sleep(Duration::from_millis(100));
-            break;
-        }
-    }
+    pump_until_report(runtime, rx, "single-window client ready");
 }
 
 /// Keyboard Alt+Tab: two toplevels map, Alt+Shift+Tab shifts focus
@@ -1711,8 +1718,9 @@ fn test_alt_tab_single_window_no_change() {
     let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let path = socket_path.to_string_lossy().into_owned();
     std::thread::spawn(move || {
-        let _ = run_alt_tab_single_client(path);
-        let _ = tx.send(Ok(()));
+        if let Err(err) = run_alt_tab_single_client(path, &tx) {
+            let _ = tx.send(Err(err));
+        }
     });
 
     setup_client_for_input(&mut runtime, &rx);
@@ -1750,8 +1758,7 @@ fn test_unmodified_key_not_intercepted() {
     let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let path = socket_path.to_string_lossy().into_owned();
     std::thread::spawn(move || {
-        let _ = run_nobind_client(path);
-        let _ = tx.send(Ok(()));
+        let _ = run_nobind_client(path, &tx);
     });
 
     setup_client_for_input(&mut runtime, &rx);
@@ -2033,6 +2040,67 @@ fn test_keyboard_single_window_no_cycle() {
     );
 }
 
+/// Progress reported by the wire focus client, in order.
+#[derive(Debug, PartialEq, Eq)]
+enum WireReport {
+    /// Both windows are mapped and B is observed activated, A is not.
+    Ready,
+    /// A is observed activated and B is not, after the injected Alt+Tab.
+    FocusSwitched,
+}
+
+/// Whether the client has observed `win` as activated.
+fn is_activated(client: &TestClient, win: &Window) -> bool {
+    client
+        .state
+        .toplevel_configures
+        .get(&win.top.id().protocol_id())
+        .map(|t| t.activated)
+        .unwrap_or(false)
+}
+
+/// Creates two mapped windows, reports once B is observed focused over the
+/// wire, then reports once A is observed focused after Alt+Tab.
+fn run_wire_focus_client(
+    path: String,
+    reports: &std::sync::mpsc::Sender<Result<WireReport, String>>,
+) -> Result<(), String> {
+    let mut client = TestClient::connect(&path)?;
+
+    let win_a = client.create_window()?;
+    client.ack_latest(&win_a.xdg)?;
+    client.attach_buffer(&win_a.surface)?;
+    let win_b = client.create_window()?;
+    client.ack_latest(&win_b.xdg)?;
+    client.attach_buffer(&win_b.surface)?;
+    client.ack_latest(&win_a.xdg)?;
+    client.sync()?;
+
+    while !(is_activated(&client, &win_b) && !is_activated(&client, &win_a)) {
+        client
+            .queue
+            .blocking_dispatch(&mut client.state)
+            .map_err(|err| format!("client dispatch failed: {err:?}"))?;
+    }
+    reports
+        .send(Ok(WireReport::Ready))
+        .map_err(|_| "main thread stopped".to_string())?;
+
+    while !(is_activated(&client, &win_a) && !is_activated(&client, &win_b)) {
+        client
+            .queue
+            .blocking_dispatch(&mut client.state)
+            .map_err(|err| format!("client dispatch failed: {err:?}"))?;
+    }
+    reports
+        .send(Ok(WireReport::FocusSwitched))
+        .map_err(|_| "main thread stopped".to_string())?;
+    // Block until the server drops the socket at test teardown (prevents
+    // premature client exit from clearing server-side focus).
+    while client.queue.blocking_dispatch(&mut client.state).is_ok() {}
+    Ok(())
+}
+
 /// Wire-level keyboard test: Alt+Tab triggers xdg_toplevel activate state
 /// changes observed by the client via the real Wayland wire.  Both windows
 /// are checked — A activated, B deactivated — confirming enter/leave events
@@ -2045,89 +2113,29 @@ fn test_keyboard_wire_events() {
     let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
 
     let path = socket_path.to_string_lossy().into_owned();
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<WireReport, String>>();
     std::thread::spawn(move || {
-        let result = (|| {
-            let mut client = TestClient::connect(&path)?;
-
-            // Create 2 windows.
-            let win_a = client.create_window()?;
-            client.ack_latest(&win_a.xdg)?;
-            client.attach_buffer(&win_a.surface)?;
-            let win_b = client.create_window()?;
-            client.ack_latest(&win_b.xdg)?;
-            client.attach_buffer(&win_b.surface)?;
-            client.ack_latest(&win_a.xdg)?;
-            client.sync()?;
-
-            // Wait for Alt+Tab to cause a focus switch by observing
-            // toplevel activate state on both windows via the real
-            // xdg_toplevel wire protocol (not internal state).
-            loop {
-                client
-                    .queue
-                    .blocking_dispatch(&mut client.state)
-                    .map_err(|err| format!("client dispatch failed: {err:?}"))?;
-                let a_activated = client
-                    .state
-                    .toplevel_configures
-                    .get(&win_a.top.id().protocol_id())
-                    .map(|t| t.activated)
-                    .unwrap_or(false);
-                let b_activated = client
-                    .state
-                    .toplevel_configures
-                    .get(&win_b.top.id().protocol_id())
-                    .map(|t| t.activated)
-                    .unwrap_or(false);
-                if a_activated && !b_activated {
-                    // Focus switched from B to A — wire events confirmed.
-                    return Ok(());
-                }
-            }
-        })();
-        let _ = done_tx.send(result);
+        if let Err(err) = run_wire_focus_client(path, &tx) {
+            let _ = tx.send(Err(err));
+        }
     });
 
-    // Wait for client setup (2 windows, B focused).
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        for _ in 0..100 {
-            let _ = runtime.dispatch_bounded(Duration::ZERO);
-        }
-        if runtime.display().state().toplevel_count() >= 2
-            && runtime.display().state().focused_leaf() == Some(2)
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    assert_eq!(
+        pump_until_report(&mut runtime, &rx, "B focused and activated"),
+        WireReport::Ready
+    );
+    assert_eq!(runtime.display().state().focused_leaf(), Some(2), "B focused before Alt+Tab");
 
-    // Alt+Tab injects the key; the server sends enter events to both
-    // windows, which arrive at the client as xdg_toplevel::Event::Configure.
     runtime.display_mut().key_input(108, true, 100);
     runtime.display_mut().key_input(23, true, 101);
     runtime.display_mut().key_input(23, false, 102);
     runtime.display_mut().key_input(108, false, 103);
 
-    // Keep pumping the server so the client receives its configures, and
-    // bound the wait so a missing focus switch fails instead of hanging.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let outcome = loop {
-        let _ = runtime.dispatch_bounded(Duration::ZERO);
-        match done_rx.try_recv() {
-            Ok(result) => break result,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                panic!("client thread exited without reporting")
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-        }
-        if Instant::now() >= deadline {
-            panic!("client did not observe focus switch within deadline");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    outcome.expect("client wire events confirmed");
+    assert_eq!(
+        pump_until_report(&mut runtime, &rx, "A activated after Alt+Tab"),
+        WireReport::FocusSwitched
+    );
+    assert_eq!(runtime.display().state().focused_leaf(), Some(1), "A focused after Alt+Tab");
 }
 
 /// Popup grab serial validation: a popup grab with serial 0 is rejected
