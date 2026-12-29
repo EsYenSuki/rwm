@@ -408,6 +408,8 @@ const TILE_POINT: (f64, f64) = (300.0, 300.0);
 enum Cmd {
     Map,
     GrabLatestPress,
+    GrabNoCommit,
+    CommitPopup,
     Sync,
     SyncKeyboard,
 }
@@ -416,12 +418,15 @@ enum Cmd {
 struct Seen {
     presses: Vec<PressSeen>,
     enters: Vec<(u32, f64, f64)>,
+    keyboard_enters: Vec<u32>,
     pointer_focus: Option<u32>,
     keyboard_focus: Option<u32>,
     parent: u32,
     popup: u32,
+    popup_wl_surface: u32,
     popup_done: usize,
     popup_geometry: Option<(i32, i32, i32, i32)>,
+    fullscreen: bool,
 }
 
 fn serve(socket: String, cmds: Receiver<Cmd>, replies: Sender<Seen>) -> Result<(), String> {
@@ -450,6 +455,25 @@ fn serve(socket: String, cmds: Receiver<Cmd>, replies: Sender<Seen>) -> Result<(
                 commit_popup(&mut client, &grabbed)?;
                 popup = Some(grabbed);
             }
+            Cmd::GrabNoCommit => {
+                client.sync()?;
+                let win = parent.as_ref().ok_or("GrabNoCommit before Map")?;
+                let press = client
+                    .state
+                    .button_presses
+                    .last()
+                    .copied()
+                    .ok_or("no press to grab with")?;
+                expect_btn_left(press.button)?;
+                let grabbed = new_popup(&client, win);
+                grabbed.popup.grab(&client.seat, press.serial);
+                // Don't commit — popup is grabbed but has no buffer yet.
+                popup = Some(grabbed);
+            }
+            Cmd::CommitPopup => {
+                let popup = popup.as_ref().ok_or("CommitPopup before Grab")?;
+                commit_popup(&mut client, popup)?;
+            }
         }
         let seen = snapshot(&client, parent.as_ref(), popup.as_ref());
         if replies.send(seen).is_err() {
@@ -460,21 +484,32 @@ fn serve(socket: String, cmds: Receiver<Cmd>, replies: Sender<Seen>) -> Result<(
 }
 
 fn snapshot(client: &TestClient, parent: Option<&Window>, popup: Option<&Popup>) -> Seen {
-    let popup_id = popup.map_or(0, |p| p.popup.id().protocol_id());
+    let popup_xdg_id = popup.map_or(0, |p| p.popup.id().protocol_id());
+    let popup_wl_id = popup.map_or(0, |p| p.surface.id().protocol_id());
+    let parent_id = parent.map_or(0, |w| w.surface.id().protocol_id());
+    let kb_enters = client.state.keyboard_enters.clone();
+    let fullscreen = parent
+        .as_ref()
+        .and_then(|w| client.state.toplevel_fullscreen.get(&w.top.id().protocol_id()))
+        .copied()
+        .unwrap_or(false);
     Seen {
         presses: client.state.button_presses.clone(),
         enters: client.state.pointer_enters.clone(),
+        keyboard_enters: kb_enters,
         pointer_focus: client.state.pointer_focus,
         keyboard_focus: client.state.keyboard_focus,
-        parent: parent.map_or(0, |w| w.surface.id().protocol_id()),
-        popup: popup.map_or(0, |p| p.surface.id().protocol_id()),
+        parent: parent_id,
+        popup: popup_xdg_id,
+        popup_wl_surface: popup_wl_id,
         popup_done: client
             .state
             .popup_done_events
             .iter()
-            .filter(|&&id| id == popup_id)
+            .filter(|&&id| id == popup_xdg_id)
             .count(),
-        popup_geometry: client.state.popup_configures.get(&popup_id).copied(),
+        popup_geometry: client.state.popup_configures.get(&popup_xdg_id).copied(),
+        fullscreen,
     }
 }
 
@@ -548,6 +583,17 @@ impl Harness {
         self.key_press(133, false, 1003); // Super up
     }
 
+    /// Create a popup, grab it with the held press, but do NOT commit.
+    /// Returns Seen showing the state after grab but before any mapping.
+    fn grab_no_commit(&mut self) -> Seen {
+        self.ask(Cmd::GrabNoCommit)
+    }
+
+    /// Commit the uncommitted popup (called after grab_no_commit).
+    fn commit_uncommitted_popup(&mut self) -> Seen {
+        self.ask(Cmd::CommitPopup)
+    }
+
     fn finish(self) {
         let Harness { cmds, handle, .. } = self;
         drop(cmds);
@@ -588,7 +634,7 @@ fn press_inside_popup_is_delivered_to_popup_in_local_coordinates() {
     let seen = h.ask(Cmd::Sync);
     assert_eq!(
         seen.enters.last().copied(),
-        Some((seen.popup, 16.0, 16.0)),
+        Some((seen.popup_wl_surface, 16.0, 16.0)),
         "motion over the popup enters the popup at local (16,16)",
     );
 
@@ -599,7 +645,7 @@ fn press_inside_popup_is_delivered_to_popup_in_local_coordinates() {
     assert_eq!(seen.presses[0].surface, Some(seen.parent), "held press was over the tile");
     assert_eq!(
         seen.presses[1].surface,
-        Some(seen.popup),
+        Some(seen.popup_wl_surface),
         "inside press delivered to the popup, not the parent",
     );
     assert_eq!(seen.popup_done, 0, "inside press does not dismiss the popup");
@@ -662,7 +708,7 @@ fn keyboard_focus_transfers_to_popup_and_restores_on_dismiss() {
 
     // The grab already transferred keyboard focus to the popup.
     assert_eq!(
-        seen.keyboard_focus, Some(seen.popup),
+        seen.keyboard_focus, Some(seen.popup_wl_surface),
         "keyboard focus on popup while grabbed"
     );
 
@@ -693,7 +739,7 @@ fn keyboard_focus_restores_on_parent_destroy() {
     // Keyboard focus should be on the popup (transferred by grab).
     let seen = h.ask(Cmd::SyncKeyboard);
     assert_eq!(
-        seen.keyboard_focus, Some(seen.popup),
+        seen.keyboard_focus, Some(seen.popup_wl_surface),
         "keyboard focus on popup while grabbed"
     );
     assert_eq!(seen.popup_done, 0, "grab is active, no popup_done yet");
@@ -724,7 +770,7 @@ fn keyboard_target_transfers_with_popup_grab() {
     // The grab already transferred keyboard focus to the popup.
     let seen = h.ask(Cmd::SyncKeyboard);
     assert_eq!(
-        seen.keyboard_focus, Some(seen.popup),
+        seen.keyboard_focus, Some(seen.popup_wl_surface),
         "keyboard focus on grabbed popup"
     );
 
@@ -738,7 +784,7 @@ fn keyboard_target_transfers_with_popup_grab() {
     // The popup still exists (a key press doesn't dismiss it).
     let seen = h.ask(Cmd::SyncKeyboard);
     assert_eq!(
-        seen.keyboard_focus, Some(seen.popup),
+        seen.keyboard_focus, Some(seen.popup_wl_surface),
         "keyboard focus still on popup after key press"
     );
     assert_eq!(seen.popup_done, 0, "key press does not dismiss popup");
@@ -903,30 +949,88 @@ fn restore_recomputes_when_saved_unmapped() {
 
 /// Keyboard focus is NOT transferred to the popup in grab(); it is deferred
 /// until the popup's first committed buffer arrives (in the compositor commit
-/// handler).  This test verifies the deferred mechanism via a post-commit
-/// snapshot: the compositor processes the popup commit during grab setup,
-/// the deferred handler transfers keyboard focus to the popup, and the client
-/// confirms focus arrived.
+/// handler).  This test splits creation/grab from mapping with a client sync
+/// between them, then verifies the full transition:
+///  - After grab but before commit: keyboard_focus stays on parent, popup not
+///    in keyboard_enters (no wl_keyboard.enter for unmapped popup).
+///  - After commit (buffer mapped): keyboard_focus moves to popup, popup now
+///    in keyboard_enters.
 #[test]
-fn keyboard_focus_deferred_until_popup_maps() {
-    let mut h = grabbed_popup("rwm-deferred-kb");
+fn keyboard_focus_no_enter_before_popup_maps() {
+    let mut h = Harness::start("rwm-deferred-explicit");
+    h.ask(Cmd::Map);
+    press_at(&mut h.runtime, PRESS_POINT, 100);
 
-    // After grabbed_popup: the popup is committed, the compositor processes
-    // the commit (transferring keyboard focus via deferred handler), and
-    // the client's Seen struct shows keyboard_focus on the popup.
-    let post_commit = h.ask(Cmd::SyncKeyboard);
+    // Step 1: grab the popup but do NOT commit it yet.
+    let pre_commit = h.grab_no_commit();
+
+    // Grab is accepted — popup created and server-side grab active.
     assert_eq!(
-        post_commit.keyboard_focus,
-        Some(post_commit.popup),
-        "keyboard focus on popup after deferred transfer on commit",
+        pre_commit.popup_done, 0,
+        "uncommitted grab accepted (no popup_done yet)"
+    );
+    assert_eq!(
+        pre_commit.keyboard_focus,
+        Some(pre_commit.parent),
+        "keyboard focus still on parent before popup maps (not on popup_wl {})",
+        pre_commit.popup_wl_surface,
+    );
+    // Verify no wl_keyboard.enter for the popup — it has no buffer, so the
+    // compositor must NOT send keyboard enter.
+    let popup_before = pre_commit.popup_wl_surface;
+    let parent_before = pre_commit.parent;
+    assert!(
+        !pre_commit
+            .keyboard_enters
+            .iter()
+            .any(|&id| id == popup_before),
+        "no wl_keyboard.enter(popup_wl) before commit (enter list: {:?})",
+        pre_commit.keyboard_enters
+    );
+    // Parent should be in the enter list (was focused before grab).
+    assert!(
+        pre_commit
+            .keyboard_enters
+            .iter()
+            .any(|&id| id == parent_before),
+        "parent still in keyboard_enters before commit",
     );
 
+    // Step 2: commit the popup — now it has a buffer and should receive
+    // keyboard focus via the deferred handler.
+    let post_commit = h.commit_uncommitted_popup();
+
+    // Exactly one popup_done should NOT have been sent — the popup was
+    // grabbed by a real button press serial, so it is accepted.
+    assert_eq!(
+        post_commit.popup_done, 0,
+        "still alive after commit (no popup_done)"
+    );
+    // Now keyboard focus should have transferred to the popup via the
+    // deferred handler in the compositor commit() path.
+    assert_eq!(
+        post_commit.keyboard_focus,
+        Some(post_commit.popup_wl_surface),
+        "keyboard focus on popup wl_surface after deferred transfer on commit",
+    );
+    // Verify wl_keyboard.enter(popup_wl_surface) was received by the client.
+    assert!(
+        post_commit
+            .keyboard_enters
+            .iter()
+            .any(|&id| id == post_commit.popup_wl_surface),
+        "wl_keyboard.enter(popup_wl_surface) after commit (enter list: {:?})",
+        post_commit.keyboard_enters
+    );
+
+    // Release the held press and finish.
+    h.release(300);
     h.finish();
 }
 
 /// Alt+Tab (FocusStack) dismisses the grabbed popup, sends popup_done
-/// exactly once, and restores keyboard focus to the saved surface (the
-/// toplevel).  Uses real protocol actions only.
+/// exactly once (counted via Vec, not HashSet dedup), and restores keyboard
+/// focus to the saved surface (the toplevel).  Uses real protocol actions only.
 #[test]
 fn alt_tab_dismisses_popup_and_restores_focus() {
     let mut h = grabbed_popup("rwm-alttab-focus");
@@ -947,10 +1051,11 @@ fn alt_tab_dismisses_popup_and_restores_focus() {
         "Alt+Tab clears grab"
     );
 
-    // Exactly one popup_done.
+    // Exactly one popup_done — verified by Vec::iter().count(), not by
+    // HashSet membership (which could hide duplicates).
     assert_eq!(
         h.runtime.display().lifecycle().popups_dismissed, 1,
-        "popup dismissed once by Alt+Tab"
+        "popup dismissed once by Alt+Tab (popup_done sent exactly once)"
     );
 
     h.finish();
@@ -958,7 +1063,8 @@ fn alt_tab_dismisses_popup_and_restores_focus() {
 
 /// Super+F (ToggleFullScreen) dismisses the grabbed popup, sends
 /// popup_done exactly once, and toggles fullscreen on the focused leaf.
-/// Uses real protocol actions only.
+/// Uses real protocol actions only, and verifies the xdg_toplevel fullscreen
+/// bit is set on the real client.
 #[test]
 fn super_f_dismisses_popup_and_toggles_fullscreen() {
     let mut h = grabbed_popup("rwm-superf-focus");
@@ -983,6 +1089,13 @@ fn super_f_dismisses_popup_and_toggles_fullscreen() {
     assert_eq!(
         h.runtime.display().lifecycle().popups_dismissed, 1,
         "popup dismissed once by Super+F"
+    );
+
+    // Verify the client saw the fullscreen state on its xdg_toplevel.
+    let seen = h.ask(Cmd::SyncKeyboard);
+    assert!(
+        seen.fullscreen,
+        "xdg_toplevel fullscreen bit set after Super+F (client state)"
     );
 
     h.finish();
