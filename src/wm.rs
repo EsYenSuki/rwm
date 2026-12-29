@@ -504,7 +504,7 @@ use crate::core::policy::{
     requests_fullscreen_size as policy_requests_fullscreen_size,
     should_apply_float_policy as policy_should_apply_float_policy,
     should_keep_current_selection,
-    fullscreen_windows_on_monitor, wants_floating_policy,
+    fullscreen_windows_on_monitor, wants_floating_policy, ClientState,
 };
 
 /// Menus, context popups and tooltips. These are the windows a tray app maps
@@ -8736,6 +8736,13 @@ impl Wm {
             if !self.monitors[mi].showbar {
                 continue;
             }
+            // Fullscreen client covers the monitor; `resize_bar_win()`
+            // already unmapped every bar section.  Do not draw or remap
+            // them — the visible fullscreen window must own the whole
+            // output, matching the original X11 dwm behaviour.
+            if self.monitor_fullscreen(mi) {
+                continue;
+            }
             let m = &self.monitors[mi];
             let occupied = self
                 .clients
@@ -14483,5 +14490,104 @@ mod tests {
         // The actual workarea uses wh.max(0) as u32 → 0
         let clamped_h = wh.max(0) as u32;
         assert_eq!(clamped_h, 0, "workarea height should clamp to 0");
+    }
+
+    // ========================================================================
+    // Fullscreen bar visibility — regression fix
+    // ========================================================================
+    // The fix adds a `monitor_fullscreen(mi)` guard in `draw_bars()` so
+    // that `set_mapped(win, true)` is never called for bar windows on
+    // monitors that have a visible fullscreen client.  The monitor_fullscreen
+    // method delegates to `policy_is_visible()`, so correctness follows from
+    // the policy layer.  These tests cover the decision surface directly.
+
+    /// `is_visible` correctly identifies when a fullscreen client should
+    /// hide the bar: visible fullscreen → bar hidden.
+    #[test]
+    fn policy_is_visible_fullscreen_visible_hides_bars() {
+        // Fullscreen client on the same tag: visible.
+        assert!(policy_is_visible(false, 0b01, 0b01, false));
+        // Sticky fullscreen on any tag: visible.
+        assert!(policy_is_visible(true, 0b10, 0b01, false));
+    }
+
+    /// A fullscreen client on an inactive workspace is invisible, so bars
+    /// stay mapped (only the monitor's active tag is checked).
+    #[test]
+    fn policy_is_visible_fullscreen_inactive_workspace() {
+        // Fullscreen client on workspace 1, monitor on workspace 0.
+        assert!(!policy_is_visible(false, 0b10, 0b01, false));
+    }
+
+    /// The `hidden` flag always prevents visibility.
+    #[test]
+    fn policy_is_visible_hidden_wins() {
+        assert!(!policy_is_visible(false, 0b01, 0b01, true));
+        assert!(!policy_is_visible(true, 0b00, 0b00, true));
+    }
+
+    /// `fullscreen_windows_on_monitor` returns the full set of visible
+    /// fullscreen clients on a given monitor, matching `monitor_fullscreen`
+    /// semantics.
+    #[test]
+    fn fullscreen_windows_on_monitor_single_monitor() {
+        let clients = [
+            ClientState { win: 1, mon: 0, pip_wallpaper: false, fullscreen: true },
+            ClientState { win: 2, mon: 0, pip_wallpaper: false, fullscreen: true },
+            ClientState { win: 3, mon: 0, pip_wallpaper: false, fullscreen: false },
+        ];
+        let results = fullscreen_windows_on_monitor(&clients, 0, |_, _| true);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].0, 0); // index 0
+        assert_eq!(results[1].0, 1); // index 1
+    }
+
+    /// `fullscreen_windows_on_monitor` respects visibility filtering.
+    #[test]
+    fn fullscreen_windows_on_monitor_respects_visibility() {
+        let clients = [
+            ClientState { win: 100, mon: 0, pip_wallpaper: false, fullscreen: true },
+            ClientState { win: 200, mon: 0, pip_wallpaper: false, fullscreen: true },
+            ClientState { win: 300, mon: 0, pip_wallpaper: false, fullscreen: true },
+        ];
+        // Only index 0 is "visible".
+        let results = fullscreen_windows_on_monitor(&clients, 0, |idx, _| idx == 0);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, 0);
+    }
+
+    /// `fullscreen_windows_on_monitor` is per-monitor: fullscreen on
+    /// a different monitor is excluded.
+    #[test]
+    fn fullscreen_windows_on_monitor_multi_monitor_independent() {
+        let clients = [
+            ClientState { win: 400, mon: 0, pip_wallpaper: false, fullscreen: true },
+            ClientState { win: 500, mon: 1, pip_wallpaper: false, fullscreen: true },
+            ClientState { win: 600, mon: 0, pip_wallpaper: false, fullscreen: false },
+        ];
+        let mono_results = fullscreen_windows_on_monitor(&clients, 0, |_, _| true);
+        let mon1_results = fullscreen_windows_on_monitor(&clients, 1, |_, _| true);
+        assert_eq!(mono_results.len(), 1);
+        assert_eq!(mon1_results.len(), 1);
+        assert_eq!(mono_results[0].1, 400); // win on monitor 0
+        assert_eq!(mon1_results[0].1, 500); // win on monitor 1
+    }
+
+    /// `map_allowed` semantics: fullscreen clients always allowed,
+    /// non-fullscreen clients blocked when a fullscreen owner exists.
+    #[test]
+    fn policy_map_allowed_fullscreen_stack_semantics() {
+        let owner = Some(1000u64);
+
+        // Fullscreen client: always allowed (stack).
+        assert!(policy_map_allowed(true, owner, 2000));
+        assert!(policy_map_allowed(true, owner, 1000));
+
+        // Non-fullscreen: blocked unless no owner.
+        assert!(!policy_map_allowed(false, owner, 2000));
+
+        // No owner: everything allowed.
+        assert!(policy_map_allowed(false, None, 2000));
+        assert!(policy_map_allowed(true, None, 2000));
     }
 }
