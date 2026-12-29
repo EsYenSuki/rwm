@@ -1782,6 +1782,147 @@ fn test_unmodified_key_not_intercepted() {
     // client to disconnect.
 }
 
+/// Bare Tab (evdev 15) without any modifier: the key must appear on the wire
+/// as Key{pressed:true} followed by Key{pressed:false} on the same focused
+/// surface, with zero other key events.  This asserts direct client delivery
+/// via KeyboardLog, not server focus state alone.
+#[test]
+fn test_unmodified_tab_key_wire_events() {
+    const KEY_TAB: u32 = 15;
+
+    let display = WaylandDisplay::new(Some("rwm-nobind-tab-wire".into()))
+        .expect("WaylandDisplay::new");
+    let socket_path = display.socket_path().expect("socket_path").to_path_buf();
+    let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
+
+    let log: KeyboardLog = Arc::default();
+    let (err_tx, err_rx) = std::sync::mpsc::channel::<String>();
+    let path = socket_path.to_string_lossy().into_owned();
+    let client_log = log.clone();
+    thread::spawn(move || {
+        if let Err(err) = run_single_tab_client(path, client_log) {
+            let _ = err_tx.send(err);
+        }
+    });
+
+    // Wait for the single window to map and receive keyboard focus.
+    let focus_surface: u32 = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            for _ in 0..50 {
+                let _ = runtime.dispatch_bounded(Duration::ZERO);
+            }
+            {
+                let state = log.lock().unwrap();
+                if let Some(surface) = state.events.iter().find_map(|e| {
+                    if let KeyboardWire::Enter { surface, .. } = e {
+                        Some(*surface)
+                    } else {
+                        None
+                    }
+                }) {
+                    break surface;
+                }
+            }
+            if let Ok(_err) = err_rx.try_recv() {
+                panic!("client failed before map");
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for keyboard enter");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // Inject bare Tab: evdev 15 pressed, evdev 15 released, no modifiers.
+    runtime.display_mut().evdev_key_input(KEY_TAB, true, 100);
+    runtime.display_mut().evdev_key_input(KEY_TAB, false, 101);
+
+    // Wait for both Tab key events on the wire.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut tab_pressed_seen = false;
+    let mut tab_released_seen = false;
+    while Instant::now() < deadline {
+        for _ in 0..50 {
+            let _ = runtime.dispatch_bounded(Duration::ZERO);
+        }
+        {
+            let state = log.lock().unwrap();
+            tab_pressed_seen = state.events.iter().any(|e| {
+                matches!(e, KeyboardWire::Key { key, pressed: true, .. } if *key == KEY_TAB)
+            });
+            tab_released_seen = state.events.iter().any(|e| {
+                matches!(e, KeyboardWire::Key { key, pressed: false, .. } if *key == KEY_TAB)
+            });
+        }
+        if tab_pressed_seen && tab_released_seen {
+            break;
+        }
+        if let Ok(_err) = err_rx.try_recv() {
+            panic!("client failed while waiting for Tab wire events");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(tab_pressed_seen, "Tab key pressed must appear on wire");
+    assert!(tab_released_seen, "Tab key released must appear on wire");
+
+    // Verify: exactly two Key events, both for key 15, both on the same surface.
+    let state = log.lock().unwrap();
+    let key_events: &Vec<_> = &state
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            KeyboardWire::Key { surface, key, pressed } => {
+                Some((surface.unwrap_or(0u32), *key, *pressed))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        key_events.len(),
+        2,
+        "must see exactly 2 key events, got {:?}: {:?}",
+        key_events.len(),
+        state.events
+    );
+    assert_eq!(key_events[0].1, KEY_TAB, "first event must be Tab pressed");
+    assert!(key_events[0].2, "first event must be pressed");
+    assert_eq!(key_events[1].1, KEY_TAB, "second event must be Tab released");
+    assert!(!key_events[1].2, "second event must be released");
+    assert_eq!(
+        key_events[0].0, key_events[1].0,
+        "both Tab events must be on the same focused surface: {:?}",
+        state.events
+    );
+
+    // Assert no other keys appeared on the wire.
+    let other_keys: Vec<u32> = state
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            KeyboardWire::Key { key, .. } if *key != KEY_TAB => Some(*key),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        other_keys.is_empty(),
+        "no other keys should appear for bare Tab: {:?} events = {:?}",
+        other_keys,
+        state.events
+    );
+}
+
+/// Helper: single window client with keyboard log, blocks until socket drop.
+fn run_single_tab_client(path: String, log: KeyboardLog) -> Result<(), String> {
+    let mut client = TestClient::connect_with_keyboard(&path, Some(log))?;
+    let win = client.create_window()?;
+    client.ack_latest(&win.xdg)?;
+    client.attach_buffer(&win.surface)?;
+    client.sync()?;
+    // Block until the server drops the socket at test teardown.
+    while client.queue.blocking_dispatch(&mut client.state).is_ok() {}
+    Ok(())
+}
+
 #[test]
 fn test_display_rejects_invalid_socket_names() {
     assert!(WaylandDisplay::new(Some("has/slash".into())).is_err());
