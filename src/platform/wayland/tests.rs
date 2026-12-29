@@ -11,7 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::sync::Condvar;
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,9 +26,9 @@ use smithay_client_toolkit::reexports::protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 
 // ─── Client state ──────────────────────────────────────────────────────────
 
@@ -244,6 +244,81 @@ impl Dispatch<xdg_popup::XdgPopup, ()> for ClientState {
     }
 }
 
+/// One `wl_keyboard` event as the client received it.  `Key` carries the
+/// surface focused at the time, as tracked from the preceding enter/leave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeyboardWire {
+    Enter { surface: u32, keys: Vec<u32> },
+    Leave { surface: u32 },
+    Key { surface: Option<u32>, key: u32, pressed: bool },
+}
+
+#[derive(Default)]
+struct KeyboardLogState {
+    events: Vec<KeyboardWire>,
+    focus: Option<u32>,
+    /// Protocol ids of the (older, newer) window surfaces, once mapped.
+    windows: Option<(u32, u32)>,
+}
+
+type KeyboardLog = Arc<Mutex<KeyboardLogState>>;
+
+impl Dispatch<wl_seat::WlSeat, KeyboardLog> for ClientState {
+    fn event(
+        _state: &mut Self,
+        proxy: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        log: &KeyboardLog,
+        _conn: &Connection,
+        qhandle: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
+            if caps.contains(wl_seat::Capability::Keyboard) {
+                proxy.get_keyboard(qhandle, log.clone());
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, KeyboardLog> for ClientState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        log: &KeyboardLog,
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        let mut log = log.lock().unwrap();
+        match event {
+            wl_keyboard::Event::Enter { surface, keys, .. } => {
+                let surface = surface.id().protocol_id();
+                let keys = keys
+                    .chunks_exact(4)
+                    .map(|key| u32::from_ne_bytes(key.try_into().unwrap()))
+                    .collect();
+                log.focus = Some(surface);
+                log.events.push(KeyboardWire::Enter { surface, keys });
+            }
+            wl_keyboard::Event::Leave { surface, .. } => {
+                log.focus = None;
+                log.events.push(KeyboardWire::Leave {
+                    surface: surface.id().protocol_id(),
+                });
+            }
+            wl_keyboard::Event::Key { key, state, .. } => {
+                let pressed = state == WEnum::Value(wl_keyboard::KeyState::Pressed);
+                let surface = log.focus;
+                log.events.push(KeyboardWire::Key { surface, key, pressed });
+            }
+            _ => {}
+        }
+    }
+}
+
 // ─── Client threads ────────────────────────────────────────────────────────
 
 struct ClientReport {
@@ -377,6 +452,7 @@ struct TestClient {
     wm_base: xdg_wm_base::XdgWmBase,
     shm: Shm,
     pools: Vec<RawPool>,
+    _seat: Option<wl_seat::WlSeat>,
 }
 
 /// A toplevel's wl_surface, xdg_surface and xdg_toplevel proxies.
@@ -388,6 +464,15 @@ struct Window {
 
 impl TestClient {
     fn connect(socket_path: &str) -> Result<Self, String> {
+        Self::connect_with_keyboard(socket_path, None)
+    }
+
+    /// Connects and, when `keyboard` is set, binds the seat so that its
+    /// `wl_keyboard` records wire events into that log.
+    fn connect_with_keyboard(
+        socket_path: &str,
+        keyboard: Option<KeyboardLog>,
+    ) -> Result<Self, String> {
         let stream = UnixStream::connect(socket_path)
             .map_err(|err| format!("connect {socket_path}: {err}"))?;
         let conn = Connection::from_socket(stream)
@@ -404,6 +489,14 @@ impl TestClient {
         let wl_shm_global: wl_shm::WlShm = globals
             .bind(&qh, 1..=1, ())
             .map_err(|err| format!("bind wl_shm: {err}"))?;
+        let seat = match keyboard {
+            Some(log) => Some(
+                globals
+                    .bind(&qh, 1..=7, log)
+                    .map_err(|err| format!("bind wl_seat: {err}"))?,
+            ),
+            None => None,
+        };
         Ok(Self {
             queue,
             state: ClientState::default(),
@@ -412,6 +505,7 @@ impl TestClient {
             wm_base,
             shm: Shm::from(wl_shm_global),
             pools: Vec::new(),
+            _seat: seat,
         })
     }
 
@@ -1944,4 +2038,152 @@ fn test_pointer_on_tiled_window() {
     let _ = runtime.dispatch_bounded(Duration::ZERO);
 
     let _ = client_thread;
+}
+
+/// Maps two windows (A older, B newer, B focused) and records the wl_keyboard
+/// events for the whole run.  Returns only on connection loss.
+fn run_keyboard_transition_client(path: String, log: KeyboardLog) -> Result<(), String> {
+    let mut client = TestClient::connect_with_keyboard(&path, Some(log.clone()))?;
+    client.sync()?;
+    let win_a = client.create_window()?;
+    client.ack_latest(&win_a.xdg)?;
+    client.attach_buffer(&win_a.surface)?;
+    let win_b = client.create_window()?;
+    client.ack_latest(&win_b.xdg)?;
+    client.attach_buffer(&win_b.surface)?;
+    client.ack_latest(&win_a.xdg)?;
+    client.sync()?;
+    log.lock().unwrap().windows = Some((
+        win_a.surface.id().protocol_id(),
+        win_b.surface.id().protocol_id(),
+    ));
+    while client.queue.blocking_dispatch(&mut client.state).is_ok() {}
+    Ok(())
+}
+
+/// Drives the production runtime until the recorded keyboard events satisfy
+/// `done`, failing on client error or after a bounded deadline.
+fn pump_keyboard_until(
+    runtime: &mut WaylandRuntime,
+    log: &KeyboardLog,
+    errors: &std::sync::mpsc::Receiver<String>,
+    what: &str,
+    done: impl Fn(&KeyboardLogState) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        for _ in 0..50 {
+            let _ = runtime.dispatch_bounded(Duration::ZERO);
+        }
+        if done(&log.lock().unwrap()) {
+            return;
+        }
+        if let Ok(err) = errors.try_recv() {
+            panic!("client failed while waiting for {what}: {err}");
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Alt+Tab focus transition over real wl_keyboard wire events.
+///
+/// Holds forwarded A (evdev 30) and Left Alt (evdev 56) on B, presses and
+/// releases the intercepted Tab (evdev 15), then releases A and Alt.  Focus
+/// moves from B to A: the client must see leave(B) then enter(A) carrying the
+/// held keys, never Tab, and the released keys must reach A.  Activation is
+/// not checked here; this asserts only wl_keyboard focus and key traffic.
+#[test]
+fn test_keyboard_focus_transition_wire_events() {
+    const KEY_TAB: u32 = 15;
+    const KEY_A: u32 = 30;
+    const KEY_LEFT_ALT: u32 = 56;
+
+    let display = WaylandDisplay::new(Some("rwm-keyboard-transition".into()))
+        .expect("WaylandDisplay::new");
+    let socket_path = display.socket_path().expect("socket_path").to_path_buf();
+    let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
+
+    let log: KeyboardLog = Arc::default();
+    let (err_tx, err_rx) = std::sync::mpsc::channel::<String>();
+    let path = socket_path.to_string_lossy().into_owned();
+    let client_log = log.clone();
+    thread::spawn(move || {
+        if let Err(err) = run_keyboard_transition_client(path, client_log) {
+            let _ = err_tx.send(err);
+        }
+    });
+
+    pump_keyboard_until(&mut runtime, &log, &err_rx, "mapped windows", |s| {
+        s.windows.is_some()
+    });
+    let (win_a, win_b) = log.lock().unwrap().windows.expect("windows");
+    let (old, new) = (win_b, win_a);
+    pump_keyboard_until(&mut runtime, &log, &err_rx, "enter on the newer window", |s| {
+        s.events.iter().any(|e| matches!(e, KeyboardWire::Enter { surface, .. } if *surface == old))
+    });
+
+    runtime.display_mut().evdev_key_input(KEY_A, true, 300);
+    runtime.display_mut().evdev_key_input(KEY_LEFT_ALT, true, 301);
+    pump_keyboard_until(&mut runtime, &log, &err_rx, "held A and Alt on old focus", |s| {
+        let held = |key| {
+            s.events.contains(&KeyboardWire::Key { surface: Some(old), key, pressed: true })
+        };
+        held(KEY_A) && held(KEY_LEFT_ALT)
+    });
+
+    runtime.display_mut().evdev_key_input(KEY_TAB, true, 302);
+    pump_keyboard_until(&mut runtime, &log, &err_rx, "focus moved to new window", |s| {
+        s.events
+            .iter()
+            .skip_while(|e| **e != KeyboardWire::Leave { surface: old })
+            .any(|e| matches!(e, KeyboardWire::Enter { surface, .. } if *surface == new))
+    });
+
+    runtime.display_mut().evdev_key_input(KEY_TAB, false, 303);
+    runtime.display_mut().evdev_key_input(KEY_A, false, 304);
+    runtime.display_mut().evdev_key_input(KEY_LEFT_ALT, false, 305);
+    pump_keyboard_until(&mut runtime, &log, &err_rx, "released keys on new focus", |s| {
+        let released = |key| {
+            s.events.contains(&KeyboardWire::Key { surface: Some(new), key, pressed: false })
+        };
+        released(KEY_A) && released(KEY_LEFT_ALT)
+    });
+
+    let state = log.lock().unwrap();
+    let events = &state.events;
+    assert!(
+        events.iter().all(|e| !matches!(e, KeyboardWire::Key { key, .. } if *key == KEY_TAB)),
+        "Tab must never reach a client: {events:?}"
+    );
+    let leave = events
+        .iter()
+        .position(|e| *e == KeyboardWire::Leave { surface: old })
+        .expect("leave on old focus");
+    let enter = leave
+        + events[leave..]
+            .iter()
+            .position(|e| matches!(e, KeyboardWire::Enter { surface, .. } if *surface == new))
+            .expect("enter on new focus");
+    assert!(leave < enter, "leave(old) must precede enter(new): {events:?}");
+    match &events[enter] {
+        KeyboardWire::Enter { keys, .. } => {
+            assert!(keys.contains(&KEY_A), "enter must carry held A: {keys:?}");
+            assert!(keys.contains(&KEY_LEFT_ALT), "enter must carry held Alt: {keys:?}");
+            assert!(!keys.contains(&KEY_TAB), "enter must not carry Tab: {keys:?}");
+        }
+        _ => unreachable!(),
+    }
+    assert!(
+        events[leave + 1..].iter().all(|e| match e {
+            KeyboardWire::Enter { surface, .. } | KeyboardWire::Leave { surface } => *surface != old,
+            KeyboardWire::Key { surface, .. } => *surface != Some(old),
+        }),
+        "no event may reach old focus after leave: {events:?}"
+    );
+    let released = |key| {
+        events[enter..].contains(&KeyboardWire::Key { surface: Some(new), key, pressed: false })
+    };
+    assert!(released(KEY_A), "released A must reach new focus: {events:?}");
+    assert!(released(KEY_LEFT_ALT), "released Alt must reach new focus: {events:?}");
 }
