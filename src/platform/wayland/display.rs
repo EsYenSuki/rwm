@@ -12,7 +12,7 @@
 //! Smithay's `Display<D>` does **not** store `D` internally — `D` is passed
 //! to `dispatch_clients(&mut D)` so the compositor owns the state separately.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -21,16 +21,34 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use smithay::backend::input::{ButtonState, KeyState};
+use smithay::input::keyboard::{FilterResult, Keycode, ModifiersState, XkbConfig};
+use smithay::input::pointer::{ButtonEvent, MotionEvent};
+use smithay::input::{Seat, SeatState};
 use smithay::output::Output;
-use smithay::utils::{Logical, Rectangle};
-use smithay::wayland::shell::xdg::{PopupSurface, PositionerState};
+use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER};
+use smithay::wayland::shell::xdg::{PopupSurface, PositionerState, ToplevelSurface};
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason, ObjectId};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Display, DisplayHandle, ListeningSocket, Resource};
 
+use crate::core::actions::{Action, Key, MOD_1, MOD_4, MOD_CONTROL, MOD_SHIFT};
 use crate::core::geometry::{Gaps, Rect};
 use crate::core::tree::LeafId;
 use crate::core::workspace::Workspace;
+
+/// Keyboard repeat delay (ms) and rate (keys per second) for the seat.
+const REPEAT_DELAY_MS: i32 = 200;
+const REPEAT_RATE: i32 = 25;
+
+/// Synthetic or device input delivered to the seat on the loop thread.
+/// `code` is the evdev keycode (kernel numbering, without the +8 offset).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SeatInput {
+    Key { code: u32, pressed: bool, time: u32 },
+    PointerMotion { x: f64, y: f64, time: u32 },
+    PointerButton { button: u32, pressed: bool, time: u32 },
+}
 
 /// Fixed virtual output size.  There is no EDID, connector or mode discovery
 /// yet; real outputs arrive with the DRM/KMS phase.
@@ -218,18 +236,27 @@ pub struct RwmState {
     shm: smithay::wayland::shm::ShmState,
     output: smithay::wayland::output::OutputManagerState,
     output_instance: Output,
-    seat: smithay::input::SeatState<Self>,
+    seat_state: SeatState<Self>,
+    seat: Seat<Self>,
     tracker: Arc<LifecycleTracker>,
     /// Shared tiling membership and focus; leaves are backend-neutral IDs.
     workspace: Workspace,
     /// Maps each toplevel's wl_surface to its shared-core leaf ID.
     leaf_by_surface: HashMap<ObjectId, LeafId>,
     next_leaf: LeafId,
+    /// Shared keybindings from `core::actions`, the same table X11 uses.
+    bindings: Vec<Key>,
+    /// Keycodes (XKB, evdev + 8) whose press was consumed by a binding.  Their
+    /// release is consumed too, so a client never sees half a key pair.
+    intercepted_keys: HashSet<u32>,
 }
 
 impl RwmState {
     /// Create the compositor state and register all globals.
-    pub fn new_with_globals(dh: &DisplayHandle, tracker: Arc<LifecycleTracker>) -> Self {
+    pub fn new_with_globals(
+        dh: &DisplayHandle,
+        tracker: Arc<LifecycleTracker>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let xdg_shell = smithay::wayland::shell::xdg::XdgShellState::new::<RwmState>(dh);
         let compositor = smithay::wayland::compositor::CompositorState::new::<RwmState>(dh);
         let shm = smithay::wayland::shm::ShmState::new::<RwmState>(
@@ -263,21 +290,27 @@ impl RwmState {
         let output_manager =
             smithay::wayland::output::OutputManagerState::new_with_xdg_output::<RwmState>(dh);
 
-        let mut seat = smithay::input::SeatState::new();
-        let _seat = seat.new_wl_seat(dh, "default");
+        let mut seat_state = SeatState::new();
+        let mut seat = seat_state.new_wl_seat(dh, "default");
+        seat.add_keyboard(XkbConfig::default(), REPEAT_DELAY_MS, REPEAT_RATE)
+            .map_err(|err| format!("seat keyboard init failed: {err:?}"))?;
+        seat.add_pointer();
 
-        Self {
+        Ok(Self {
             xdg_shell,
             compositor,
             shm,
             output: output_manager,
             output_instance: output,
+            seat_state,
             seat,
             tracker,
             workspace: Workspace::new(),
             leaf_by_surface: HashMap::new(),
             next_leaf: 1,
-        }
+            bindings: crate::core::actions::bindings(),
+            intercepted_keys: HashSet::new(),
+        })
     }
 
     /// Number of tracked xdg_toplevel surfaces.
@@ -334,6 +367,147 @@ impl RwmState {
                 self.tracker.record(LifecycleEvent::ConfigureSent);
             }
         }
+        self.sync_keyboard_focus();
+    }
+
+    /// Hands keyboard focus to the workspace's focused toplevel.  Smithay sends
+    /// leave/enter to the clients, and nothing is sent when focus is unchanged.
+    fn sync_keyboard_focus(&mut self) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let target = self
+            .workspace
+            .focused()
+            .and_then(|leaf| self.toplevel_for_leaf(leaf))
+            .map(|toplevel| toplevel.wl_surface().clone());
+        if keyboard.current_focus() != target {
+            keyboard.set_focus(self, target, SERIAL_COUNTER.next_serial());
+        }
+    }
+
+    fn toplevel_for_leaf(&self, leaf: LeafId) -> Option<ToplevelSurface> {
+        self.xdg_shell
+            .toplevel_surfaces()
+            .iter()
+            .find(|toplevel| self.leaf_by_surface.get(&toplevel.wl_surface().id()) == Some(&leaf))
+            .cloned()
+    }
+
+    /// Tiled leaf whose rectangle contains `point`, with that rectangle.
+    /// Untiled (transient) toplevels have no rectangle and are not hit-tested.
+    fn leaf_at(&self, point: Point<f64, Logical>) -> Option<(LeafId, Rect)> {
+        self.workspace
+            .layout(tiling_area(), &Gaps::default())
+            .into_iter()
+            .find(|(_, rect)| {
+                let (x0, y0) = (rect.x as f64, rect.y as f64);
+                let (x1, y1) = (x0 + rect.w as f64, y0 + rect.h as f64);
+                point.x >= x0 && point.x < x1 && point.y >= y0 && point.y < y1
+            })
+    }
+
+    /// Pointer focus for `point`: the surface and its origin in compositor space.
+    fn surface_at(&self, point: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
+        let (leaf, rect) = self.leaf_at(point)?;
+        let surface = self.toplevel_for_leaf(leaf)?.wl_surface().clone();
+        Some((surface, (rect.x as f64, rect.y as f64).into()))
+    }
+
+    /// Keyboard input.  Bound keys run their shared action and are never
+    /// forwarded to the client; a bound press also swallows its release.
+    pub fn key_input(&mut self, code: u32, pressed: bool, time: u32) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let state = if pressed { KeyState::Pressed } else { KeyState::Released };
+        let serial = SERIAL_COUNTER.next_serial();
+        let outcome = keyboard.input(
+            self,
+            Keycode::new(code),
+            state,
+            serial,
+            time,
+            |rwm, mods, keysym| {
+                if !pressed {
+                    return if rwm.intercepted_keys.remove(&code) {
+                        FilterResult::Intercept(None)
+                    } else {
+                        FilterResult::Forward
+                    };
+                }
+                let sym = keysym.raw_latin_sym_or_raw_current_sym().map(|sym| sym.raw());
+                let mask = modifier_mask(mods);
+                let action = sym.and_then(|sym| {
+                    rwm.bindings
+                        .iter()
+                        .find(|key| key.keysym == sym && key.mods == mask)
+                        .map(|key| key.action)
+                });
+                match action {
+                    Some(action) => {
+                        rwm.intercepted_keys.insert(code);
+                        FilterResult::Intercept(Some(action))
+                    }
+                    None => FilterResult::Forward,
+                }
+            },
+        );
+        if let Some(Some(action)) = outcome {
+            self.run_action(action);
+        }
+    }
+
+    /// Runs a bound action through shared workspace state.  Actions Wayland
+    /// does not implement yet are consumed rather than forwarded.
+    fn run_action(&mut self, action: Action) {
+        match action {
+            Action::FocusStack(delta) => {
+                if self.workspace.focus_step(delta) {
+                    self.reflow();
+                }
+            }
+            Action::KillClient => {
+                if let Some(toplevel) = self
+                    .workspace
+                    .focused()
+                    .and_then(|leaf| self.toplevel_for_leaf(leaf))
+                {
+                    toplevel.send_close();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn pointer_motion(&mut self, x: f64, y: f64, time: u32) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let location: Point<f64, Logical> = (x, y).into();
+        let focus = self.surface_at(location);
+        let serial = SERIAL_COUNTER.next_serial();
+        pointer.motion(self, focus, &MotionEvent { location, serial, time });
+        pointer.frame(self);
+    }
+
+    /// Pointer button.  A press on a tiled toplevel focuses it through the
+    /// shared workspace, then the button is delivered to the pointer focus.
+    pub fn pointer_button(&mut self, button: u32, pressed: bool, time: u32) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        if pressed {
+            if let Some((leaf, _)) = self.leaf_at(pointer.current_location()) {
+                if self.workspace.focus(leaf) {
+                    self.reflow();
+                }
+            }
+        }
+        let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
+        let serial = SERIAL_COUNTER.next_serial();
+        pointer.button(self, &ButtonEvent { serial, time, button, state });
+        pointer.frame(self);
     }
 
     /// Brings a toplevel's workspace state in line with its buffer and parent.
@@ -410,6 +584,25 @@ fn tiling_area() -> Rect {
         w: OUTPUT_W,
         h: OUTPUT_H,
     }
+}
+
+/// Modifier mask in `core::actions` terms.  Lock and num-lock state are not
+/// part of the match, as on X11.
+fn modifier_mask(mods: &ModifiersState) -> u16 {
+    let mut mask = 0;
+    if mods.shift {
+        mask |= MOD_SHIFT;
+    }
+    if mods.ctrl {
+        mask |= MOD_CONTROL;
+    }
+    if mods.alt {
+        mask |= MOD_1;
+    }
+    if mods.logo {
+        mask |= MOD_4;
+    }
+    mask
 }
 
 /// Current surface size from the committed buffer, in surface coordinates.
@@ -594,8 +787,8 @@ impl smithay::input::SeatHandler for RwmState {
     type PointerFocus = WlSurface;
     type TouchFocus = WlSurface;
 
-    fn seat_state(&mut self) -> &mut smithay::input::SeatState<Self> {
-        &mut self.seat
+    fn seat_state(&mut self) -> &mut SeatState<Self> {
+        &mut self.seat_state
     }
 
     fn focus_changed(
@@ -715,7 +908,7 @@ impl WaylandDisplay {
             let display = Display::<RwmState>::new()?;
             let dh = display.handle();
             let tracker = Arc::new(LifecycleTracker::new());
-            let state = RwmState::new_with_globals(&dh, tracker.clone());
+            let state = RwmState::new_with_globals(&dh, tracker.clone())?;
             Ok(Self {
                 display,
                 socket: Some(socket),
@@ -816,9 +1009,39 @@ impl WaylandDisplay {
         self.shutdown.load(Ordering::SeqCst)
     }
 
+    /// Apply one seat input event on the loop thread, then flush the
+    /// resulting enter/leave, key, pointer and configure events.
+    pub fn apply_input(&mut self, input: SeatInput) {
+        match input {
+            SeatInput::Key { code, pressed, time } => self.state.key_input(code, pressed, time),
+            SeatInput::PointerMotion { x, y, time } => self.state.pointer_motion(x, y, time),
+            SeatInput::PointerButton { button, pressed, time } => {
+                self.state.pointer_button(button, pressed, time)
+            }
+        }
+        if let Err(err) = self.display.flush_clients() {
+            self.record_error("flush input", err);
+        }
+    }
+
     /// Flush pending events to clients.
     pub fn flush(&mut self) -> io::Result<()> {
         self.display.flush_clients()
+    }
+
+    /// Convenience wrapper: inject a keyboard key event.
+    pub fn key_input(&mut self, code: u32, pressed: bool, time: u32) {
+        self.apply_input(SeatInput::Key { code, pressed, time });
+    }
+
+    /// Convenience wrapper: inject pointer motion.
+    pub fn pointer_motion(&mut self, x: f64, y: f64, time: u32) {
+        self.apply_input(SeatInput::PointerMotion { x, y, time });
+    }
+
+    /// Convenience wrapper: inject a pointer button event.
+    pub fn pointer_button(&mut self, button: u32, pressed: bool, time: u32) {
+        self.apply_input(SeatInput::PointerButton { button, pressed, time });
     }
 
     /// Dispatch pending client requests and flush queued events.

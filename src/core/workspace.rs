@@ -101,6 +101,27 @@ impl Workspace {
         }
     }
 
+    /// Moves focus `delta` steps through the recency stack, wrapping around.
+    /// The target becomes most recent, so repeated steps alternate between
+    /// the two latest members, as Alt+Tab does.  Returns false when there is
+    /// no other member to move to.
+    pub fn focus_step(&mut self, delta: i32) -> bool {
+        let len = self.stack.len();
+        if len < 2 {
+            return false;
+        }
+        let current = self
+            .focus
+            .and_then(|id| self.stack.iter().position(|&member| member == id))
+            .unwrap_or(0);
+        let next = if delta >= 0 {
+            (current + 1) % len
+        } else {
+            (current + len - 1) % len
+        };
+        self.focus(self.stack[next])
+    }
+
     pub fn focused(&self) -> Option<LeafId> {
         self.focus
     }

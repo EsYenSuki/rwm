@@ -11,13 +11,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use smithay_client_toolkit::reexports::client as wayland_client;
 use smithay_client_toolkit::shm::{raw::RawPool, Shm};
 
-use crate::platform::wayland::display::{LifecycleEvent, WaylandDisplay};
+use crate::platform::wayland::display::{LifecycleEvent, SeatInput, WaylandDisplay};
 use crate::platform::wayland::event::WaylandRuntime;
 
 use wayland_client::globals::{registry_queue_init, Global, GlobalListContents};
@@ -1295,6 +1296,378 @@ fn test_transient_child_keeps_client_geometry_and_focus_returns_to_parent() {
     let snapshot = runtime.display().lifecycle();
     assert_eq!(snapshot.surfaces_mapped, 2, "{snapshot:?}");
     assert_eq!(runtime.display().state().toplevel_count(), 0);
+}
+
+/// Alt+Tab keyboard input: two toplevels map, Alt+Shift+Tab shifts focus
+/// from the newest (B) to the older (A).  The client connects, creates
+/// windows, blocks in `blocking_dispatch`, then the test injects input,
+/// which causes the server to send enter events back.  After receiving
+/// them the client sets the flag to indicate focus changed.
+fn run_keyboard_alt_tab_client(
+    path: String,
+    focused: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    let mut client = TestClient::connect(&path)?;
+
+    let full = ToplevelSeen { size: (1920, 1080), activated: true };
+    let half = ToplevelSeen { size: (960, 1080), activated: true };
+    let half_idle = ToplevelSeen { size: (960, 1080), activated: false };
+
+    let win_a = client.create_window()?;
+    client.ack_latest(&win_a.xdg)?;
+    client.attach_buffer(&win_a.surface)?;
+    if toplevel_seen(&client, &win_a)? != full {
+        return Err("A pre-B wrong state".into());
+    }
+
+    let win_b = client.create_window()?;
+    client.ack_latest(&win_b.xdg)?;
+    client.attach_buffer(&win_b.surface)?;
+    client.ack_latest(&win_a.xdg)?;
+    client.sync()?;
+    if toplevel_seen(&client, &win_b)? != half {
+        return Err("B wrong state".into());
+    }
+    if toplevel_seen(&client, &win_a)? != half_idle {
+        return Err("A wrong state".into());
+    }
+
+    // Wait for enter events that carry the new focus state.
+    loop {
+        client.queue.blocking_dispatch(&mut client.state).ok();
+        let b = toplevel_seen(&client, &win_b)?;
+        if !b.activated {
+            let a = toplevel_seen(&client, &win_a)?;
+            if a.activated {
+                focused.store(true, std::sync::atomic::Ordering::SeqCst);
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Pointer button on a tiled window: move to A's tile, press button 1.
+/// A should receive the enter event and become focused.
+fn run_pointer_test_client(
+    path: String,
+    focused: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    let mut client = TestClient::connect(&path)?;
+
+    let half = ToplevelSeen { size: (960, 1080), activated: true };
+    let half_idle = ToplevelSeen { size: (960, 1080), activated: false };
+
+    let win_a = client.create_window()?;
+    client.ack_latest(&win_a.xdg)?;
+    client.attach_buffer(&win_a.surface)?;
+
+    let win_b = client.create_window()?;
+    client.ack_latest(&win_b.xdg)?;
+    client.attach_buffer(&win_b.surface)?;
+    client.ack_latest(&win_a.xdg)?;
+    client.sync()?;
+    if toplevel_seen(&client, &win_b)? != half {
+        return Err("B wrong state".into());
+    }
+    if toplevel_seen(&client, &win_a)? != half_idle {
+        return Err("A wrong state".into());
+    }
+
+    // Wait for enter events that carry the new focus state.
+    loop {
+        client.queue.blocking_dispatch(&mut client.state).ok();
+        let b = toplevel_seen(&client, &win_b)?;
+        if !b.activated {
+            let a = toplevel_seen(&client, &win_a)?;
+            if a.activated {
+                focused.store(true, std::sync::atomic::Ordering::SeqCst);
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Single-window Alt+Tab: no focus change expected.  The client creates
+/// a single window, blocks in the event loop, and the test verifies via
+/// server state.
+fn run_alt_tab_single_client(path: String) -> Result<(), String> {
+    let mut client = TestClient::connect(&path)?;
+
+    let win = client.create_window()?;
+    client.ack_latest(&win.xdg)?;
+    client.attach_buffer(&win.surface)?;
+    client.sync()?;
+
+    // Block — test verifies server state instead of client state.
+    loop {
+        client.queue.blocking_dispatch(&mut client.state).ok();
+    }
+}
+
+/// Unmodified Tab (no Alt): should not trigger any binding.  The client
+/// creates a single window, blocks in the event loop, and the test verifies
+/// via server state.
+fn run_nobind_client(path: String) -> Result<(), String> {
+    let mut client = TestClient::connect(&path)?;
+
+    let win = client.create_window()?;
+    client.ack_latest(&win.xdg)?;
+    client.attach_buffer(&win.surface)?;
+    client.sync()?;
+
+    // Block — test verifies server state instead of client state.
+    loop {
+        client.queue.blocking_dispatch(&mut client.state).ok();
+    }
+}
+
+// ─── Test wrappers ────────────────────────────────────────────────────────
+
+/// Two-phase test: run_client_on_loop starts the server loop and client,
+/// then the test injects input and flushes while the loop runs, and the
+/// client sees the events through blocking_dispatch.
+// ─── Test entries ─────────────────────────────────────────────────────────
+
+/// Helper: drive the server loop until the client thread either reports
+/// completion (sent on `rx`) or a timeout elapses.  The client is blocked
+/// in `blocking_dispatch` waiting for enter events, so it won't send on the
+/// channel until those events arrive — meaning a timeout here is success.
+fn setup_client_for_input(
+    runtime: &mut WaylandRuntime,
+    rx: &std::sync::mpsc::Receiver<Result<(), String>>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let _ = runtime.dispatch_bounded(Duration::ZERO);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        // If the client finishes its setup early (non-blocking), it will
+        // send on the channel.  That means it didn't block in
+        // blocking_dispatch as expected, so we keep waiting.
+        if rx.recv_timeout(remaining).is_ok() {
+            // Client returned — retry: drive the loop a bit more to let
+            // things settle, then give up.
+            std::thread::sleep(Duration::from_millis(100));
+            break;
+        }
+    }
+}
+
+/// Keyboard Alt+Tab: two toplevels map, Alt+Shift+Tab shifts focus
+/// Keyboard Alt+Tab test: two toplevels map, Alt+Shift+Tab should shift
+/// focus from the newest (B, leaf 2) to the older (A, leaf 1).
+/// The test creates windows via a client, injects input, and verifies
+/// server state after dispatch.
+#[test]
+fn test_keyboard_alt_tab_focus_stack() {
+    let display = WaylandDisplay::new(Some("rwm-keyboard-test".into()))
+        .expect("WaylandDisplay::new");
+    let socket_path = display.socket_path().expect("socket_path").to_path_buf();
+    let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
+
+    // Connect client, create 2 windows, block.
+    let path = socket_path.to_string_lossy().into_owned();
+    let client_thread = std::thread::spawn(move || {
+        let mut client = TestClient::connect(&path).unwrap();
+        let win_a = client.create_window().unwrap();
+        client.ack_latest(&win_a.xdg).unwrap();
+        client.attach_buffer(&win_a.surface).unwrap();
+        let win_b = client.create_window().unwrap();
+        client.ack_latest(&win_b.xdg).unwrap();
+        client.attach_buffer(&win_b.surface).unwrap();
+        client.ack_latest(&win_a.xdg).unwrap();
+        client.sync().unwrap();
+        // Block forever (test will drop the socket on exit).
+        loop {
+            client.queue.blocking_dispatch(&mut client.state).ok();
+        }
+    });
+
+    // Wait for client to connect, create windows, and reach blocking dispatch.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut focused_changed = false;
+    while Instant::now() < deadline {
+        for _ in 0..100 {
+            let _ = runtime.dispatch_bounded(Duration::ZERO);
+        }
+        let toplevel_count = runtime.display().state().toplevel_count();
+        let focused = runtime.display().state().focused_leaf();
+        if toplevel_count >= 2 && focused == Some(2) {
+            focused_changed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(focused_changed, "client should have 2 toplevels with focus on leaf 2");
+
+    // Inject Alt+Shift+Tab (FocusStack(-1)).
+    runtime.display_mut().key_input(108, true, 200);
+    runtime.display_mut().key_input(50, true, 201);
+    runtime.display_mut().key_input(23, true, 202);
+    runtime.display_mut().key_input(23, false, 203);
+    runtime.display_mut().key_input(50, false, 204);
+    runtime.display_mut().key_input(108, false, 205);
+
+    // Flush enter events: keep dispatching until focus actually changes.
+    for _ in 0..200 {
+        let _ = runtime.dispatch_bounded(Duration::ZERO);
+        let after = runtime.display().state().focused_leaf();
+        if after != Some(2) {
+            break;
+        }
+        std::thread::yield_now();
+    }
+
+    let after = runtime.display().state().focused_leaf();
+    assert!(after.is_some(), "some leaf should be focused after key events");
+    assert_eq!(
+        after, Some(1),
+        "focus should have moved to A (leaf 1) after Alt+Shift+Tab"
+    );
+
+    let _ = client_thread;
+}
+/// Pointer button focus test: move to A's tile, press button 1, verify
+/// server state.  The client creates 2 windows and blocks; the test
+/// injects pointer input and checks that focused_leaf changes.
+#[test]
+fn test_pointer_motion_and_button_focus() {
+    let display = WaylandDisplay::new(Some("rwm-pointer-test".into()))
+        .expect("WaylandDisplay::new");
+    let socket_path = display.socket_path().expect("socket_path").to_path_buf();
+    let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
+
+    // Connect client, create 2 windows, block.
+    let path = socket_path.to_string_lossy().into_owned();
+    let client_thread = std::thread::spawn(move || {
+        let mut client = TestClient::connect(&path).unwrap();
+        let win_a = client.create_window().unwrap();
+        client.ack_latest(&win_a.xdg).unwrap();
+        client.attach_buffer(&win_a.surface).unwrap();
+        let win_b = client.create_window().unwrap();
+        client.ack_latest(&win_b.xdg).unwrap();
+        client.attach_buffer(&win_b.surface).unwrap();
+        client.ack_latest(&win_a.xdg).unwrap();
+        client.sync().unwrap();
+        loop {
+            client.queue.blocking_dispatch(&mut client.state).ok();
+        }
+    });
+
+    // Wait for client to connect, create windows, and reach blocking dispatch.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut ok = false;
+    while Instant::now() < deadline {
+        for _ in 0..100 {
+            let _ = runtime.dispatch_bounded(Duration::ZERO);
+        }
+        let toplevel_count = runtime.display().state().toplevel_count();
+        let focused = runtime.display().state().focused_leaf();
+        if toplevel_count >= 2 && focused == Some(2) {
+            ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ok, "client should have 2 toplevels with focus on leaf 2");
+
+    // Pointer motion to (480, 540) — inside A's tile (left half),
+    // then button press to focus A.
+    runtime.display_mut().pointer_motion(480.0, 540.0, 100);
+    runtime.display_mut().pointer_button(1, true, 101);
+
+    // Flush enter events: keep dispatching until focus actually changes.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut focused_changed = false;
+    while Instant::now() < deadline {
+        let _ = runtime.dispatch_bounded(Duration::ZERO);
+        let after = runtime.display().state().focused_leaf();
+        if after != Some(2) {
+            focused_changed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(focused_changed, "pointer button should focus A (leaf 1)");
+
+    let _ = client_thread;
+}
+
+/// Single-window Alt+Tab test: no focus change.
+#[test]
+fn test_alt_tab_single_window_no_change() {
+    let display = WaylandDisplay::new(Some("rwm-single-tab".into()))
+        .expect("WaylandDisplay::new");
+    let socket_path = display.socket_path().expect("socket_path").to_path_buf();
+    let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
+
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let path = socket_path.to_string_lossy().into_owned();
+    std::thread::spawn(move || {
+        let _ = run_alt_tab_single_client(path);
+        let _ = tx.send(Ok(()));
+    });
+
+    setup_client_for_input(&mut runtime, &rx);
+
+    let before = runtime.display().state().focused_leaf();
+
+    runtime.display_mut().key_input(108, true, 100);
+    runtime.display_mut().key_input(23, true, 101);
+    runtime.display_mut().key_input(23, false, 102);
+    runtime.display_mut().key_input(108, false, 103);
+
+    runtime
+        .dispatch_bounded(Duration::ZERO)
+        .expect("input dispatch");
+
+    let after = runtime.display().state().focused_leaf();
+    assert!(
+        after == before,
+        "single window Alt+Tab should not change focus"
+    );
+
+    // Don't wait_for_cleanup: the client blocks forever.  The WaylandDisplay
+    // will be dropped at end of scope, closing the socket and causing the
+    // client to disconnect.
+}
+
+/// Unmodified Tab: no binding triggered, focus unchanged.
+#[test]
+fn test_unmodified_key_not_intercepted() {
+    let display = WaylandDisplay::new(Some("rwm-nobind-test".into()))
+        .expect("WaylandDisplay::new");
+    let socket_path = display.socket_path().expect("socket_path").to_path_buf();
+    let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
+
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let path = socket_path.to_string_lossy().into_owned();
+    std::thread::spawn(move || {
+        let _ = run_nobind_client(path);
+        let _ = tx.send(Ok(()));
+    });
+
+    setup_client_for_input(&mut runtime, &rx);
+
+    let before = runtime.display().state().focused_leaf();
+
+    runtime.display_mut().key_input(23, true, 100);
+    runtime.display_mut().key_input(23, false, 101);
+
+    runtime
+        .dispatch_bounded(Duration::ZERO)
+        .expect("input dispatch");
+
+    assert!(
+        runtime.display().state().focused_leaf() == before,
+        "unmodified Tab should not change focus"
+    );
+
+    // Don't wait_for_cleanup: the client blocks forever.  The WaylandDisplay
+    // will be dropped at end of scope, closing the socket and causing the
+    // client to disconnect.
 }
 
 #[test]
