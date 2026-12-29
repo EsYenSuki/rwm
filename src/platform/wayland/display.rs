@@ -42,12 +42,26 @@ const REPEAT_DELAY_MS: i32 = 200;
 const REPEAT_RATE: i32 = 25;
 
 /// Synthetic or device input delivered to the seat on the loop thread.
-/// `code` is the evdev keycode (kernel numbering, without the +8 offset).
+/// `keycode` is an XKB keycode (evdev + 8), the typed `Keycode` Smithay's seat
+/// API consumes.  Raw evdev codes are converted once by [`evdev_key_event`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SeatInput {
-    Key { code: u32, pressed: bool, time: u32 },
+    Key { keycode: Keycode, pressed: bool, time: u32 },
     PointerMotion { x: f64, y: f64, time: u32 },
     PointerButton { button: u32, pressed: bool, time: u32 },
+}
+
+/// Offset between a Linux evdev `KEY_*` code and its XKB keycode.
+const EVDEV_TO_XKB_OFFSET: u32 = 8;
+
+/// Seat key event from a raw evdev code (`KEY_TAB` = 15, `KEY_LEFTALT` = 56).
+/// The offset is applied here and nowhere else.
+pub fn evdev_key_event(code: u32, pressed: bool, time: u32) -> SeatInput {
+    SeatInput::Key {
+        keycode: Keycode::new(code.saturating_add(EVDEV_TO_XKB_OFFSET)),
+        pressed,
+        time,
+    }
 }
 
 /// Fixed virtual output size.  There is no EDID, connector or mode discovery
@@ -246,9 +260,9 @@ pub struct RwmState {
     next_leaf: LeafId,
     /// Shared keybindings from `core::actions`, the same table X11 uses.
     bindings: Vec<Key>,
-    /// Keycodes (XKB, evdev + 8) whose press was consumed by a binding.  Their
-    /// release is consumed too, so a client never sees half a key pair.
-    intercepted_keys: HashSet<u32>,
+    /// XKB keycodes whose press was consumed by a binding.  Their release is
+    /// consumed too, so a client never sees half a key pair.
+    intercepted_keys: HashSet<Keycode>,
     /// Active popup grab: the popup surface, its seat and the serial from
     /// the grab request.  Used to dismiss the popup when the pointer
     /// leaves the grab area.
@@ -430,7 +444,7 @@ impl RwmState {
     /// their shared action and are never forwarded to the client; a bound
     /// press also swallows its release.  Unsupported actions are forwarded
     /// to the client so they are not silently dropped.
-    pub fn key_input(&mut self, code: u32, pressed: bool, time: u32) {
+    pub fn key_input(&mut self, keycode: Keycode, pressed: bool, time: u32) {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
@@ -438,13 +452,13 @@ impl RwmState {
         let serial = SERIAL_COUNTER.next_serial();
         let outcome = keyboard.input(
             self,
-            Keycode::new(code),
+            keycode,
             state,
             serial,
             time,
             |rwm, mods, keysym| {
                 if !pressed {
-                    return if rwm.intercepted_keys.remove(&code) {
+                    return if rwm.intercepted_keys.remove(&keycode) {
                         FilterResult::Intercept(None)
                     } else {
                         FilterResult::Forward
@@ -464,7 +478,7 @@ impl RwmState {
                 // silently dropped.
                 match action {
                     Some(action) if action.is_wayland_supported() => {
-                        rwm.intercepted_keys.insert(code);
+                        rwm.intercepted_keys.insert(keycode);
                         FilterResult::Intercept(Some(action))
                     }
                     _ => FilterResult::Forward,
@@ -1111,7 +1125,7 @@ impl WaylandDisplay {
     /// resulting enter/leave, key, pointer and configure events.
     pub fn apply_input(&mut self, input: SeatInput) {
         match input {
-            SeatInput::Key { code, pressed, time } => self.state.key_input(code, pressed, time),
+            SeatInput::Key { keycode, pressed, time } => self.state.key_input(keycode, pressed, time),
             SeatInput::PointerMotion { x, y, time } => self.state.pointer_motion(x, y, time),
             SeatInput::PointerButton { button, pressed, time } => {
                 self.state.pointer_button(button, pressed, time)
@@ -1127,9 +1141,14 @@ impl WaylandDisplay {
         self.display.flush_clients()
     }
 
-    /// Convenience wrapper: inject a keyboard key event.
+    /// Inject a key event given an XKB keycode (evdev + 8).
     pub fn key_input(&mut self, code: u32, pressed: bool, time: u32) {
-        self.apply_input(SeatInput::Key { code, pressed, time });
+        self.apply_input(SeatInput::Key { keycode: Keycode::new(code), pressed, time });
+    }
+
+    /// Inject a key event given a raw Linux evdev code.
+    pub fn evdev_key_input(&mut self, code: u32, pressed: bool, time: u32) {
+        self.apply_input(evdev_key_event(code, pressed, time));
     }
 
     /// Convenience wrapper: inject pointer motion.
@@ -1205,6 +1224,34 @@ impl Drop for WaylandDisplay {
         let _ = self.socket.take();
         if let Some(dir) = self.socket_dir.take() {
             let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[cfg(test)]
+mod key_unit_tests {
+    use super::*;
+
+    #[test]
+    fn evdev_codes_convert_once_to_xkb() {
+        assert_eq!(
+            evdev_key_event(15, true, 1),
+            SeatInput::Key { keycode: Keycode::new(23), pressed: true, time: 1 }
+        );
+        assert_eq!(
+            evdev_key_event(56, false, 2),
+            SeatInput::Key { keycode: Keycode::new(64), pressed: false, time: 2 }
+        );
+    }
+
+    #[test]
+    fn evdev_path_matches_xkb_callers_used_by_wire_tests() {
+        for (evdev, xkb) in [(15, 23), (100, 108), (42, 50)] {
+            assert_eq!(
+                evdev_key_event(evdev, true, 0),
+                SeatInput::Key { keycode: Keycode::new(xkb), pressed: true, time: 0 },
+                "evdev {evdev} should map to XKB {xkb}"
+            );
         }
     }
 }
