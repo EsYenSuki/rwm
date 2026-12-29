@@ -21,6 +21,19 @@ impl ResourceId {
     pub const NONE: ResourceId = ResourceId(0);
 }
 
+/// Borrowed reference to MPRIS artwork pixel data, carried by the
+/// `Artwork` command.  The caller (e.g. `wm.rs`) converts the
+/// `Arc<Artwork>` from the MPRIS snapshot into this view so the
+/// backend-neutral command layer never references native handles.
+#[derive(Clone, Debug)]
+pub struct ArtworkRef {
+    /// Source pixel buffer: straight-α BGRA, `cover_w × cover_h × 4` bytes.
+    pub rgba: Vec<u8>,
+    /// Native cover dimensions.
+    pub cover_w: u32,
+    pub cover_h: u32,
+}
+
 /// Straight-alpha normalized sRGB color.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Color {
@@ -187,6 +200,24 @@ pub enum Command {
         h: u32,
         x: i32,
         y: i32,
+    },
+    /// MPRIS cover-art compositing: cover-fits the source RGBA into `dst`, then
+    /// optionally draws a 3-stop vertical gradient overlay for text readability.
+    /// Only the X11 adapter interprets this variant (it uses Xft/XRender to
+    /// produce the cover-fit result). The source RGBA is straight-α 32-bit BGRA.
+    Artwork {
+        /// Cover-fit destination rectangle within the panel.
+        dst: Rect,
+        /// Source pixel buffer: straight-α BGRA, `cover_w × cover_h × 4` bytes.
+        rgba: Vec<u8>,
+        /// Native cover dimensions (used for the cover-fit calculation).
+        cover_w: u32,
+        cover_h: u32,
+        /// If true, draw a 3-stop vertical gradient over the cover art
+        /// (top 25 % opaque background → bottom 75 % transparent).
+        gradient: bool,
+        /// Gradient overlay color (only used when `gradient` is true).
+        gradient_color: Color,
     },
     PushClip(Rect),
     PopClip,

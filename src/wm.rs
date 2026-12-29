@@ -8865,14 +8865,29 @@ impl Wm {
                 self.mpris_marker_rect = Some((x, y, marker_w, marker_h));
                 self.drw.resize(rw, ph);
                 // Build MPRIS panel commands via the shared command pipeline.
-                let has_art = player.artwork.is_some();
+                // Pass artwork so the command pipeline can generate the Artwork
+                // command for cover-art + gradient rendering in the X11 adapter.
+                let artwork = player
+                    .artwork
+                    .as_ref()
+                    .and_then(|art| {
+                        if art.width > 0 && art.height > 0 && art.rgba.len() >= art.width * art.height * 4 {
+                            Some(crate::render::commands::ArtworkRef {
+                                rgba: art.rgba.clone(),
+                                cover_w: art.width as u32,
+                                cover_h: art.height as u32,
+                            })
+                        } else {
+                            None
+                        }
+                    });
                 let panel_cmds = mpris_panel_commands(
                     &self.metrics,
                     rw as i32,
                     bh,
                     status,
                     player.volume,
-                    has_art,
+                    artwork,
                     player.playing,
                 );
                 if let Err(e) = self.drw.execute_commands(&self.metrics, &panel_cmds) {

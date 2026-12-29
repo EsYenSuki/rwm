@@ -1029,7 +1029,7 @@ pub(crate) fn mpris_panel_commands(
     bh: i32,
     status: &crate::services::status::Status,
     volume: f32,
-    has_artwork: bool,
+    artwork: Option<crate::render::commands::ArtworkRef>,
     playing: bool,
 ) -> Vec<crate::render::commands::Command> {
     let mut cmds: Vec<crate::render::commands::Command> = Vec::new();
@@ -1046,6 +1046,21 @@ pub(crate) fn mpris_panel_commands(
         rect: Rect { x: 0, y: BORDERPX, w: w as u32, h: (panel_h - BORDERPX * 2) as u32 },
         color: Color::from_rgba(norm.bg),
     });
+
+    // Artwork compositing: cover-fit the cover art into the full panel,
+    // then draw a gradient overlay for text readability. This must happen
+    // BEFORE controls and status so they draw on top.
+    let has_artwork = artwork.is_some();
+    if let Some(art) = &artwork {
+        cmds.push(Command::Artwork {
+            dst: Rect { x: 0, y: 0, w: w as u32, h: panel_h as u32 },
+            rgba: art.rgba.clone(),
+            cover_w: art.cover_w,
+            cover_h: art.cover_h,
+            gradient: true,
+            gradient_color: Color::from_rgba(norm.bg),
+        });
+    }
 
     let (slider_x, slider_w) = mpris_slider_span(w);
     let volume_x = slider_x + slider_w + 6;
@@ -1994,7 +2009,7 @@ mod tests {
     fn mpris_panel_commands_produces_expected_structure() {
         let m = FixedMetrics::new(10, 19, 19);
         let status = crate::services::status::StatusSampler::new().sample();
-        let cmds = mpris_panel_commands(&m, 600, 35, &status, 0.5, false, true);
+        let cmds = mpris_panel_commands(&m, 600, 35, &status, 0.5, None, true);
         // Should have: border + bg + 3 controls + track + volume + status runs
         let fill_rects: Vec<_> = cmds.iter()
             .filter(|c| matches!(c, Command::FillRect { .. }))
@@ -2147,6 +2162,9 @@ mod tests {
         let cmds_30 = mpris_panel_commands(&m, 400, 30, &status, 0.5, None, true, 7, None);
         // 38px bar → bh=38, panel_h=76, control_y=42
         let cmds_38 = mpris_panel_commands(&m, 400, 38, &status, 0.5, None, true, 23, None);
+        let cmds_30 = mpris_panel_commands(&m, 400, 30, &status, 0.5, None, true);
+        // 38px bar → bh=38, panel_h=76, control_y=42
+        let cmds_38 = mpris_panel_commands(&m, 400, 38, &status, 0.5, None, true);
 
         // Control GlyphRun Y-coordinates must match the formula: bh+4
         let controls_30: Vec<_> = cmds_30.iter()
@@ -2185,6 +2203,9 @@ mod tests {
         let cmds_small = mpris_panel_commands(&m, 400, 20, &status, 0.5, None, true, 0, None);
         let cmds_medium = mpris_panel_commands(&m, 400, 30, &status, 0.5, None, true, 0, None);
         let cmds_large = mpris_panel_commands(&m, 400, 38, &status, 0.5, None, true, 0, None);
+        let cmds_small = mpris_panel_commands(&m, 400, 20, &status, 0.5, None, true);
+        let cmds_medium = mpris_panel_commands(&m, 400, 30, &status, 0.5, None, true);
+        let cmds_large = mpris_panel_commands(&m, 400, 38, &status, 0.5, None, true);
 
         // Border FillRect height should equal panel_h = bh * 2
         let border_rects: Vec<_> = cmds_small.iter()
@@ -2238,6 +2259,7 @@ mod tests {
 
         for volume in [0.0, 0.25, 0.5, 0.75, 1.0] {
             let cmds = mpris_panel_commands(&m, 400, bh, &status, volume, None, true, 0, None);
+            let cmds = mpris_panel_commands(&m, 400, bh, &status, volume, None, true);
 
             // Find fill bar (color 0xa6e3a1) and knob (color 0xb8e9b4)
             let fill_colors: Vec<_> = cmds.iter()
@@ -2270,6 +2292,7 @@ mod tests {
     /// FontAwesome glyph codepoints are correct: play=f04b, pause=f04c,
     /// previous=f048, next=f051 (exact original codepoints from 4a436bd UTF-8
     /// decoding). The play/pause toggle depends on `playing`.
+    /// previous=f04a, next=f04e. The play/pause toggle depends on `playing`.
     #[test]
     fn mpris_panel_glyph_codepoints_and_play_pause_toggle() {
         let m = FixedMetrics::new(10, 19, 19);
@@ -2279,6 +2302,9 @@ mod tests {
         let playing = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 17, None);
         // playing=false → show PLAY icon (f04b)
         let paused = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, false, 17, None);
+        let playing = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true);
+        // playing=false → show PLAY icon (f04b)
+        let paused = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, false);
 
         // Compute expected x positions (matching mpris_panel_commands logic):
         // slider_x = MPRIS_CONTROL_W + 12 = 46
@@ -2304,6 +2330,9 @@ mod tests {
         // Playing → PAUSE icon (f04c), Paused → PLAY icon (f04b)
         assert_eq!(play_glyph, Some("\u{f04c}"), "playing=true: playback must show PAUSE icon f04c");
         assert_eq!(pause_glyph, Some("\u{f04b}"), "playing=false: playback must show PLAY icon f04b");
+        // Playing → PAUSE icon, Paused → PLAY icon
+        assert_eq!(play_glyph, Some("\u{f04c}"), "playing: playback button must be f04c (pause)");
+        assert_eq!(pause_glyph, Some("\u{f04b}"), "paused: playback button must be f04b (play)");
 
         // Previous and next must be consistent (not toggling)
         let prev_glyph = playing.iter()
@@ -2317,6 +2346,8 @@ mod tests {
 
         assert_eq!(prev_glyph, Some("\u{f048}"), "previous must be f048 (original 4a436bd)");
         assert_eq!(next_glyph, Some("\u{f051}"), "next must be f051 (original 4a436bd)");
+        assert_eq!(prev_glyph, Some("\u{f04a}"), "previous must be f04a");
+        assert_eq!(next_glyph, Some("\u{f04e}"), "next must be f04e");
     }
 
     /// ScrollText foreground color is preserved from status run — not white.
@@ -2342,6 +2373,7 @@ mod tests {
         };
 
         let cmds = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 23, None);
+        let cmds = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true);
 
         // Find ScrollText command
         let scroll_cmds: Vec<_> = cmds.iter()
@@ -2380,6 +2412,7 @@ mod tests {
         };
 
         let cmds = status_commands(&m, Some(&status), 300, 35, 42, None);
+        let cmds = status_commands(&m, Some(&status), 300, 35, 42);
 
         let scroll_fg: Vec<_> = cmds.iter()
             .filter_map(|c| if let Command::ScrollText { fg, .. } = c { Some(*fg) } else { None })

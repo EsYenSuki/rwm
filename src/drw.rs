@@ -1152,6 +1152,45 @@ impl Drw {
                 Command::ArgbPixels { pixels, w, h, x, y } => {
                     self.present_argb(pixels, *w, *h, *x, *y);
                 }
+                Command::Artwork {
+                    dst,
+                    rgba,
+                    cover_w,
+                    cover_h,
+                    gradient,
+                    gradient_color,
+                } => {
+                    let Some(m) = m else {
+                        return Err("X11 bar adapter: artwork requires metrics");
+                    };
+                    let cover_art = std::sync::Arc::new(crate::mpris::Artwork {
+                        rgba: rgba.clone(),
+                        width: *cover_w as usize,
+                        height: *cover_h as usize,
+                    });
+                    let pic = self.artwork_picture(&cover_art, dst.w, dst.h);
+                    if let Some(picture) = pic {
+                        self.pic(dst.x, dst.y, dst.w, dst.h, picture);
+                        if *gradient {
+                            self.gradient(
+                                dst.x,
+                                dst.y,
+                                dst.w,
+                                dst.h,
+                                gradient_color.to_rgba(),
+                            );
+                        }
+                    } else if *gradient {
+                        // No artwork available; draw the gradient only.
+                        self.gradient(
+                            dst.x,
+                            dst.y,
+                            dst.w,
+                            dst.h,
+                            gradient_color.to_rgba(),
+                        );
+                    }
+                }
                 _ => return Err("X11 bar adapter: unsupported render command"),
             }
         }
