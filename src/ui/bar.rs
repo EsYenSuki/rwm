@@ -1031,6 +1031,7 @@ pub(crate) fn mpris_panel_commands(
     volume: f32,
     artwork: Option<crate::render::commands::ArtworkRef>,
     playing: bool,
+    scroll: u32,
 ) -> Vec<crate::render::commands::Command> {
     let mut cmds: Vec<crate::render::commands::Command> = Vec::new();
     let panel_h = bh * 2;
@@ -1172,7 +1173,7 @@ pub(crate) fn mpris_panel_commands(
             cmds.push(Command::ScrollText {
                 rect: Rect { x, y, w: actual_w as u32, h: content_h as u32 },
                 text: run.text.clone(),
-                scroll: 42, // set by caller in drw adapter
+                scroll,
                 fg: run_fg,
             });
             x += actual_w;
@@ -1745,7 +1746,7 @@ mod tests {
         assert!(scroll_cmd.is_some(), "status_commands should emit ScrollText when playing");
         let (text, scroll) = scroll_cmd.unwrap();
         assert!(text.contains("Very Long Song"), "scroll text should contain playing title");
-        assert_eq!(scroll, 42);
+        assert_eq!(scroll, 42, "scroll offset must flow through status_commands unchanged");
     }
 
     #[test]
@@ -2009,7 +2010,7 @@ mod tests {
     fn mpris_panel_commands_produces_expected_structure() {
         let m = FixedMetrics::new(10, 19, 19);
         let status = crate::services::status::StatusSampler::new().sample();
-        let cmds = mpris_panel_commands(&m, 600, 35, &status, 0.5, None, true);
+        let cmds = mpris_panel_commands(&m, 600, 35, &status, 0.5, None, true, 42);
         // Should have: border + bg + 3 controls + track + volume + status runs
         let fill_rects: Vec<_> = cmds.iter()
             .filter(|c| matches!(c, Command::FillRect { .. }))
@@ -2163,8 +2164,9 @@ mod tests {
         // 38px bar → bh=38, panel_h=76, control_y=42
         let cmds_38 = mpris_panel_commands(&m, 400, 38, &status, 0.5, None, true, 23, None);
         let cmds_30 = mpris_panel_commands(&m, 400, 30, &status, 0.5, None, true);
+        let cmds_30 = mpris_panel_commands(&m, 400, 30, &status, 0.5, None, true, 7);
         // 38px bar → bh=38, panel_h=76, control_y=42
-        let cmds_38 = mpris_panel_commands(&m, 400, 38, &status, 0.5, None, true);
+        let cmds_38 = mpris_panel_commands(&m, 400, 38, &status, 0.5, None, true, 23);
 
         // Control GlyphRun Y-coordinates must match the formula: bh+4
         let controls_30: Vec<_> = cmds_30.iter()
@@ -2206,6 +2208,9 @@ mod tests {
         let cmds_small = mpris_panel_commands(&m, 400, 20, &status, 0.5, None, true);
         let cmds_medium = mpris_panel_commands(&m, 400, 30, &status, 0.5, None, true);
         let cmds_large = mpris_panel_commands(&m, 400, 38, &status, 0.5, None, true);
+        let cmds_small = mpris_panel_commands(&m, 400, 20, &status, 0.5, None, true, 0);
+        let cmds_medium = mpris_panel_commands(&m, 400, 30, &status, 0.5, None, true, 0);
+        let cmds_large = mpris_panel_commands(&m, 400, 38, &status, 0.5, None, true, 0);
 
         // Border FillRect height should equal panel_h = bh * 2
         let border_rects: Vec<_> = cmds_small.iter()
@@ -2260,6 +2265,7 @@ mod tests {
         for volume in [0.0, 0.25, 0.5, 0.75, 1.0] {
             let cmds = mpris_panel_commands(&m, 400, bh, &status, volume, None, true, 0, None);
             let cmds = mpris_panel_commands(&m, 400, bh, &status, volume, None, true);
+            let cmds = mpris_panel_commands(&m, 400, bh, &status, volume, None, true, 0);
 
             // Find fill bar (color 0xa6e3a1) and knob (color 0xb8e9b4)
             let fill_colors: Vec<_> = cmds.iter()
@@ -2303,8 +2309,9 @@ mod tests {
         // playing=false → show PLAY icon (f04b)
         let paused = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, false, 17, None);
         let playing = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true);
+        let playing = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 17);
         // playing=false → show PLAY icon (f04b)
-        let paused = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, false);
+        let paused = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, false, 17);
 
         // Compute expected x positions (matching mpris_panel_commands logic):
         // slider_x = MPRIS_CONTROL_W + 12 = 46
@@ -2374,6 +2381,7 @@ mod tests {
 
         let cmds = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 23, None);
         let cmds = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true);
+        let cmds = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 23);
 
         // Find ScrollText command
         let scroll_cmds: Vec<_> = cmds.iter()
@@ -2462,6 +2470,9 @@ mod tests {
         let cmds_17 = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 17, None);
         // Offset 23 (different tick position)
         let cmds_23 = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 23, None);
+        let cmds_17 = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 17);
+        // Offset 23 (different tick position)
+        let cmds_23 = mpris_panel_commands(&m, 400, 35, &status, 0.5, None, true, 23);
 
         // Extract scroll values from all ScrollText commands
         let scroll_17: Vec<_> = cmds_17.iter()

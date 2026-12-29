@@ -8889,6 +8889,7 @@ impl Wm {
                     player.volume,
                     artwork,
                     player.playing,
+                    scroll,
                 );
                 if let Err(e) = self.drw.execute_commands(&self.metrics, &panel_cmds) {
                     eprintln!("rwm: mpris panel commands: {e}");
