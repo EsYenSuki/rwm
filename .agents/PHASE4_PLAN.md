@@ -115,3 +115,12 @@ Implement native Wayland compositor using Smithay 0.7.x with calloop, replacing 
 8. DRM/KMS atomic commits working (on hardware)
 9. All existing shared core/state/UI/commands contract tests pass
 10. Independent review: no X11 type leaks into shared code
+
+## Status (refactor/phase4-wayland)
+
+- 4.0: done (Smithay/calloop baseline, feature gate).
+- 4.1: done. Listening socket, retained calloop loop, CLI `--backend`, real-client lifecycle test, shared `core::workspace`.
+- 4.2 (xdg-shell lifecycle, as scoped in the review brief; input is still open): done for null-buffer map state, transient toplevels excluded from tiling, popup placement/reposition/dismissal, and a two-connection scenario over the real socket. The shared focus-fallback decision `core::policy::choose_focus` is used by X11 `ensure_sel` and by the Wayland workspace. Not done: stale/invalid serial tests, seat keyboard/pointer/XKB, selection/DND, popup grabs.
+- 4.3 (seat input routed through shared `core::actions`): not started.
+- Output: one fixed 1920x1080 virtual output. No EDID or output discovery until the hardware phase.
+- Verification at the commit that adds this status: debug and release, default and `--features wayland`, offline and `--locked`. See D-014.
