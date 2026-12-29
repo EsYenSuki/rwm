@@ -234,3 +234,14 @@
 - `/tmp/xtest_results.md` — XTest suite results (4/5 PASS)
 - `/tmp/screenshot_:101_*.ppm` — captured screenshots (2 files, 2.65 MB each)
 - `.agents/G3_XTEST_RESULTS.md` — XTest results copied to agents dir
+
+## 2026-12-29 — Phase 3 closure (owner manual acceptance)
+
+- G3 closed: user ran new fixed binary, no visual issues reported.
+- 8 commits from `fix/x11-panel-parity@86f22a0` integrated into `refactor/phase3-remediation@ede5b7f` via cherry-pick with conflict resolution.
+- Production source identical to accepted ref; test code only differences (non-breaking doc additions).
+- Build: debug + release clean (32 warnings, all expected phased-migration).
+- Tests: 407 pass, 0 fail, 1 ignored (GL/Vk display test).
+- Remaining hardware-blocked items documented as Phase 6 follow-ups, not G3 blockers.
+- Phase 4 now starts from integrated X11 on new worktree/branch.
+

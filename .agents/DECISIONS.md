@@ -64,6 +64,18 @@ No work may cross a later gate before the preceding gate is satisfied.
 - Phase 3 work uses dedicated branches/worktrees with disjoint ownership (orchestrator `refactor/phase3-x11`; W16 fixtures `refactor/phase3-fixtures`; W17 core `refactor/phase3-core`). Worker commits require independent/orchestrator review before integration; never merge `main`.
 - Gate 3 remains open until extraction, isolated X11 fixtures/performance baseline, external Picom compatibility capture, and independent regression review pass. Live hardware Picom/performance baselines must not disturb the live desktop; use isolated sessions/authorization where required and record gaps honestly.
 
+## D-011 — Phase 3 owner manual acceptance and gate closure (2026-12-29)
+
+- User confirmed running new fixed binary and did not see any visual issues on live X11 desktop.
+- 8 commits from `fix/x11-panel-parity@86f22a0` cherry-picked into `refactor/phase3-remediation`:
+  MPRIS cell backgrounds, fullscreen bar hide, playback toggle, glyph codepoints, status height fix, scroll offset, artwork rendering, scrolling color/fill/knob popup flickering.
+- Build clean (debug/release), 407 tests pass, 0 fail, 1 ignored.
+- G3 closed for X11 integration. Remaining items documented as hardware-blocked/deferred to Phase 6 follow-ups.
+- No retroactive fabrication: no pixel comparison claims, no hardware performance measurements, no VM screenshots.
+- Production source diff `86f22a0..ede5b7f` confirms identical production code; only test doc comments differ.
+- Supersedes previous gate instruction requiring independent Picom visual regression for Phase 3 closure.
+- Detailed record: `.agents/PHASE3_CLOSURE.md`
+
 ## D-010 — Phase 3 shared UI/render seams and Picom damage semantics
 
 - Added renderer-neutral `render` contracts and `ui` bar model/layout, then rewired X11 adapters one component at a time (tags, keyboard layout, title, clock visualizer chrome) while preserving Xft metrics, clipping, caches, XRender picture paths, and window identities. Shared commands carry no native handles; `GlyphRun` retains `lpad`/background semantics so X11 output stays pixel-identical.
