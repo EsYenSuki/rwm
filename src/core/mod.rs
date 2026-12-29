@@ -1,5 +1,6 @@
 pub mod geometry;
 pub mod tree;
+pub mod workspace;
 pub mod actions;
 pub mod rules;
 pub mod policy;
