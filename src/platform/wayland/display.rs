@@ -12,6 +12,7 @@
 //! Smithay's `Display<D>` does **not** store `D` internally — `D` is passed
 //! to `dispatch_clients(&mut D)` so the compositor owns the state separately.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -21,9 +22,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use smithay::output::Output;
-use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
+use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason, ObjectId};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{Client, Display, DisplayHandle, ListeningSocket};
+use smithay::reexports::wayland_server::{Client, Display, DisplayHandle, ListeningSocket, Resource};
+
+use crate::core::geometry::{Gaps, Rect};
+use crate::core::tree::LeafId;
+use crate::core::workspace::Workspace;
+
+/// Single compositor output size until real output discovery lands.
+const OUTPUT_W: u32 = 1920;
+const OUTPUT_H: u32 = 1080;
 
 // ─── Lifecycle tracking ────────────────────────────────────────────────────
 
@@ -171,6 +180,11 @@ pub struct RwmState {
     output_instance: Output,
     seat: smithay::input::SeatState<Self>,
     tracker: Arc<LifecycleTracker>,
+    /// Shared tiling membership and focus; leaves are backend-neutral IDs.
+    workspace: Workspace,
+    /// Maps each toplevel's wl_surface to its shared-core leaf ID.
+    leaf_by_surface: HashMap<ObjectId, LeafId>,
+    next_leaf: LeafId,
 }
 
 impl RwmState {
@@ -198,7 +212,7 @@ impl RwmState {
         output.create_global::<RwmState>(dh);
         output.change_current_state(
             Some(smithay::output::Mode {
-                size: (1920, 1080).into(),
+                size: (OUTPUT_W as i32, OUTPUT_H as i32).into(),
                 refresh: 60000,
             }),
             Some(smithay::utils::Transform::Normal),
@@ -220,6 +234,9 @@ impl RwmState {
             output_instance: output,
             seat,
             tracker,
+            workspace: Workspace::new(),
+            leaf_by_surface: HashMap::new(),
+            next_leaf: 1,
         }
     }
 
@@ -243,6 +260,46 @@ impl RwmState {
 
     pub fn tracker(&self) -> &Arc<LifecycleTracker> {
         &self.tracker
+    }
+
+    /// Focused toplevel's shared-core leaf, if any.
+    pub fn focused_leaf(&self) -> Option<LeafId> {
+        self.workspace.focused()
+    }
+
+    /// Recompute tiled geometry and send configure only where size or
+    /// activation changed.  Configures are queued and flushed by the runtime.
+    fn reflow(&mut self) {
+        let area = Rect {
+            x: 0,
+            y: 0,
+            w: OUTPUT_W,
+            h: OUTPUT_H,
+        };
+        let layout = self.workspace.layout(area, &Gaps::default());
+        let focused = self.workspace.focused();
+        for toplevel in self.xdg_shell.toplevel_surfaces() {
+            let Some(&leaf) = self.leaf_by_surface.get(&toplevel.wl_surface().id()) else {
+                continue;
+            };
+            let Some((_, rect)) = layout.iter().find(|(id, _)| *id == leaf) else {
+                continue;
+            };
+            let size = (rect.w as i32, rect.h as i32);
+            let activated = focused == Some(leaf);
+            toplevel.with_pending_state(|state| {
+                use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+                state.size = Some(size.into());
+                if activated {
+                    state.states.set(xdg_toplevel::State::Activated);
+                } else {
+                    state.states.unset(xdg_toplevel::State::Activated);
+                }
+            });
+            if toplevel.send_pending_configure().is_some() {
+                self.tracker.record(LifecycleEvent::ConfigureSent);
+            }
+        }
     }
 }
 
@@ -328,12 +385,19 @@ impl smithay::wayland::shell::xdg::XdgShellHandler for RwmState {
 
     fn new_toplevel(&mut self, surface: smithay::wayland::shell::xdg::ToplevelSurface) {
         self.tracker.record(LifecycleEvent::ToplevelCreated);
-        surface.with_pending_state(|state| {
-            use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
-            state.states.set(xdg_toplevel::State::Activated);
-        });
-        surface.send_configure();
-        self.tracker.record(LifecycleEvent::ConfigureSent);
+        let leaf = self.next_leaf;
+        self.next_leaf = self.next_leaf.wrapping_add(1);
+        self.leaf_by_surface.insert(surface.wl_surface().id(), leaf);
+        self.workspace.map(
+            leaf,
+            Rect {
+                x: 0,
+                y: 0,
+                w: OUTPUT_W,
+                h: OUTPUT_H,
+            },
+        );
+        self.reflow();
     }
 
     fn new_popup(
@@ -367,8 +431,12 @@ impl smithay::wayland::shell::xdg::XdgShellHandler for RwmState {
         self.tracker.record(LifecycleEvent::ConfigureAcked);
     }
 
-    fn toplevel_destroyed(&mut self, _surface: smithay::wayland::shell::xdg::ToplevelSurface) {
+    fn toplevel_destroyed(&mut self, surface: smithay::wayland::shell::xdg::ToplevelSurface) {
         self.tracker.record(LifecycleEvent::ToplevelDestroyed);
+        if let Some(leaf) = self.leaf_by_surface.remove(&surface.wl_surface().id()) {
+            self.workspace.unmap(leaf);
+            self.reflow();
+        }
     }
 }
 

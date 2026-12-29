@@ -6,6 +6,7 @@
 //! or X11 connection is used.  Client threads connect to the actual Unix socket
 //! path with `wayland-client`.
 
+use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,9 +31,22 @@ use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 
 // ─── Client state ──────────────────────────────────────────────────────────
 
+/// `XDG_TOPLEVEL_STATE_ACTIVATED` from the xdg-shell protocol.
+const XDG_TOPLEVEL_STATE_ACTIVATED: u32 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ToplevelSeen {
+    size: (i32, i32),
+    activated: bool,
+}
+
 #[derive(Default)]
 struct ClientState {
     configure_serial: Option<u32>,
+    /// Latest configure serial per xdg_surface protocol id.
+    surface_serials: HashMap<u32, u32>,
+    /// Latest configure seen per xdg_toplevel protocol id.
+    toplevel_configures: HashMap<u32, ToplevelSeen>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
@@ -125,7 +139,7 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for ClientState {
 impl Dispatch<xdg_surface::XdgSurface, ()> for ClientState {
     fn event(
         state: &mut Self,
-        _proxy: &xdg_surface::XdgSurface,
+        proxy: &xdg_surface::XdgSurface,
         event: xdg_surface::Event,
         _data: &(),
         _conn: &Connection,
@@ -133,19 +147,38 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for ClientState {
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
             state.configure_serial = Some(serial);
+            state.surface_serials.insert(proxy.id().protocol_id(), serial);
         }
     }
 }
 
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
     fn event(
-        _state: &mut Self,
-        _proxy: &xdg_toplevel::XdgToplevel,
-        _event: xdg_toplevel::Event,
+        state: &mut Self,
+        proxy: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
         _data: &(),
         _conn: &Connection,
         _qhandle: &QueueHandle<Self>,
     ) {
+        if let xdg_toplevel::Event::Configure {
+            width,
+            height,
+            states,
+        } = event
+        {
+            let activated = states.chunks_exact(4).any(|chunk| {
+                u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+                    == XDG_TOPLEVEL_STATE_ACTIVATED
+            });
+            state.toplevel_configures.insert(
+                proxy.id().protocol_id(),
+                ToplevelSeen {
+                    size: (width, height),
+                    activated,
+                },
+            );
+        }
     }
 }
 
@@ -270,6 +303,100 @@ fn run_protocol_client(socket_path: String) -> Result<ClientReport, String> {
         shm_width: width,
         shm_height: height,
     })
+}
+
+/// Two toplevels over the real socket: the first maps full-size, the second
+/// reflows both to half width, then destroying the first gives the second the
+/// full output back.  Focus follows the newest toplevel.
+fn run_reflow_client(socket_path: String) -> Result<(), String> {
+    let stream = UnixStream::connect(&socket_path)
+        .map_err(|err| format!("connect {socket_path}: {err}"))?;
+    let conn = Connection::from_socket(stream)
+        .map_err(|err| format!("Connection::from_socket: {err}"))?;
+    let (globals, mut queue) = registry_queue_init::<ClientState>(&conn)
+        .map_err(|err| format!("registry_queue_init: {err}"))?;
+    let qh = queue.handle();
+    let mut state = ClientState::default();
+
+    let compositor: wl_compositor::WlCompositor = globals
+        .bind(&qh, 1..=4, ())
+        .map_err(|err| format!("bind wl_compositor: {err}"))?;
+    let wm_base: xdg_wm_base::XdgWmBase = globals
+        .bind(&qh, 1..=1, ())
+        .map_err(|err| format!("bind xdg_wm_base: {err}"))?;
+
+    let create = |state: &mut ClientState, queue: &mut EventQueue<ClientState>| {
+        let surface = compositor.create_surface(&qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg_surface.get_toplevel(&qh, ());
+        surface.commit();
+        roundtrip(queue, state).map(|_| (surface, xdg_surface, toplevel))
+    };
+    let ack = |state: &ClientState, xdg_surface: &xdg_surface::XdgSurface| -> Result<(), String> {
+        let serial = state
+            .surface_serials
+            .get(&xdg_surface.id().protocol_id())
+            .copied()
+            .ok_or_else(|| "no configure to acknowledge".to_string())?;
+        xdg_surface.ack_configure(serial);
+        Ok(())
+    };
+    let seen = |state: &ClientState, toplevel: &xdg_toplevel::XdgToplevel| {
+        state
+            .toplevel_configures
+            .get(&toplevel.id().protocol_id())
+            .copied()
+            .ok_or_else(|| "no toplevel configure received".to_string())
+    };
+
+    let full = ToplevelSeen {
+        size: (1920, 1080),
+        activated: true,
+    };
+    let (first_surface, first_xdg, first_top) = create(&mut state, &mut queue)?;
+    ack(&state, &first_xdg)?;
+    roundtrip(&mut queue, &mut state)?;
+    if seen(&state, &first_top)? != full {
+        return Err(format!("first toplevel expected {full:?}, got {:?}", seen(&state, &first_top)?));
+    }
+
+    let half_active = ToplevelSeen {
+        size: (960, 1080),
+        activated: true,
+    };
+    let half_idle = ToplevelSeen {
+        size: (960, 1080),
+        activated: false,
+    };
+    let (second_surface, second_xdg, second_top) = create(&mut state, &mut queue)?;
+    ack(&state, &second_xdg)?;
+    ack(&state, &first_xdg)?;
+    roundtrip(&mut queue, &mut state)?;
+    if seen(&state, &second_top)? != half_active {
+        return Err(format!("second toplevel expected {half_active:?}, got {:?}", seen(&state, &second_top)?));
+    }
+    if seen(&state, &first_top)? != half_idle {
+        return Err(format!("first toplevel expected reflow to {half_idle:?}, got {:?}", seen(&state, &first_top)?));
+    }
+
+    first_top.destroy();
+    first_xdg.destroy();
+    first_surface.destroy();
+    roundtrip(&mut queue, &mut state)?;
+    ack(&state, &second_xdg)?;
+    roundtrip(&mut queue, &mut state)?;
+    if seen(&state, &second_top)? != full {
+        return Err(format!("remaining toplevel expected reflow to {full:?}, got {:?}", seen(&state, &second_top)?));
+    }
+
+    drop(second_top);
+    drop(second_xdg);
+    drop(second_surface);
+    drop(compositor);
+    drop(wm_base);
+    drop(globals);
+    drop(queue);
+    Ok(())
 }
 
 fn registry_only_client(socket_path: String) -> Result<Vec<String>, String> {
@@ -462,6 +589,39 @@ fn test_multiple_clients_over_listening_socket() {
     assert_eq!(snapshot.clients_disconnected, 2, "{snapshot:?}");
     assert_eq!(snapshot.active_clients, 0, "{snapshot:?}");
     assert_eq!(runtime.display().accepted_clients(), 2);
+}
+
+#[test]
+fn test_toplevels_reflow_and_focus_over_listening_socket() {
+    let display = WaylandDisplay::new(Some("rwm-reflow-test".into()))
+        .expect("WaylandDisplay::new");
+    let socket_path = display.socket_path().expect("socket_path").to_path_buf();
+    let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_for_client = Arc::clone(&done);
+    let path = socket_path.to_string_lossy().into_owned();
+    let client = thread::spawn(move || {
+        let result = run_reflow_client(path);
+        done_for_client.store(true, Ordering::SeqCst);
+        result
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    runtime
+        .run_until(|| done.load(Ordering::SeqCst) || Instant::now() >= deadline)
+        .expect("production loop run_until");
+    client
+        .join()
+        .expect("client thread panicked")
+        .expect("reflow client failed");
+
+    wait_for_cleanup(&mut runtime, Instant::now() + Duration::from_secs(5), true)
+        .expect("reflow cleanup");
+    let snapshot = runtime.display().lifecycle();
+    assert!(snapshot.toplevels_created >= 2, "{snapshot:?}");
+    assert!(snapshot.toplevels_destroyed >= 2, "{snapshot:?}");
+    assert_eq!(runtime.display().state().toplevel_count(), 0);
 }
 
 #[test]
