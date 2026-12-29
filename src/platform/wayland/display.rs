@@ -409,24 +409,6 @@ impl RwmState {
         })
     }
 
-    /// Test accessor: refocus the workspace after state changes.
-    #[cfg(test)]
-    pub(crate) fn test_reflow(&mut self) {
-        self.reflow();
-    }
-
-    /// Test accessor: focus a leaf in the workspace.
-    #[cfg(test)]
-    pub(crate) fn test_focus(&mut self, id: LeafId) -> bool {
-        self.workspace.focus(id)
-    }
-
-    /// Test accessor: unmap a leaf from the workspace.
-    #[cfg(test)]
-    pub(crate) fn test_unmap(&mut self, id: LeafId) {
-        self.workspace.unmap(id);
-    }
-
     /// Recompute tiled geometry and send configure only where size or
     /// activation changed.  Configures are queued and flushed by the runtime.
     fn reflow(&mut self) {
@@ -967,6 +949,26 @@ impl smithay::wayland::compositor::CompositorHandler for RwmState {
         if valid_shm && is_toplevel {
             self.tracker.record(LifecycleEvent::ShmBufferAttached);
         }
+
+        // Deferred keyboard focus: when the grabbed popup commits with a
+        // buffer, transfer keyboard focus to it now.  This avoids giving
+        // keyboard enter to an unmapped popup.
+        if let Some(ref grab) = self.popup_grab {
+            if surface.id() == grab.surface && surface_has_buffer(surface) {
+                let target = self
+                    .xdg_shell
+                    .popup_surfaces()
+                    .iter()
+                    .find(|p| p.wl_surface().id() == grab.surface)
+                    .map(|p| p.wl_surface().clone());
+                if let Some(ref kb) = self.seat.get_keyboard() {
+                    if kb.current_focus() != target {
+                        kb.set_focus(self, target, SERIAL_COUNTER.next_serial());
+                    }
+                }
+            }
+        }
+
         self.sync_mapping(surface);
     }
 
@@ -1170,13 +1172,14 @@ impl smithay::wayland::shell::xdg::XdgShellHandler for RwmState {
             }
         }
 
-        // All checks passed — accept the grab.  Save current keyboard focus
-        // and transfer it to the popup so the popup's client receives key events.
+        // All checks passed — accept the grab.  Save current keyboard focus.
+        // Keyboard focus is NOT transferred here; the popup may not yet be
+        // mapped (have a committed buffer).  The compositor commit handler
+        // transfers focus when the grabbed popup first commits.
         let popup_wl = surface.wl_surface().clone();
         let mut saved_keyboard_focus: Option<WlSurface> = None;
         if let Some(kb) = self.seat.get_keyboard() {
             saved_keyboard_focus = kb.current_focus();
-            kb.set_focus(self, Some(popup_wl.clone()), SERIAL_COUNTER.next_serial());
         }
         let surface_id = popup_wl.id();
         self.popup_grab = Some(PopupGrab {
