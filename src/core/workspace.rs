@@ -1,12 +1,20 @@
-//! Backend-neutral workspace model: tiled membership, focus and layout.
+//! Backend-neutral workspace model: adoption, focus and tiled layout.
 //!
 //! Leaves are opaque `LeafId`s chosen by the caller, so this module never
 //! sees a native window, surface or socket handle.  Wayland maps each
 //! toplevel to a `LeafId`, and X11 can use the same model later.
 //!
-//! Focus fallback follows the X11 `stack_order` policy: `stack` lists members
-//! newest-focus-first, so unmapping the focused member focuses the most
-//! recently used remaining member, not the last tree leaf.
+//! Two sets are kept apart:
+//!
+//! * *Adopted* leaves are focusable members.  Adoption gives a new leaf focus
+//!   (adoption focus), and the stack orders them newest-focus-first.
+//! * *Tiled* leaves are the subset that lives in the layout tree and gets a
+//!   rectangle.  Tiling never changes focus, so a transient or floating leaf
+//!   can be adopted without reshaping the layout.
+//!
+//! Focus fallback follows the X11 `stack_order` policy: unmapping the focused
+//! member focuses the most recently used remaining member, not the last tree
+//! leaf.
 
 use std::collections::HashSet;
 
@@ -17,8 +25,11 @@ use crate::core::tree::{append, LeafId, Node};
 #[derive(Default)]
 pub struct Workspace {
     tree: Option<Node>,
+    /// Leaves with a layout rectangle.  Only these are passed to the tree.
+    tiled: HashSet<LeafId>,
+    /// Adopted leaves, tiled or not.
     members: HashSet<LeafId>,
-    /// Members in focus recency order, most recent first.
+    /// Adopted leaves in focus recency order, most recent first.
     stack: Vec<LeafId>,
     focus: Option<LeafId>,
 }
@@ -28,25 +39,50 @@ impl Workspace {
         Self::default()
     }
 
-    /// Adds a new member beside the tree and gives it focus (adoption focus).
-    /// Mapping a member that is already present changes nothing, so a
-    /// recommit cannot steal focus or reshape the layout.
-    pub fn map(&mut self, id: LeafId, area: Rect) {
+    /// Adopts a new leaf and gives it focus.  Adopting a leaf that is already
+    /// a member changes nothing, so a recommit cannot steal focus.
+    pub fn adopt(&mut self, id: LeafId) -> bool {
         if !self.members.insert(id) {
-            return;
+            return false;
         }
-        self.tree = Some(append(self.tree.take(), id, area));
         self.touch(id);
         self.focus = Some(id);
+        true
     }
 
-    /// Removes `id`.  If it had focus, focus moves to the most recently
-    /// focused remaining member.  Returns false for unknown ids.
+    /// Gives an adopted leaf a layout rectangle beside the tree.  Does not
+    /// change focus.  Returns false for unknown or already tiled leaves.
+    pub fn tile(&mut self, id: LeafId, area: Rect) -> bool {
+        if !self.members.contains(&id) || !self.tiled.insert(id) {
+            return false;
+        }
+        self.tree = Some(append(self.tree.take(), id, area));
+        true
+    }
+
+    /// Removes a leaf's layout rectangle but keeps it adopted and focusable.
+    pub fn untile(&mut self, id: LeafId) -> bool {
+        if !self.tiled.remove(&id) {
+            return false;
+        }
+        self.tree = self.tree.take().and_then(|tree| tree.remove(id));
+        true
+    }
+
+    /// Adopts and tiles a leaf.  Mapping a leaf that is already tiled changes
+    /// nothing, so a recommit cannot steal focus or reshape the layout.
+    pub fn map(&mut self, id: LeafId, area: Rect) {
+        self.adopt(id);
+        self.tile(id, area);
+    }
+
+    /// Removes `id` entirely.  If it had focus, focus moves to the most
+    /// recently focused remaining member.  Returns false for unknown ids.
     pub fn unmap(&mut self, id: LeafId) -> bool {
         if !self.members.remove(&id) {
             return false;
         }
-        self.tree = self.tree.take().and_then(|tree| tree.remove(id));
+        self.untile(id);
         self.stack.retain(|&member| member != id);
         if self.focus == Some(id) {
             self.focus = choose_focus(None, self.stack.iter().map(|&member| (member, true)));
@@ -69,10 +105,17 @@ impl Workspace {
         self.focus
     }
 
+    /// Whether `id` is adopted (focusable), tiled or not.
     pub fn contains(&self, id: LeafId) -> bool {
         self.members.contains(&id)
     }
 
+    /// Whether `id` has a layout rectangle.
+    pub fn is_tiled(&self, id: LeafId) -> bool {
+        self.tiled.contains(&id)
+    }
+
+    /// Number of adopted leaves.
     pub fn len(&self) -> usize {
         self.members.len()
     }
@@ -81,11 +124,11 @@ impl Workspace {
         self.members.is_empty()
     }
 
-    /// Computes every member's rectangle inside `area`, in tree order.
+    /// Computes every tiled leaf's rectangle inside `area`, in tree order.
     pub fn layout(&self, area: Rect, gaps: &Gaps) -> Vec<(LeafId, Rect)> {
-        let mut out = Vec::with_capacity(self.members.len());
+        let mut out = Vec::with_capacity(self.tiled.len());
         if let Some(tree) = &self.tree {
-            tree.layout(area, &self.members, gaps, &mut out);
+            tree.layout(area, &self.tiled, gaps, &mut out);
         }
         out
     }
@@ -194,6 +237,8 @@ mod tests {
         ws.map(1, AREA);
         assert!(!ws.focus(9));
         assert!(!ws.unmap(9));
+        assert!(!ws.tile(9, AREA));
+        assert!(!ws.untile(9));
         assert_eq!(ws.focused(), Some(1));
     }
 
@@ -220,5 +265,57 @@ mod tests {
         ws.map(4, AREA);
         assert!(ws.unmap(4));
         assert_eq!(ws.focused(), Some(2));
+    }
+
+    #[test]
+    fn adopted_untiled_leaf_takes_focus_but_no_geometry() {
+        let mut ws = Workspace::new();
+        ws.map(1, AREA);
+        assert!(ws.adopt(2));
+        assert_eq!(ws.focused(), Some(2));
+        assert!(ws.contains(2));
+        assert!(!ws.is_tiled(2));
+        assert_eq!(ws.layout(AREA, &no_gaps()), vec![(1, AREA)]);
+    }
+
+    #[test]
+    fn tiling_an_adopted_leaf_keeps_its_focus() {
+        let mut ws = Workspace::new();
+        ws.map(1, AREA);
+        ws.adopt(2);
+        assert!(ws.tile(2, AREA));
+        assert_eq!(ws.focused(), Some(2));
+        assert!(ws.is_tiled(2));
+        assert_eq!(ws.layout(AREA, &no_gaps()).len(), 2);
+        assert!(!ws.tile(2, AREA));
+    }
+
+    #[test]
+    fn untile_keeps_membership_and_focus() {
+        let mut ws = Workspace::new();
+        ws.map(1, AREA);
+        ws.map(2, AREA);
+        assert!(ws.untile(2));
+        assert!(ws.contains(2));
+        assert_eq!(ws.focused(), Some(2));
+        assert_eq!(ws.layout(AREA, &no_gaps()), vec![(1, AREA)]);
+        assert!(!ws.untile(2));
+    }
+
+    #[test]
+    fn tile_requires_adoption() {
+        let mut ws = Workspace::new();
+        assert!(!ws.tile(5, AREA));
+        assert!(!ws.contains(5));
+    }
+
+    #[test]
+    fn unmapping_untiled_focused_leaf_falls_back_to_tiled_member() {
+        let mut ws = Workspace::new();
+        ws.map(1, AREA);
+        ws.adopt(2);
+        assert!(ws.unmap(2));
+        assert_eq!(ws.focused(), Some(1));
+        assert_eq!(ws.layout(AREA, &no_gaps()), vec![(1, AREA)]);
     }
 }

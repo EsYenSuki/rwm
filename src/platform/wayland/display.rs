@@ -336,33 +336,49 @@ impl RwmState {
         }
     }
 
-    /// Brings a toplevel's workspace membership in line with its buffer state
-    /// and transient status: a buffer maps a tiled toplevel, a null buffer or
-    /// a parent unmaps it.  Reflows only when membership changed.
+    /// Brings a toplevel's workspace state in line with its buffer and parent.
+    /// A buffer adopts the toplevel (adoption focus, on the first map only).
+    /// A parentless toplevel is also tiled; a transient one is focusable but
+    /// keeps client-chosen geometry.  A null buffer unmaps it entirely.
+    /// Reflows only when the workspace changed.
     fn sync_mapping(&mut self, surface: &WlSurface) {
         let Some(&leaf) = self.leaf_by_surface.get(&surface.id()) else {
             return;
         };
-        let tiled = self
+        let toplevel = self
             .xdg_shell
             .toplevel_surfaces()
             .iter()
-            .any(|toplevel| toplevel.wl_surface() == surface && toplevel.parent().is_none());
-        let wants_map = tiled && surface_has_buffer(surface);
-        if wants_map == self.workspace.contains(leaf) {
+            .find(|toplevel| toplevel.wl_surface() == surface)
+            .cloned();
+        let Some(toplevel) = toplevel else {
             return;
-        }
-        if wants_map {
-            self.workspace.map(leaf, tiling_area());
-            if let Some(size) = surface_size(surface) {
-                self.tracker.record_mapped_size(size);
+        };
+        let mut changed = false;
+        if !surface_has_buffer(surface) {
+            if self.workspace.unmap(leaf) {
+                self.tracker.record(LifecycleEvent::SurfaceUnmapped);
+                changed = true;
             }
-            self.tracker.record(LifecycleEvent::SurfaceMapped);
         } else {
-            self.workspace.unmap(leaf);
-            self.tracker.record(LifecycleEvent::SurfaceUnmapped);
+            if self.workspace.adopt(leaf) {
+                if let Some(size) = surface_size(surface) {
+                    self.tracker.record_mapped_size(size);
+                }
+                self.tracker.record(LifecycleEvent::SurfaceMapped);
+                changed = true;
+            }
+            let tiled_wanted = toplevel.parent().is_none();
+            if tiled_wanted && !self.workspace.is_tiled(leaf) {
+                self.workspace.tile(leaf, tiling_area());
+                changed = true;
+            } else if !tiled_wanted && self.workspace.untile(leaf) {
+                changed = true;
+            }
         }
-        self.reflow();
+        if changed {
+            self.reflow();
+        }
     }
 
     /// Positioner geometry relative to the parent, constrained to the output
