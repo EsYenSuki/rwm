@@ -23,6 +23,7 @@ mod icon;
 mod keys;
 mod mpris;
 mod notification;
+mod platform;
 mod render;
 mod simd;
 mod sound;
