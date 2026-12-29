@@ -68,11 +68,13 @@ struct ClientState {
     popups_done: HashSet<u32>,
     /// Every xdg_popup.popup_done received, in arrival order.
     popup_done_events: Vec<u32>,
-    /// Last wl_pointer button serial captured from a button-press event.
+    /// Last wl_pointer button serial captured from a button event.
     /// Updated by the wl_pointer Dispatch impl when a Button event arrives.
     last_button_serial: Option<u32>,
     /// Every pressed wl_pointer.button, in arrival order.
     button_presses: Vec<PressSeen>,
+    /// Every released wl_pointer.button, in arrival order.
+    button_releases: Vec<PressSeen>,
     /// wl_surface protocol id the pointer is over, per the last enter/leave.
     pointer_focus: Option<u32>,
     /// `(surface, x, y)` for every wl_pointer.enter, in arrival order.
@@ -341,12 +343,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for ClientState {
                 ..
             } => {
                 state.last_button_serial = Some(serial);
+                let press = PressSeen {
+                    serial,
+                    button,
+                    surface: state.pointer_focus,
+                };
                 if button_state == WEnum::Value(wl_pointer::ButtonState::Pressed) {
-                    state.button_presses.push(PressSeen {
-                        serial,
-                        button,
-                        surface: state.pointer_focus,
-                    });
+                    state.button_presses.push(press);
+                } else {
+                    state.button_releases.push(press);
                 }
             }
             _ => {}
