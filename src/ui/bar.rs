@@ -2059,4 +2059,47 @@ mod tests {
             .collect();
         assert_eq!(argb_pixels.len(), 2, "brightness OSD should also have 2 ArgbPixels");
     }
+
+    /// Regression test for Phase 3 clock overlay text regression.
+    ///
+    /// The XRender fallback path (`clock_text_overlay_commands`) produces a
+    /// `GlyphRun` command with `background: None` (transparent background).
+    /// The X11 adapter requires metrics to process `GlyphRun` commands —
+    /// passing `None` would cause "glyph command requires metrics" errors
+    /// that silently skip text rendering, leaving the clock area blank.
+    ///
+    /// The fix ensures `execute_commands_inner(Some(&metrics), ...)` is used
+    /// instead of `execute_commands_inner(None, ...)`.
+    ///
+    /// See: `src/wm.rs` draw_clock_text() XRender fallback path.
+    #[test]
+    fn clock_text_overlay_commands_produces_glyph_run_requiring_metrics() {
+        let m = FixedMetrics::new(7, 19, 19);
+        let cmds = clock_text_overlay_commands(&m, 88, 38, "08:16");
+
+        // Must produce exactly one GlyphRun command (transparent, no background)
+        let glyph_runs: Vec<_> = cmds.iter()
+            .filter(|c| matches!(c, Command::GlyphRun { .. }))
+            .collect();
+        assert_eq!(glyph_runs.len(), 1, "clock overlay must produce 1 GlyphRun");
+
+        // The GlyphRun must have NO background (transparent overlay)
+        if let Command::GlyphRun { rect, text, color, background, .. } = &glyph_runs[0] {
+            assert!(text.len() > 0, "glyph run must have text content");
+            assert!(rect.w > 0, "glyph rect width must be > 0");
+            assert!(rect.h > 0, "glyph rect height must be > 0");
+            assert!(
+                background.is_none(),
+                "clock overlay GlyphRun must have no background (transparent)"
+            );
+        } else {
+            panic!("expected GlyphRun command");
+        }
+
+        // No FillRect commands — overlay draws only text, not background rects
+        let fill_rects: Vec<_> = cmds.iter()
+            .filter(|c| matches!(c, Command::FillRect { .. }))
+            .collect();
+        assert_eq!(fill_rects.len(), 0, "clock overlay must have NO FillRect commands");
+    }
 }

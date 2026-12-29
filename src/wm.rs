@@ -7102,7 +7102,7 @@ impl Wm {
                         bh,
                         &clock_key.text,
                     );
-                    if let Err(e) = drw.execute_commands_inner(None, &overlay_cmds) {
+                    if let Err(e) = drw.execute_commands_inner(Some(&self.metrics), &overlay_cmds) {
                         eprintln!("rwm: clock overlay commands: {e}");
                     }
                     drw.present_picture(drw.picture(), clockwin as x11::xlib::Window, visual, dw, dh);
