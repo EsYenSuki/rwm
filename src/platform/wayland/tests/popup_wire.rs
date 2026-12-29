@@ -23,6 +23,7 @@ use crate::platform::wayland::display::{LifecycleEvent, WaylandDisplay};
 use crate::platform::wayland::event::WaylandRuntime;
 
 const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
 const PRESS_POINT: (f64, f64) = (400.0, 300.0);
 const OUTSIDE_POINT: (f64, f64) = (-50.0, -50.0);
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -408,6 +409,7 @@ const TILE_POINT: (f64, f64) = (300.0, 300.0);
 enum Cmd {
     Map,
     GrabLatestPress,
+    GrabLatestPressAny,
     GrabNoCommit,
     CommitPopup,
     Sync,
@@ -419,6 +421,8 @@ enum Cmd {
 /// What the client has observed, copied at each reply.
 struct Seen {
     presses: Vec<PressSeen>,
+    /// Every released wl_pointer.button, in arrival order.
+    releases: Vec<PressSeen>,
     enters: Vec<(u32, f64, f64)>,
     keyboard_enters: Vec<u32>,
     pointer_focus: Option<u32>,
@@ -456,6 +460,24 @@ fn serve(socket: String, cmds: Receiver<Cmd>, replies: Sender<Seen>) -> Result<(
                     .copied()
                     .ok_or("no press to grab with")?;
                 expect_btn_left(press.button)?;
+                let grabbed = new_popup(&client, win);
+                grabbed.popup.grab(&client.seat, press.serial);
+                commit_popup(&mut client, &grabbed)?;
+                popups.push(grabbed);
+                current_popup_idx = Some(popups.len() - 1);
+            }
+            Cmd::GrabLatestPressAny => {
+                // Like GrabLatestPress but accepts any button type (for
+                // non-left-button tests).  Uses the client's latest button
+                // press serial to establish the popup grab.
+                client.sync()?;
+                let win = parent.as_ref().ok_or("GrabLatestPressAny before Map")?;
+                let press = client
+                    .state
+                    .button_presses
+                    .last()
+                    .copied()
+                    .ok_or("no press to grab with")?;
                 let grabbed = new_popup(&client, win);
                 grabbed.popup.grab(&client.seat, press.serial);
                 commit_popup(&mut client, &grabbed)?;
@@ -524,6 +546,7 @@ fn snapshot(client: &TestClient, parent: Option<&Window>, popup: Option<&Popup>)
         .unwrap_or(false);
     Seen {
         presses: client.state.button_presses.clone(),
+        releases: client.state.button_releases.clone(),
         enters: client.state.pointer_enters.clone(),
         keyboard_enters: kb_enters,
         pointer_focus: client.state.pointer_focus,
@@ -599,6 +622,11 @@ impl Harness {
         self.runtime.display_mut().pointer_button(button, false, time);
     }
 
+    /// Flush the client queue and return a Seen snapshot.
+    fn sync(&mut self) -> Seen {
+        self.ask(Cmd::Sync)
+    }
+
     /// Inject a key press/release pair and sync the client.
     fn key_press(&mut self, code: u32, pressed: bool, time: u32) {
         self.runtime.display_mut().key_input(code, pressed, time);
@@ -626,6 +654,12 @@ impl Harness {
     /// Returns Seen showing the state after grab but before any mapping.
     fn grab_no_commit(&mut self) -> Seen {
         self.ask(Cmd::GrabNoCommit)
+    }
+
+    /// Grab the latest press with any button type (for non-left-button
+    /// tests).  Returns Seen showing the state after grab.
+    fn grab_latest_press_any(&mut self) -> Seen {
+        self.ask(Cmd::GrabLatestPressAny)
     }
 
     /// Commit the uncommitted popup (called after grab_no_commit).
@@ -1508,42 +1542,71 @@ fn parent_destroy_with_active_grab_child() {
     h.finish();
 }
 
+/// Hold BTN_LEFT, grab a popup, dismiss via Alt+Tab while the button is
+/// still held, then release BTN_LEFT exactly once.
+///
+/// Asserts:
+///  - grab serial persists after dismiss_grab (no synthetic release injected)
+///  - popup is dismissed (popup_done sent, grab cleared)
+///  - no button release arrives on the wire after dismissal while held
+///  - after physical BTN_LEFT release, exactly one button release event
+///    arrives at the client, matching the original press button
+///  - pointer_grab_serial is cleared only by the real release
+///
+/// This is the canonical test for BTN_LEFT: a popup grab is dismissed
+/// independently of the button that installed it, and dismiss_grab never
+/// injects synthetic button state that could corrupt held-button semantics.
+#[test]
+fn dismiss_grab_does_not_inject_button_release_btn_left() {
+    dismiss_grab_no_release_test(BTN_LEFT, "rwm-no-synthetic-release-left");
+}
+
 /// Hold BTN_RIGHT, grab a popup, dismiss via Alt+Tab while the button is
 /// still held, then release BTN_RIGHT exactly once.
 ///
 /// Asserts:
 ///  - grab serial persists after dismiss_grab (no synthetic release injected)
 ///  - popup is dismissed (popup_done sent, grab cleared)
+///  - no button release arrives on the wire after dismissal while held
 ///  - after physical BTN_RIGHT release, exactly one button release event
-///    arrives at the client, matching the original press serial
+///    arrives at the client, matching the original press button
 ///  - pointer_grab_serial is cleared only by the real release
 ///
-/// This is the canonical test for the correctness property: a popup grab
-/// is dismissed independently of the button that installed it, and
-/// dismiss_grab never injects synthetic button state that could corrupt
-/// held-button semantics, disrupt DnD, or deliver duplicate events to
-/// recipients.
+/// This test uses BTN_RIGHT to verify that dismiss_grab does not assume
+/// BTN_LEFT — the synthetic release bug previously only affected BTN_LEFT
+/// because it was hardcoded, but the fix must hold for any button.
 #[test]
-fn dismiss_grab_does_not_inject_button_release() {
-    // This test exercises the full lifecycle:
-    // 1. BTN_RIGHT press installs a grab (via client protocol)
-    // 2. Alt+Tab dismisses the grab (keyboard shortcut → dismiss_grab)
-    // 3. Verify no synthetic button release was injected
-    // 4. BTN_RIGHT release clears the serial
+fn dismiss_grab_does_not_inject_button_release_btn_right() {
+    dismiss_grab_no_release_test(BTN_RIGHT, "rwm-no-synthetic-release-right");
+}
 
-    // We can't directly create a BTN_RIGHT grab from the Harness because
-    // GrabLatestPress uses the last button press from the client's state,
-    // but the Harness press_at uses BTN_LEFT. Instead, we verify the same
-    // property by using the existing press_at flow and checking that
-    // dismiss_grab (called by FocusStack via Alt+Tab) does not inject any
-    // synthetic button events that would appear as releases.
-
-    let mut h = Harness::start("rwm-no-synthetic-release");
+/// Core test logic parameterized by button code.
+fn dismiss_grab_no_release_test(button: u32, name: &str) {
+    let mut h = Harness::start(name);
     h.ask(Cmd::Map);
 
-    // Hold BTN_LEFT at PRESS_POINT (creates a grab).
-    press_at(&mut h.runtime, PRESS_POINT, 100);
-    h.ask(Cmd::GrabLatestPress);
+    // Inject a press for the target button at PRESS_POINT.
+    h.press_button(button, PRESS_POINT, 100);
+
+    // Sync so the client sees the press before we grab with it.
+    let _press_seen = h.sync();
+    assert_eq!(
+        _press_seen.releases.len(),
+        0,
+        "no releases before grab"
+    );
+    assert_eq!(
+        _press_seen.presses.len(),
+        1,
+        "one press on wire before grab"
+    );
+    assert_eq!(
+        _press_seen.presses[0].button, button,
+        "press button matches expected (BTN_LEFT/BTN_RIGHT)"
+    );
+
+    // Grab the popup with the held press (any button type accepted).
+    h.grab_latest_press_any();
 
     // Verify grab is active and serial is set.
     let serial_before = h
@@ -1554,11 +1617,10 @@ fn dismiss_grab_does_not_inject_button_release() {
         .expect("grab serial active after press");
     assert!(
         h.runtime.display().state().popup_grab_active(),
-        "grab active"
+        "grab active before dismiss"
     );
 
     // Dismiss the grab via Alt+Tab (keyboard shortcut).
-    // This calls dismiss_grab, which must NOT inject any button release.
     h.alt_tab();
 
     // Verify the popup was dismissed.
@@ -1579,14 +1641,48 @@ fn dismiss_grab_does_not_inject_button_release() {
         "grab serial persists after dismiss_grab (no synthetic release)"
     );
 
+    // Check that no release event arrived on the wire yet — dismiss_grab
+    // did not inject any button release.
+    let dismissed_seen = h.sync();
+    assert_eq!(
+        dismissed_seen.releases.len(),
+        0,
+        "no release on wire after dismiss while button still held (btn={:#x})",
+        button
+    );
+
     // Now release the physical button — this clears the serial.
-    h.release(300);
+    h.release_button(button, 300);
 
     // Verify the serial is now cleared.
     assert_eq!(
         h.runtime.display().state().pointer_grab_serial(),
         None,
         "release clears grab serial"
+    );
+
+    // Verify exactly one release event arrived on the wire, matching the
+    // original press button and surface.  Wayland press and release use
+    // different serial counters, so we verify button code and surface
+    // instead of serial identity.
+    let post_release_seen = h.sync();
+    assert_eq!(
+        post_release_seen.releases.len(),
+        1,
+        "exactly one release on wire after physical release (btn={:#x})",
+        button
+    );
+    let released = &post_release_seen.releases[0];
+    assert_eq!(
+        released.button, button,
+        "release button matches press button (btn={:#x})",
+        button
+    );
+    assert_eq!(
+        released.surface,
+        _press_seen.presses[0].surface,
+        "release surface matches press surface (btn={:#x})",
+        button
     );
 
     h.finish();
