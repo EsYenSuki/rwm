@@ -6955,46 +6955,9 @@ impl Wm {
         if mi == self.selmon && self.osd_active() {
             return self.draw_osd(mi);
         }
-        let m = &self.monitors[mi];
-        let Some((x, w)) = self.clock_place(mi) else {
-            return Ok(());
-        };
-        let (vizwin, y) = (m.barcenterwin, m.by);
-        let focused = mi == self.selmon;
-        let bh = self.bar_h();
 
-        // The visualizer is the ordinary center window: chrome only, no text.
-        let viz_key = ClockDrawn {
-            x,
-            y,
-            w,
-            text: String::new(),
-            edge_left: true,
-            edge_right: true,
-            roll: None,
-        };
-        let viz_forced = self.force_windows.borrow().contains(&vizwin);
-        if viz_forced || self.clock_drawn.borrow().get(&vizwin) != Some(&viz_key) {
-            let (dw, dh) = (w.max(1) as u32, bh.max(1) as u32);
-            self.place_cached(vizwin, x, y, w, bh)?;
-            self.conn.flush()?;
-            self.drw.resize(dw, dh);
-            self.drw.clock_bar(dw as i32, focused);
-            if self.finder_argb_visual != 0 && !self.finder_argb_visual_ptr.is_null() {
-                // XCopyArea would raise BadMatch against the 32-bit ARGB window.
-                // Single Src present avoids the clear+composite flicker of map_picture.
-                self.drw.present_picture(
-                    self.drw.picture(),
-                    vizwin as x11::xlib::Window,
-                    self.finder_argb_visual_ptr,
-                    dw,
-                    dh,
-                );
-            } else {
-                self.drw.map(vizwin as x11::xlib::Window, dw, dh);
-            }
-            self.clock_drawn.borrow_mut().insert(vizwin, viz_key);
-        }
+        // Visualizer chrome is drawn by draw_bars() using cmds.clock.
+        // This function only draws overlays on top of it.
 
         self.draw_clock_text(mi)
     }
@@ -8932,23 +8895,56 @@ impl Wm {
                 );
                 if self.section_changed(rightwin, &key) {
                     self.drw.resize(rw, bh as u32);
-                    if let Some(custom) = &status.custom {
-                        self.drw
-                            .status(&self.metrics, rw as i32, custom, scroll, progress);
-                    } else {
-                        // Built-in status: use the command pipeline which
-                        // includes Gauge and ScrollText commands that the X11
-                        // adapter interprets via draw_battery_gauge /
-                        // scroll_text.  No fallback needed — the pipeline
-                        // handles both idle and scrolling states.
-                        if let Err(err) = self.drw.execute_commands(&self.metrics, &cmds.status) {
-                            eprintln!("rwm: status bar adapter: {err}");
-                        }
+                    // Use the shared command pipeline for both built-in and custom
+                    // status. Custom status markup is parsed and emitted as
+                    // GlyphRun/ScrollText commands by status_commands() (ui/bar.rs).
+                    if let Err(err) = self.drw.execute_commands(&self.metrics, &cmds.status) {
+                        eprintln!("rwm: status bar adapter: {err}");
                     }
                     self.drw.map(rightwin as x11::xlib::Window, rw, bh as u32);
                     self.bar_drawn.borrow_mut().insert(rightwin, key.clone());
                 }
             }
+
+            // Draw the visualizer chrome using the shared command pipeline.
+            // This must happen before draw_clock() so the text overlay and
+            // finder/OSD layers composite correctly on top of it.
+            if mi == self.selmon {
+                let vizwin = m.barcenterwin;
+                if let Some(center) = placement.center_bar {
+                    let (dw, dh) = (center.w.max(1) as u32, bh.max(1) as u32);
+                    self.place_cached(vizwin, center.x, center.y, center.w as i32, center.h as i32)?;
+                    self.conn.flush()?;
+                    self.drw.resize(dw, dh);
+                    // Native GL primitive exception: the visualizer chrome
+                    // is rendered via the X11 command pipeline. The clock
+                    // text overlay may use GL for anti-aliased text, but that
+                    // draws on top of this chrome in draw_clock_text().
+                    if let Err(e) = self.drw.execute_commands(&self.metrics, &cmds.clock) {
+                        eprintln!("rwm: visualizer commands: {e}");
+                    }
+                    if self.finder_argb_visual != 0 && !self.finder_argb_visual_ptr.is_null() {
+                        self.drw.present_picture(
+                            self.drw.picture(),
+                            vizwin as x11::xlib::Window,
+                            self.finder_argb_visual_ptr,
+                            dw, dh,
+                        );
+                    } else {
+                        self.drw.map(vizwin as x11::xlib::Window, dw, dh);
+                    }
+                    self.clock_drawn.borrow_mut().insert(vizwin, ClockDrawn {
+                        x: center.x,
+                        y: center.y,
+                        w: center.w as i32,
+                        text: String::new(),
+                        edge_left: true,
+                        edge_right: true,
+                        roll: None,
+                    });
+                }
+            }
+
             self.draw_clock(mi)?;
         }
         self.conn.flush()?;

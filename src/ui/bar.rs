@@ -667,6 +667,71 @@ pub(crate) fn status_commands(
         });
     }
 
+    // Custom status (raw markup string) — parse and emit commands.
+    if let Some(custom) = &status.custom {
+        // Replicate drw::status_contents logic via commands:
+        // parse_status -> iterate tokens -> emit commands.
+        use crate::services::status::StatusToken;
+        let mut x = HORIZPADBAR / 2;
+        let y = BORDERPX + VERTPADBAR / 2;
+        let content_h = sbh - VERTPADBAR;
+        let mut fg = norm.fg;
+        let mut bg = norm.bg;
+        let mut has_bg = false;
+
+        for token in crate::services::status::parse_status(custom) {
+            match token {
+                StatusToken::Text(s) => {
+                    if !s.is_empty() {
+                        let tw = m.text_width(&s);
+                        let cell_bg = if has_bg { bg } else { norm.bg };
+                        cmds.push(Command::GlyphRun {
+                            resource: crate::render::commands::ResourceId(0),
+                            rect: Rect { x, y, w: tw as u32, h: content_h.max(1) as u32 },
+                            lpad: 0,
+                            text: s,
+                            color: Color::from_rgba(fg),
+                            background: Some(Color::from_rgba(cell_bg)),
+                            opacity: 1.0,
+                        });
+                        x += tw;
+                    }
+                }
+                StatusToken::ScrollText(s) => {
+                    let tw = m.text_width(&s);
+                    let cell_w = (tw + 2 * MPRIS_SCROLL_PAD).clamp(1, MPRIS_WIDTH);
+                    cmds.push(Command::ScrollText {
+                        rect: Rect { x, y, w: cell_w as u32, h: content_h.max(1) as u32 },
+                        text: s,
+                        scroll,
+                    });
+                    x += cell_w;
+                }
+                StatusToken::Fg(c) => fg = c,
+                StatusToken::Bg(c) => {
+                    bg = c;
+                    has_bg = true;
+                }
+                StatusToken::Reset => {
+                    fg = norm.fg;
+                    bg = norm.bg;
+                    has_bg = false;
+                }
+                StatusToken::Forward(f) => x += f,
+                StatusToken::Rect(rx, ry, rw, rh) => {
+                    cmds.push(Command::FillRect {
+                        rect: Rect {
+                            x: x + rx, y: y + ry,
+                            w: rw as u32, h: rh as u32,
+                        },
+                        color: Color::from_rgba(fg),
+                    });
+                }
+            }
+        }
+        return cmds;
+    }
+
     // Each status run becomes a GlyphRun (or Gauge) command.
     let mut x = HORIZPADBAR / 2;
     for run in status.runs() {
