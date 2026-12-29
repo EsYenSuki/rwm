@@ -1,0 +1,56 @@
+=== X11 Fixture Test Results ===
+Date: 2026-12-29 00:17:48 UTC
+Branch: g3-w2-fixtures
+Commit: 71e9461 G3: independent audit of Phase 3 X11 refactor status — ebcc1d3
+
+=== Unit Tests (x11_fixture_tests.rs) ===
+warning: unused imports: `Edge`, `Gaps`, `Rect`, `ZONE_EDGES`, `corner_zone_rows`, `edge_zones`, `first_len`, `inset`, `resize_edges`, and `resize_rect`
+ --> src/core/mod.rs:8:26
+  |
+8 | pub use self::geometry::{Edge, Gaps, Rect, ZONE_EDGES, corner_zone_rows, edge_zones, first_len, inset, resize_edges, resize_rect};
+  |                          ^^^^  ^^^^  ^^^^  ^^^^^^^^^^  ^^^^^^^^^^^^^^^^  ^^^^^^^^^^  ^^^^^^^^^  ^^^^^  ^^^^^^^^^^^^  ^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused imports: `LeafId`, `Node`, `append`, `resize_tiled`, and `split_for_drop`
+ --> src/core/mod.rs:9:22
+  |
+9 | pub use self::tree::{append, LeafId, Node, resize_tiled, split_for_drop};
+  |                      ^^^^^^  ^^^^^^  ^^^^  ^^^^^^^^^^^^  ^^^^^^^^^^^^^^
+
+warning: unused imports: `Action`, `Direction`, `GapScope`, `Key as KeyDef`, `MOD_1`, `MOD_4`, `MOD_CONTROL`, `MOD_SHIFT`, `TAGMASK`, `TAG_COUNT`, and `bindings`
+  --> src/core/mod.rs:10:25
+   |
+10 | ...ctions::{Action, Direction, GapScope, Key as KeyDef, MOD_1, MOD_4, MOD_CONTROL, MOD_SHIFT, TAG_COUNT, TAGMASK, bindings};
+   |             ^^^^^^  ^^^^^^^^^  ^^^^^^^^  ^^^^^^^^^^^^^  ^^^^^  ^^^^^  ^^^^^^^^^^^  ^^^^^^^^^  ^^^^^^^^^  ^^^^^^^  ^^^^^^^^
+
+warning: unused imports: `Condition`, `Metadata`, `Rule`, and `Trigger`
+  --> src/core/mod.rs:11:23
+   |
+11 | pub use self::rules::{Condition, Metadata, Rule, Trigger};
+   |                       ^^^^^^^^^  ^^^^^^^^  ^^^^  ^^^^^^^
+
+warning: unused imports: `MOD_1` and `MOD_CONTROL`
+ --> src/keys.rs:8:49
+  |
+8 |     Action, Direction, GapScope, Key as KeyDef, MOD_1, MOD_4, MOD_CONTROL, MOD_SHIFT,
+  |                                                 ^^^^^         ^^^^^^^^^^^
+
+warning: unused import: `x11::keysym::*`
+  --> src/keys.rs:15:9
+   |
+15 | pub use x11::keysym::*;
+   |         ^^^^^^^^^^^^^^
+
+warning: unused imports: `Edge` and `first_len`
+  --> src/tree.rs:18:33
+   |
+18 | pub use crate::core::geometry::{Edge, Gaps, Rect, ZONE_EDGES, corner_zone_rows, edge_zones, first_len, inset, resize_edges, resize_r...
+   |                                 ^^^^                                                        ^^^^^^^^^
+
+warning: unused import: `center_commands`
+   --> src/wm.rs:754:70
+    |
+754 |     bar_widths, centered_bar_x, clock_bar_rect, clock_text_commands, center_commands,
+    |                                                                      ^^^^^^^^^^^^^^^
+
