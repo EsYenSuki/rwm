@@ -751,7 +751,7 @@ pub struct Monitor {
 }
 
 use crate::ui::bar::{
-    bar_widths, centered_bar_x, clock_bar_rect, clock_text_commands, center_commands,
+    bar_widths, centered_bar_x, clock_bar_rect, clock_text_commands,
     draw_bar, mpris_panel_commands, place_bar, tags_width,
     BarLayoutInput, BarWidths, BarWidthsInput,
 };
@@ -6955,47 +6955,10 @@ impl Wm {
         if mi == self.selmon && self.osd_active() {
             return self.draw_osd(mi);
         }
-        let m = &self.monitors[mi];
-        let Some((x, w)) = self.clock_place(mi) else {
-            return Ok(());
-        };
-        let (vizwin, y) = (m.barcenterwin, m.by);
-        let focused = mi == self.selmon;
-        let bh = self.bar_h();
-
-        // The visualizer is the ordinary center window: chrome only, no text.
-        let viz_key = ClockDrawn {
-            x,
-            y,
-            w,
-            text: String::new(),
-            edge_left: true,
-            edge_right: true,
-            roll: None,
-        };
-        let viz_forced = self.force_windows.borrow().contains(&vizwin);
-        if viz_forced || self.clock_drawn.borrow().get(&vizwin) != Some(&viz_key) {
-            let (dw, dh) = (w.max(1) as u32, bh.max(1) as u32);
-            self.place_cached(vizwin, x, y, w, bh)?;
-            self.conn.flush()?;
-            self.drw.resize(dw, dh);
-            self.drw.clock_bar(dw as i32, focused);
-            if self.finder_argb_visual != 0 && !self.finder_argb_visual_ptr.is_null() {
-                // XCopyArea would raise BadMatch against the 32-bit ARGB window.
-                // Single Src present avoids the clear+composite flicker of map_picture.
-                self.drw.present_picture(
-                    self.drw.picture(),
-                    vizwin as x11::xlib::Window,
-                    self.finder_argb_visual_ptr,
-                    dw,
-                    dh,
-                );
-            } else {
-                self.drw.map(vizwin as x11::xlib::Window, dw, dh);
-            }
-            self.clock_drawn.borrow_mut().insert(vizwin, viz_key);
-        }
-
+        // Visualizer chrome is drawn by draw_bars() before this function
+        // is called.  draw_clock() only draws the clock text overlay.
+        // Native GL primitive: the GL text path (clock_gl.draw) is its own
+        // rendering mechanism, separate from the X11 command pipeline.
         self.draw_clock_text(mi)
     }
 
@@ -8947,6 +8910,68 @@ impl Wm {
                     }
                     self.drw.map(rightwin as x11::xlib::Window, rw, bh as u32);
                     self.bar_drawn.borrow_mut().insert(rightwin, key.clone());
+                }
+            }
+            // Visualizer (center bar) chrome for the selected monitor.
+            // Uses the command pipeline so the visualizer lives in the same
+            // rendering model as all other bar sections.  The fixed clock text
+            // overlay stays in draw_clock().  Native GL primitive: the GL
+            // clock path (clock_gl.draw) is its own rendering mechanism,
+            // separate from the X11 command pipeline.
+            if mi == self.selmon {
+                if let Some(center) = placement.center_bar {
+                    let vizwin = m.barcenterwin;
+                    let (dw, dh) = (center.w.max(1) as u32, bh.max(1) as u32);
+                    let center_key =
+                        format!("viz:{vizwin}:{dw}:{}", cmds.clock.len());
+                    if self.section_changed(vizwin, &center_key) {
+                        self.place_cached(
+                            vizwin,
+                            center.x,
+                            center.y,
+                            center.w as i32,
+                            center.h as i32,
+                        )?;
+                        self.conn.flush()?;
+                        self.drw.resize(dw, dh);
+                        if let Err(e) =
+                            self.drw.execute_commands(&self.metrics, &cmds.clock)
+                        {
+                            eprintln!("rwm: center bar commands: {e}");
+                        }
+                        if self.finder_argb_visual != 0
+                            && !self.finder_argb_visual_ptr.is_null()
+                        {
+                            // XCopyArea would raise BadMatch against the 32-bit
+                            // ARGB window.  Single Src present avoids the
+                            // clear+composite flicker of map_picture.
+                            self.drw.present_picture(
+                                self.drw.picture(),
+                                vizwin as x11::xlib::Window,
+                                self.finder_argb_visual_ptr,
+                                dw,
+                                dh,
+                            );
+                        } else {
+                            self.drw.map(
+                                vizwin as x11::xlib::Window,
+                                dw,
+                                dh,
+                            );
+                        }
+                        self.clock_drawn.borrow_mut().insert(
+                            vizwin,
+                            ClockDrawn {
+                                x: center.x,
+                                y: center.y,
+                                w: center.w as i32,
+                                text: String::new(),
+                                edge_left: true,
+                                edge_right: true,
+                                roll: None,
+                            },
+                        );
+                    }
                 }
             }
             self.draw_clock(mi)?;
