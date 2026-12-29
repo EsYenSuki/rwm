@@ -1,0 +1,39 @@
+G3 Verified Evidence Summary — 2026-12-29
+
+BRANCH: refactor/phase3-remediation @ ebecc1d3792ba56fb96625e4f9aed8ad99167f693
+BUILD: 40.20s release, 35 warnings (expected re-export during phased migration)
+TESTS: 379 passed, 0 failed, 1 ignored (mpris live player required)
+
+PASSING G3 CHECKS:
+- Binary SHA256 match: 6688a3d8...
+- Release/debug builds clean
+- 379/380 tests pass (1 expected ignore)
+- draw_bar() consumed by draw_bars() at wm.rs:8825
+- status_commands() fully implemented with Gauge/ScrollText/GlyphRun commands
+- center_commands() fully implemented with visualizer bar
+- All section command generators pass unit tests matching legacy geometry
+- execute_commands maps FillRect/Image/GlyphRun to X11 primitives
+- Hit tests (tag_at, mpris_transport_hit) match legacy
+- Metrics/widths formulas identical to legacy
+- Icon caching preserved
+- MPRIS panel uses command pipeline via mpris_panel_commands()
+- WM_DELETE_WINDOW chain: atom match, self-destroy, post-kill liveness verified
+- Tag roundtrip, Alt+Tab working
+- picom GLX functional, no artifacts
+- No performance regression (startup -5%, RSS +0.4%, CPU identical, key burst +0.3%)
+- 4 GL/Vulkan test failures resolved (test race fix)
+
+REMAINING GAPS:
+1. draw_clock() uses legacy drw path (wm.rs:6945). cmds.clock is dead code.
+2. Custom status uses legacy drw.status() (wm.rs:8935-8937).
+3. X11 selector/Picom-visible surface regression: BLOCKED — requires fixture testing.
+4. Text metrics/window identities: BLOCKED — no explicit test evidence.
+5. Visual/Picom regression: BLOCKED — requires live display.
+
+G3 GATE STATUS: OPEN
+Per PHASE2_PLAN.md line 130: "Unavailable required hardware/display tests block, not waive."
+
+MODEL USAGE:
+- PSU-LLM2/psu-qwen: This audit session
+- openai/gpt-6-luna: Visual analysis of 3 screenshots
+- Gemini: Banned per model policy
