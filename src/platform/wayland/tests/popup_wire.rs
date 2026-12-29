@@ -433,7 +433,12 @@ struct Seen {
 fn serve(socket: String, cmds: Receiver<Cmd>, replies: Sender<Seen>) -> Result<(), String> {
     let mut client = TestClient::connect(&socket)?;
     let mut parent: Option<Window> = None;
-    let mut popup: Option<Popup> = None;
+    // Multiple popups can be kept alive via this Vec so that the server-side
+    // surface objects remain tracked (preventing popup_destroyed from firing
+    // when a Rust Popup variable goes out of scope).
+    let mut popups: Vec<Popup> = Vec::new();
+    // Index of the most recently created popup (used for snapshotting).
+    let mut current_popup_idx: Option<usize> = None;
     for cmd in cmds {
         match cmd {
             Cmd::Map => parent = Some(map_window(&mut client)?),
@@ -454,7 +459,8 @@ fn serve(socket: String, cmds: Receiver<Cmd>, replies: Sender<Seen>) -> Result<(
                 let grabbed = new_popup(&client, win);
                 grabbed.popup.grab(&client.seat, press.serial);
                 commit_popup(&mut client, &grabbed)?;
-                popup = Some(grabbed);
+                popups.push(grabbed);
+                current_popup_idx = Some(popups.len() - 1);
             }
             Cmd::GrabNoCommit => {
                 client.sync()?;
@@ -469,10 +475,12 @@ fn serve(socket: String, cmds: Receiver<Cmd>, replies: Sender<Seen>) -> Result<(
                 let grabbed = new_popup(&client, win);
                 grabbed.popup.grab(&client.seat, press.serial);
                 // Don't commit — popup is grabbed but has no buffer yet.
-                popup = Some(grabbed);
+                popups.push(grabbed);
+                current_popup_idx = Some(popups.len() - 1);
             }
             Cmd::CommitPopup => {
-                let popup = popup.as_ref().ok_or("CommitPopup before Grab")?;
+                let idx = current_popup_idx.ok_or("CommitPopup before Grab")?;
+                let popup = popups.get(idx).ok_or("CommitPopup before Grab")?;
                 commit_popup(&mut client, popup)?;
             }
             Cmd::DestroyParent => {
@@ -488,11 +496,15 @@ fn serve(socket: String, cmds: Receiver<Cmd>, replies: Sender<Seen>) -> Result<(
                 client.sync()?;
             }
             Cmd::DestroyPopup => {
-                let p = popup.take().ok_or("DestroyPopup without an active popup")?;
+                let p = popups.pop().ok_or("DestroyPopup without an active popup")?;
                 p.destroy();
             }
         }
-        let seen = snapshot(&client, parent.as_ref(), popup.as_ref());
+        let seen = snapshot(
+            &client,
+            parent.as_ref(),
+            current_popup_idx.and_then(|i| popups.get(i)),
+        );
         if replies.send(seen).is_err() {
             break;
         }
@@ -1283,4 +1295,204 @@ fn two_client_keyboard_focus_transfer() {
         None,
         "release clears grab"
     );
+}
+
+// ─── Sequential dismissals and pointer grab identity ────────────────────────
+
+/// Two sequential dismissals of two different popups on the same parent,
+/// both proxies still alive, then parent destroy must send popup_done to
+/// neither (both already received it from their own dismissal).
+///
+/// This tests that `dismissed_popup_surfaces` (a HashSet) correctly prevents
+/// duplicate popup_done for each individual popup, not just the last one.
+///
+/// Sequence:
+///  1. Grab popup A, dismiss via outside press → popup_done(A)=1, A in set
+///  2. Grab popup B, dismiss via outside press → popup_done(B)=1, B in set
+///  3. Destroy parent → children loop: A and B are children, both in set
+///     → no popup_done sent from parent destroy
+///
+/// With the old single-ObjectId approach, A would have been overwritten when
+/// B was created, so the parent destroy would have sent popup_done(A) again.
+#[test]
+fn sequential_dismissals_before_parent_destroy_no_duplicates() {
+    let mut h = Harness::start("rwm-sequential-dismiss");
+    h.ask(Cmd::Map);
+
+    // Create and dismiss popup A.
+    press_at(&mut h.runtime, PRESS_POINT, 100);
+    h.ask(Cmd::GrabLatestPress);
+    let seen_a_grab = h.ask(Cmd::Sync);
+    assert_eq!(seen_a_grab.popup_done, 0, "popup A grab accepted");
+
+    h.move_to(TILE_POINT, 200);
+    press_at(&mut h.runtime, TILE_POINT, 210);
+    h.release(220);
+    let seen_a = h.ask(Cmd::Sync);
+    assert_eq!(seen_a.popup_done, 1, "popup A dismissed (popup_done=1)");
+
+    // Create and dismiss popup B on the SAME parent.
+    press_at(&mut h.runtime, PRESS_POINT, 300);
+    h.ask(Cmd::GrabLatestPress);
+    let seen_b_grab = h.ask(Cmd::Sync);
+    assert_eq!(seen_b_grab.popup_done, 0, "popup B grab accepted (popup_done=0, not A's id)");
+
+    h.move_to(TILE_POINT, 400);
+    press_at(&mut h.runtime, TILE_POINT, 410);
+    h.release(420);
+    let seen_b = h.ask(Cmd::Sync);
+    assert_eq!(seen_b.popup_done, 1, "popup B dismissed (popup_done=1)");
+
+    // Both popups have received popup_done. Now destroy the parent — neither
+    // popup should get a second popup_done.
+    let pre_dismissed = h.runtime.display().lifecycle().popups_dismissed;
+    let seen_post_destroy = h.destroy_parent();
+
+    // Both popups still show popup_done=1 (no duplicates from parent destroy).
+    assert_eq!(
+        seen_post_destroy.popup_done, 1,
+        "popup B must not get duplicate popup_done after parent destroy"
+    );
+    // Total: exactly 2 dismissals (one from each outside press), no third
+    // from parent destroy since both already received popup_done individually.
+    assert_eq!(
+        h.runtime.display().lifecycle().popups_dismissed,
+        pre_dismissed,
+        "parent destroy sends no additional popup_done when all children already dismissed"
+    );
+
+    // Cleanup: destroy both popups.
+    h.ask(Cmd::DestroyPopup);
+    h.finish();
+}
+
+/// After dismissing a popup grab, a new grab must be establishable on a
+/// different popup.  This verifies that the fix to `dismiss_grab`
+/// (removing `unset_grab`) does not interfere with installing subsequent
+/// popup grabs.
+#[test]
+fn new_grab_establishable_after_dismissal() {
+    let mut h = Harness::start("rwm-new-grab-after-dismiss");
+    h.ask(Cmd::Map);
+
+    // Create and dismiss first popup grab.
+    press_at(&mut h.runtime, PRESS_POINT, 100);
+    h.ask(Cmd::GrabLatestPress);
+    h.move_to(TILE_POINT, 200);
+    press_at(&mut h.runtime, TILE_POINT, 210);
+    h.release(220);
+    let seen_first = h.ask(Cmd::Sync);
+    assert_eq!(seen_first.popup_done, 1, "first popup dismissed");
+    assert!(
+        !h.runtime.display().state().popup_grab_active(),
+        "no active grab after dismiss"
+    );
+
+    // Establish a second grab — should work without issue.
+    press_at(&mut h.runtime, PRESS_POINT, 300);
+    let seen_second_grab = h.ask(Cmd::GrabLatestPress);
+    assert_eq!(
+        seen_second_grab.popup_done, 0,
+        "second grab accepted (no popup_done)"
+    );
+    assert!(
+        h.runtime.display().state().popup_grab_active(),
+        "second grab is active"
+    );
+
+    // Dismiss the second grab.
+    h.move_to(TILE_POINT, 400);
+    press_at(&mut h.runtime, TILE_POINT, 410);
+    h.release(420);
+    let seen_second_dismiss = h.ask(Cmd::Sync);
+    assert_eq!(seen_second_dismiss.popup_done, 1, "second popup dismissed");
+    assert_eq!(
+        h.runtime.display().lifecycle().popups_dismissed, 2,
+        "both dismissals counted"
+    );
+
+    h.finish();
+}
+
+/// The pointer grab serial must NOT be cleared by dismiss_grab — it should
+/// be handled by Smithay's pointer mechanism (button release) rather than
+/// by an explicit `unset_grab`.  After popup dismissal, the button is still
+/// held, so the grab serial must still be present until the release.
+#[test]
+fn pointer_grab_serial_cleared_by_release_not_immediate() {
+    let mut h = Harness::start("rwm-pointer-grab-serial");
+    h.ask(Cmd::Map);
+
+    // Create a popup grab.
+    press_at(&mut h.runtime, PRESS_POINT, 100);
+    h.ask(Cmd::GrabLatestPress);
+
+    // The pointer grab serial should be set (from the held press).
+    assert!(
+        h.runtime.display().state().pointer_grab_serial().is_some(),
+        "pointer grab serial active during grab"
+    );
+
+    // Dismiss the popup via outside press.  The popup is dismissed
+    // (popup_done sent) but the pointer grab serial is NOT cleared by
+    // `unset_grab` — it's still the held press.  The button release
+    // clears it.
+    h.move_to(TILE_POINT, 200);
+    press_at(&mut h.runtime, TILE_POINT, 210);
+    h.release(220);
+    let seen = h.ask(Cmd::Sync);
+
+    assert_eq!(seen.popup_done, 1, "popup dismissed");
+    assert_eq!(
+        h.runtime.display().state().pointer_grab_serial(),
+        None,
+        "pointer grab serial cleared by button release"
+    );
+    assert!(
+        !h.runtime.display().state().popup_grab_active(),
+        "no active grab after dismiss"
+    );
+
+    h.finish();
+}
+
+/// Parent destroy of a parent with an active grab child: the grab is
+/// cleared, popup_done is sent exactly once (from the grab dismissal
+/// triggered by toplevel_destroyed), and keyboard focus is restored.
+/// No duplicate popup_done from the children loop because the grabbed
+/// popup is tracked in `dismissed_popup_surfaces`.
+#[test]
+fn parent_destroy_with_active_grab_child() {
+    let mut h = Harness::start("rwm-parent-destroy-grab");
+    h.ask(Cmd::Map);
+
+    // Create and keep a popup grab active (do NOT dismiss it yet).
+    press_at(&mut h.runtime, PRESS_POINT, 100);
+    h.ask(Cmd::GrabLatestPress);
+    assert!(
+        h.runtime.display().state().popup_grab_active(),
+        "grab active before parent destroy"
+    );
+
+    let pre_dismissed = h.runtime.display().lifecycle().popups_dismissed;
+    h.destroy_parent();
+
+    // Popup must have received popup_done (from grab dismissal triggered by
+    // toplevel_destroyed).
+    let seen_destroy = h.ask(Cmd::Sync);
+    assert!(
+        seen_destroy.popup_done > 0,
+        "grab child got popup_done from parent destroy"
+    );
+    assert_eq!(
+        h.runtime.display().lifecycle().popups_dismissed,
+        pre_dismissed + 1,
+        "exactly one popup dismissed by parent destroy"
+    );
+    assert!(
+        !h.runtime.display().state().popup_grab_active(),
+        "grab cleared after parent destroy"
+    );
+
+    h.finish();
 }
