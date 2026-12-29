@@ -76,6 +76,27 @@ No work may cross a later gate before the preceding gate is satisfied.
 - Supersedes previous gate instruction requiring independent Picom visual regression for Phase 3 closure.
 - Detailed record: `.agents/PHASE3_CLOSURE.md`
 
+## D-012 — Phase 4.1 Smithay baseline + session management + protocol tests
+
+- Implemented Smithay 0.7.1 + calloop 0.14 Wayland backend under `refactor/phase4-wayland`.
+- Platform module: `src/platform/mod.rs` (Platform trait, PlatformEvent, ScrollAxis), `src/platform/wayland/{mod,display,event}.rs`, `src/platform/x11.rs`.
+- `RwmState::new_with_globals()` registers compositor, shm, xdg-shell v1, output, xdg-output-v1 (z-prefixed), seat, subcompositor globals.
+- `WaylandDisplay` manages socket creation, `dispatch_clients()` + `flush_clients()` (both required for roundtrip), event source via `BorrowedFd` → `calloop::generic::Generic<OwnedFd>`.
+- `commit()` handler delegates to server-side xdg-toplevel processing (no longer empty).
+- `client_compositor_state()` uses `RwmClientData` key instead of panicking.
+- `new_toplevel()` sends initial configure with `Activated` state.
+- Feature gate: `default = ["x11"]`, `wayland = ["dep:smithay", ...]`. Feature-off build succeeds. Release build with `--features wayland` succeeds.
+- Integration tests: real socketpair + concurrent server/client threads with registry roundtrip. All 413 tests pass (1 ignored MPRIS).
+- MPRIS test fix: canonicalize temp dir base for percent-encoded file URL resolution.
+- Three commits: Cargo.toml gate → platform module → tests+MPRIS fix.
+
+## D-013 — Phase 4.1 completion and 4.2 start (PSU Haiku takeover)
+
+- Paused uncommitted Qwen/DeepSeek work was preserved and committed in scoped commits: `7ddc460` (real listening socket accept → insert_client, retained calloop dispatch/flush, shutdown), `28b24e5` (order-independent `--backend`/`--vulkan` CLI; Wayland rejects `--vulkan` as hybrid UI not implemented and rejects startup commands before any X connection), `72c3b6a` (real-client lifecycle test).
+- 4.2 start: `0ffa908` adds backend-neutral `core::workspace::Workspace` (membership, focus with fallback, layout over opaque LeafIds). `12f82fc` wires it into Wayland `new_toplevel`/`toplevel_destroyed` with reflow sending configures only on size/activation change; real-client test covers half-width reflow, activation, and full-size reflow after destroy.
+- Not done: seat keyboard/pointer focus (activation state only), output discovery, DRM/KMS, XWayland, and any Vulkan hybrid bar. Focus is not yet delivered to seat input.
+- Verification: offline `--locked` debug tests default (425) and `--features wayland` (429), release default (425) and wayland (429); release runs recorded in `/home/hi/.cache/rwm-p4/logs`. Builds used private HOME/TMPDIR/target under `/home/hi/.cache/rwm-p4` because `/tmp` tmpfs was full. No host display, Xvfb, or signals.
+
 ## D-010 — Phase 3 shared UI/render seams and Picom damage semantics
 
 - Added renderer-neutral `render` contracts and `ui` bar model/layout, then rewired X11 adapters one component at a time (tags, keyboard layout, title, clock visualizer chrome) while preserving Xft metrics, clipping, caches, XRender picture paths, and window identities. Shared commands carry no native handles; `GlyphRun` retains `lpad`/background semantics so X11 output stays pixel-identical.

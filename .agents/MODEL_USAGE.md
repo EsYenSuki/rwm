@@ -25,6 +25,8 @@ No fabricated token or cost data. Model discovery returned no pricing for the lo
 | W16 Phase 3.0 X11 fixtures/evidence | `local/PSU-LLM2/psu-qwen` | `ses_d431f2a1bffewy4h61LVUAEny6` | unknown | unknown | Implementation worker on `refactor/phase3-fixtures`; isolated Xvfb only. |
 | W17 Phase 3.1 pure core extraction | `local/PSU-LLM2/psu-qwen` | `ses_d431f2a18ffeujsn134sfRLoH4` | unknown | unknown | Implementation worker on `refactor/phase3-core`. |
 | W16 fixture follow-up review fixes | `local/PSU-LLM2/psu-qwen` | `ses_d431f2a1bffewy4h61LVUAEny6` (call 2) | unknown | unknown | Follow-up on same worker session after orchestrator review found selector/parse/drift-check defects in `d28a3ee`. |
+| Phase 4 primary implementation worker (current) | `opencode/deepseek-v4.1-flash-free` | current subagent session | unknown | unknown | User replaced prior PSU Qwen instruction: general work now OpenCode DeepSeek V4.1 Flash Free. Limited fallback: PSU Dot Blue Claude Haiku 5.5, then PSU Qwen. Retry DeepSeek at next active work after 5h from quota error; PSU after 00:00 local UTC+7. No Gemini; no other model delegation; parent handles wiki. |
+| Phase 4.1 takeover worker (DeepSeek limit fallback) | `local/anthropic/claude-haiku-5.5` ("PSU Claude Haiku 5.5") | `ses_d3e8d6cf9ffe8AdmdKrhDYAiOw` | unknown | unknown | Took over paused Qwen/DeepSeek Phase 4.1 uncommitted work after OpenCode DeepSeek V4.1 Flash Free quota limit. Committed in scoped commits `7ddc460`, `28b24e5`, `72c3b6a`. No delegation. Retry order: DeepSeek after 5h during active work, then PSU Haiku, then PSU Qwen; PSU reset 00:00 local UTC+7. |
 
 ## Policy notes
 
