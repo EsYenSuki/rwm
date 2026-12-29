@@ -704,6 +704,7 @@ pub(crate) fn status_commands(
                         rect: Rect { x, y, w: cell_w as u32, h: content_h.max(1) as u32 },
                         text: s,
                         scroll,
+                        fg: Color::from_rgba(fg),
                     });
                     x += cell_w;
                 }
@@ -775,6 +776,7 @@ pub(crate) fn status_commands(
                 },
                 text: run.text,
                 scroll,
+                fg,
             });
         } else {
             cmds.push(Command::GlyphRun {
@@ -1028,6 +1030,7 @@ pub(crate) fn mpris_panel_commands(
     status: &crate::services::status::Status,
     volume: f32,
     has_artwork: bool,
+    playing: bool,
 ) -> Vec<crate::render::commands::Command> {
     let mut cmds: Vec<crate::render::commands::Command> = Vec::new();
     let panel_h = bh * 2;
@@ -1053,9 +1056,10 @@ pub(crate) fn mpris_panel_commands(
     let fg = scheme_title().fg;
 
     // Control buttons as GlyphRun commands.
-    let playback_text = "\u{e004}"; // play/pause
-    let prev_text = "\u{e022}"; // previous
-    let next_text = "\u{e026}"; // next
+    // Restore original FontAwesome codepoints: f04c=pause, f04b=play, f04a=previous, f04e=next.
+    let playback_text = if playing { "\u{f04c}" } else { "\u{f04b}" };
+    let prev_text = "\u{f04a}"; // previous
+    let next_text = "\u{f04e}"; // next
 
     for (x, text) in [
         (10, playback_text),
@@ -1089,6 +1093,18 @@ pub(crate) fn mpris_panel_commands(
             color: Color::from_hex(0x282737),
         });
     }
+    // Volume fill bar and knob — restored from original paint_mpris.
+    let fill_w =
+        (slider_w as f32 * crate::mpris::volume_position(volume)).round() as i32;
+    let knob_w = crate::bar::mpris_knob(w, bh, volume, false).2;
+    cmds.push(Command::FillRect {
+        rect: Rect { x: slider_x, y: track_y, w: fill_w as u32, h: 4 },
+        color: Color::from_hex(0xa6e3a1),
+    });
+    cmds.push(Command::FillRect {
+        rect: Rect { x: slider_x + fill_w, y: track_y + 1, w: (knob_w / 2) as u32, h: 2 },
+        color: Color::from_hex(0xb8e9b4),
+    });
 
     // Volume text.
     let volume_pct = (volume * 100.0).round() as u32;
@@ -1142,6 +1158,7 @@ pub(crate) fn mpris_panel_commands(
                 rect: Rect { x, y, w: actual_w as u32, h: content_h as u32 },
                 text: run.text.clone(),
                 scroll: 42, // set by caller in drw adapter
+                fg: run_fg,
             });
             x += actual_w;
             continue;
@@ -1977,7 +1994,7 @@ mod tests {
     fn mpris_panel_commands_produces_expected_structure() {
         let m = FixedMetrics::new(10, 19, 19);
         let status = crate::services::status::StatusSampler::new().sample();
-        let cmds = mpris_panel_commands(&m, 600, 35, &status, 0.5, false);
+        let cmds = mpris_panel_commands(&m, 600, 35, &status, 0.5, false, true);
         // Should have: border + bg + 3 controls + track + volume + status runs
         let fill_rects: Vec<_> = cmds.iter()
             .filter(|c| matches!(c, Command::FillRect { .. }))

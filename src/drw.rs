@@ -1111,7 +1111,7 @@ impl Drw {
                     };
                     self.draw_battery_gauge(m, rect.x, rect.y, rect.w as i32, rect.h as i32, *percent, *charging, fg.to_rgba(), bg.to_rgba());
                 }
-                Command::ScrollText { rect, text, scroll } => {
+                Command::ScrollText { rect, text, scroll, fg } => {
                     let Some(m) = m else {
                         return Err("X11 bar adapter: scroll text requires metrics");
                     };
@@ -1120,7 +1120,7 @@ impl Drw {
                     // MPRIS title-scroll behavior.  progress is None here
                     // because the built-in status path does not show a progress
                     // bar; the MPRIS panel (mpris_panel) handles progress.
-                    self.scroll_text(m, rect.x, rect.y, rect.h as i32, text, [1.0, 1.0, 1.0, 1.0], None, *scroll);
+                    self.scroll_text(m, rect.x, rect.y, rect.h as i32, text, fg.to_rgba(), None, *scroll);
                 }
                 Command::Border { rect, thickness, color } => {
                     // Draw a border around the rect by drawing four filled rects.

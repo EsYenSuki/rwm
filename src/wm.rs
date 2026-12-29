@@ -8873,6 +8873,7 @@ impl Wm {
                     status,
                     player.volume,
                     has_art,
+                    player.playing,
                 );
                 if let Err(e) = self.drw.execute_commands(&self.metrics, &panel_cmds) {
                     eprintln!("rwm: mpris panel commands: {e}");
@@ -8909,7 +8910,14 @@ impl Wm {
             // Draw the visualizer chrome using the shared command pipeline.
             // This must happen before draw_clock() so the text overlay and
             // finder/OSD layers composite correctly on top of it.
-            if mi == self.selmon {
+            // Skip center window placement when a popup (finder/clipboard/notification)
+            // owns the center window — `resize_bar_win()` handles that placement
+            // to avoid geometry conflicts that cause flickering.
+            if mi == self.selmon
+                && !self.finder.is_active()
+                && !self.clipboard.is_active()
+                && !self.notification.is_center_active()
+            {
                 let vizwin = m.barcenterwin;
                 if let Some(center) = placement.center_bar {
                     let (dw, dh) = (center.w.max(1) as u32, bh.max(1) as u32);

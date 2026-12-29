@@ -176,6 +176,8 @@ pub enum Command {
         text: String,
         /// Current scroll pixel offset (0 = not scrolling, > 0 = advance by this many pixels).
         scroll: u32,
+        /// Foreground color for the scrolling text (preserves per-run status colors).
+        fg: Color,
     },
     /// Pre-rasterized ARGB32 pixels (0xAARRGGBB) composited at `x`, `y`.
     /// Used for icon sprites and gradient fills that require per-pixel alpha.
