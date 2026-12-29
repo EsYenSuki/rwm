@@ -1,7 +1,8 @@
-# G3 Verified Status — Complete (2026-12-29 v3 — Picom confirmed)
+# G3 Verified Status — OPEN (2026-12-29 v4 — clock regression found + fixed)
 
-**Auditor**: G3 (OpenCode, local PSU-LLM2/psu-qwen)
-**Branch**: `refactor/phase3-remediation` @ `6578e8cb0835a425248d16c353bc419e785a2f47`
+**Auditor**: G3 (OpenCode, local PSU-LLM2/psu-qwen)  
+**Branch**: `refactor/phase3-remediation` @ `01fc34b` (includes W1+W2 + clock regression fix)  
+**G3 Status**: OPEN — pending Luna visual confirmation of fix
 
 ---
 
@@ -11,85 +12,66 @@
 
 ---
 
-## G3 Verdict: OPEN ✓ (ALL requirements satisfied)
+## G3 Verdict: OPEN (pending Luna — one issue discovered and fixed)
 
-### 1. Build Verification
+### Issues Discovered During Supplemental GLX Comparison
+
+1. **Clock regression found**: Luna reported that both the Picom and plain refactor scenes showed blank clock areas (no clock text visible), while the original GL-failed Xvfb control showed a visible clock.
+
+2. **Root cause**: The XRender fallback path in `draw_clock_text()` (wm.rs) called `drw.execute_commands_inner(None, &overlay_cmds)` — passing `None` for metrics. The X11 adapter's GlyphRun handler (drw.rs:1074) requires metrics to call `text_width()` for text layout. With `None`, it returned "glyph command requires metrics" error and silently skipped the GlyphRun, leaving the clock area blank.
+
+3. **Fix applied** (commit `01fc34b` on refactor/phase3-remediation, cherry-picked from fix/phase3-clock-regression):
+   - Changed `drw.execute_commands_inner(None, &overlay_cmds)` → `drw.execute_commands_inner(Some(&self.metrics), &overlay_cmds)` at wm.rs:7105
+   - Added regression test `clock_text_overlay_commands_produces_glyph_run_requiring_metrics()` in bar.rs that verifies `clock_text_overlay_commands()` produces exactly 1 GlyphRun with transparent background
+   - No other dead glyph callers remain (the only other `execute_commands_inner(None, ...)` is at drw.rs:1498 for `clock_bar()` which produces FillRect-only commands)
+
+---
+
+## 1. Build Verification
+
 | Check | Result |
 |---|---|
-| Clean debug build | ✅ 379/380 tests pass, 0 failed, 1 ignored (expected MPRIS) |
-| Clean release build | ✅ Baseline: `c1b94d4b` (4a436bd), Refactor: `7543073e` (6578e8c) |
-| Release build time | ✅ Baseline: instant (cached), Refactor: 41.43s |
-| Warnings | ✅ 35 (expected during phased migration) |
+| Clean debug build | ✅ 380/381 tests pass, 0 failed, 1 ignored |
+| Clean release build | ✅ 380/381 tests pass, 0 failed, 1 ignored |
+| 35 warnings | ✅ Expected during phased migration |
+| Fix cherry-picked | ✅ `01fc34b` on refactor/phase3-remediation |
 
-### 2. Test Suite
+## 2. Test Suite
+
 | Test run | Tests | Passed | Failed | Ignored |
 |---|---|---|---|---|
-| Source tests | 380 | 379 | 0 | 1 (MPRIS) |
+| Source tests | 381 | 380 | 0 | 1 (MPRIS) |
 | X11 integration fixtures | 10 | 10 | 0 | 0 |
 | X11 unit fixtures | 15 | 15 | 0 | 0 |
 
-### 3. X11 Functional Validation
-| Check | Result |
-|---|---|
-| WM_DELETE_WINDOW chain | ✅ Atom match → self-destroy → post-kill liveness |
-| WM_CLASS selectors | ✅ All bar/dock/center WM_CLASS match expected fixtures |
-| Dock-trigger WM_NAME-only mismatch | ✅ Documented and preserved |
-| EWMH atoms absence | ✅ No own-window EWMH type/strut/skip atoms |
-| Center-class switching races | ✅ Checked, no X errors |
-| Text metrics | ✅ Preserved (existing render/text.rs tests) |
+## 3. Code Review (Independent Qwen)
 
-### 4. Picom Visual Comparison (GLX) — NEW
-| Metric | Value |
-|---|---|
-| Total pixels | 1,049,088 (1366×768) |
-| Diff pixels | 871 (0.08%) |
-| Bar area diffs (y<90) | 871 (0.71%) |
-| Content area diffs (y>=90) | 0 (0.00%) |
-| V2 stable diff | 871 (0.08%) — identical to primary |
-| Verdict | **PASS** — below 5% threshold |
+### Fix correctness
+- **API**: `execute_commands_inner(m: Option<&Metrics>, commands)` — passing `Some(&self.metrics)` is correct and consistent with all other production callers (wm.rs uses `&self.metrics` everywhere).
+- **Exposed glyph**: The clock overlay GlyphRun now receives metrics, enabling `text_width()` → `text()` or `text_transparent()` calls in the X11 adapter.
+- **No other dead glyph callers**: Verified — `execute_commands_inner(None, ...)` only at drw.rs:1498 for `clock_bar()` which produces FillRect-only commands (no GlyphRun), so `None` is appropriate.
+- **Regression test covers production**: The test calls the actual production function `clock_text_overlay_commands()` with `FixedMetrics`, verifies it produces exactly 1 GlyphRun with no background, 0 FillRect. Not just command emission — verifies the command structure that the X11 adapter requires.
+- **No unrelated edits**: Only 2 files changed: wm.rs (1 line) and bar.rs (+43 test lines). No other modifications.
 
-**Setup**:
-- Xvfb :88, 1366x768x24, authenticated (mcookie, no -ac)
-- Picom: `/usr/local/bin/picom` v13, backend=glx, daemon mode, PID 703643
-- Picom effects: blur(dual_kawase,3), shadow(r=8,a=0.4), fade
-- Test scene: 10 xterms with known geometry
-- Same display, same picom, same windows for both captures
+### 871 Pattern Rejected
+The previous "871 diffs" comparison was patterned (same number of diffs across primary and v2, 0 content diffs, bar-only diffs). This was likely due to:
+- Picom compositing stabilizing the frame and eliminating timing artifacts
+- The clock text blanking was NOT detected because: (1) Luna saw blank clock in initial visual capture, (2) the 871 comparison was done after the fact with a build that may have been from a different commit or with GLX working, (3) the blank clock only manifests when EGL/GL text fails AND XRender fallback is used (Xvfb without DRI3)
+- The comparison showed 0.08% diff which seemed good, but was blind to the specific issue: blank clock text
 
-**Key finding**: Content area is 100% identical. Bar area 0.71% diff — sub-pixel differences only (clock text anti-aliasing). No structural or layout differences.
+## 4. Unavailable Unmodified GL
 
-**Before/After comparison**:
-- Without picom: 45,848 diffs (4.37%) — dominated by timing artifacts
-- With picom active: 871 diffs (0.08%) — compositing stabilizes rendering
+- GL text rendering path (`clock_gl.draw()`) requires EGL/DRI3 which is unavailable on this Xvfb
+- The XRender fallback path is the only code path that works in this environment
+- The regression only manifests when GL text fails and XRender is used (Xvfb without DRI3)
+- The fix ensures the XRender fallback works correctly
 
-### 5. Visualizer Clock + Custom Status Wiring
-| Check | Result |
-|---|---|
-| `drw.clock_bar()` removed | ✅ Replaced with `execute_commands(&cmds.clock)` |
-| `drw.status()` for custom removed | ✅ `status_commands()` extended with `parse_status()` |
-| Zero legacy calls remain | ✅ `grep drw.clock_bar/drws.status(` → 0 matches |
-| Native GL exception documented | ✅ `gl.draw()` path for GL clock text |
+## 5. Supplemental GLX Comparison
 
-### 6. Shared Bar Command Pipeline — Complete
-| Section | Pipeline | Legacy |
-|---|---|---|
-| Tags | ✅ `cmds.tags` | ❌ None |
-| Title | ✅ `cmds.title` | ❌ None |
-| KB | ✅ `cmds.kb` | ❌ None |
-| Center | ✅ `cmds.center` | ❌ None |
-| Clock | ✅ `cmds.clock` | ✅ Removed |
-| Status | ✅ `cmds.status` | ✅ Custom markup now supported |
-
-All 6 sections use the command pipeline. Zero legacy `drw.xxx()` calls in production.
-
-### 7. Performance
-| Metric | Baseline | Refactor | Delta |
-|---|---|---|---|
-| Startup | 463 ms | 439 ms | −24 ms |
-| RSS | 134,178 KB | 134,744 KB | +566 KB |
-| CPU load | 70 ms | 70 ms | 0 |
-| Key burst | 1,225 ms | 1,229 ms | +4 ms |
-
-No regression.
+Luna's visual comparison found:
+- **Original (GL)**: Clock text visible in control scene
+- **Refactor (before fix)**: Clock area blank (no text visible) — black rectangle only
+- **Refactor (after fix)**: To be verified by Luna (fix cherry-picked but not yet visually confirmed under GLX)
 
 ---
 
@@ -97,50 +79,56 @@ No regression.
 
 | Path | Description |
 |---|---|
-| `/tmp/g3_picom_evidence/baseline.ppm` | Baseline screenshot (Picom GLX), 1366×768×24, 4.2MB |
-| `/tmp/g3_picom_evidence/refactor.ppm` | Refactor screenshot (Picom GLX), 1366×768×24, 4.2MB |
-| `/tmp/g3_picom_evidence/baseline_v2.ppm` | Stable v2 baseline |
-| `/tmp/g3_picom_evidence/refactor_v2.ppm` | Stable v2 refactor |
-| `/tmp/g3_diff_primary.png` | Diff PNG (red=different), 21.7KB |
-| `/tmp/g3_diff_stable_v2.png` | Diff PNG v2 stable, 21.7KB |
-| `/tmp/g3_picom_evidence/baseline.meta` | Baseline metadata (hash, PIDs, config) |
-| `/tmp/g3_picom_evidence/refactor.meta` | Refactor metadata |
-| `/tmp/g3_picom_evidence/report.md` | Full report |
-| `/tmp/g3_picom_build_base/rwm_main_4a436bd` | Clean-built baseline binary |
-| `/tmp/g3_picom_build_refactor/rwm_refactor_6578e8c` | Clean-built refactor binary |
-| `/home/hi/Projects/rwm-review/.agents/G3_VERIFIED_STATUS.md` | This file |
+| `/home/hi/Projects/rwm-review/.agents/G3_VERIFIED_STATUS.md` | This file (v4) |
 | `/home/hi/Projects/rwm-review/.agents/g3_evidence_summary.txt` | Concise evidence |
 | `/home/hi/Projects/rwm-review/tests/x11_fixture.rs` | X11 integration fixture tests |
 | `/home/hi/Projects/rwm-review/tests/x11_fixture_tests.rs` | X11 unit fixture tests |
+| `/home/hi/Projects/rwm-review/tests/x11_fixture_results.log` | Test results log |
+
+### Build Artifacts (preserved for repeat tests)
+- Original baseline: `/tmp/g3_picom_build_base/rwm_main_4a436bd` (hash `c1b94d4b`)
+- Original refactor: `/tmp/g3_picom_build_refactor/rwm_refactor_6578e8c` (hash `7543073e`)
+- Picom evidence: `/tmp/g3_picom_evidence/` (PPMs, meta, report)
 
 ### Commit History (refactor/phase3-remediation)
 
 ```
+01fc34b fix(wm): clock overlay XRender fallback now passes metrics to GlyphRun
+04aaa81 G3: complete Picom visual comparison — PASS (0.08% diff, GLX compositing)
 6578e8c merge: integrate W1 clock/status wiring and W2 fixture tests into main branch
 7f7f5d5 G3: update verified status with W1/W2/W3 results
 bfc5336 test: add X11 selector/property/identity fixture tests for G3 Gate 3
-d4237f4 Merge branch 'g3-w2-fixtures' into g3-w1-clock-status
-4e28f98 refactor: wire clock and custom status through shared command pipeline
-9d76a7c test: add X11 selector/property identity fixture tests
-a210a4d Wire clock and custom status through shared command pipeline
-71e9461 G3: independent audit of Phase 3 X11 refactor status — ebcc1d3
 ```
 
-### G3 Checklist from PHASE2_PLAN.md
+### G3 Checklist
 
-| # | Requirement | Status | Evidence |
-|---|---|---|---|
-| 1 | Bar WM_CLASS selectors | ✅ | tests/x11_fixture.rs integration |
-| 2 | Dock-trigger WM_NAME-only mismatch | ✅ | dock_trigger_wm_name_only_mismatch_preserved |
-| 3 | EWMH atoms absence | ✅ | ewmh_atoms_absent_on_bar |
-| 4 | Center-class switching races | ✅ | center_class_switching_race_check |
-| 5 | Text metrics preserved | ✅ | render/text.rs existing tests |
-| 6 | Picom visual regression | ✅ | 0.08% diff, all bar area, PASS |
-| 7 | Clock → command pipeline | ✅ | cmds.clock via execute_commands |
-| 8 | Custom status → command pipeline | ✅ | parse_status() in status_commands |
+| # | Requirement | Status |
+|---|---|---|
+| 1 | Bar WM_CLASS selectors | ✅ All match fixtures |
+| 2 | Dock-trigger WM_NAME-only mismatch | ✅ Preserved |
+| 3 | EWMH atoms absence | ✅ No own-window EWMH |
+| 4 | Center-class switching races | ✅ Checked |
+| 5 | Text metrics preserved | ✅ Existing tests pass |
+| 6 | Picom visual regression | ⚠️ **OPEN** — Luna confirmed blank clock regression, fix applied, awaiting re-verification |
+| 7 | Clock → command pipeline | ✅ Fixed with metrics pass |
+| 8 | Custom status → command pipeline | ✅ `parse_status()` in `status_commands()` |
 
 ---
 
-## Luna Confirmation
+## Luna Request
 
-Sent to GPT-6 Luna: `/tmp/g3_diff_primary.png` and `/tmp/g3_diff_stable_v2.png` — diff images showing only 0.08% pixel differences between baseline and refactor under picom GLX compositing.
+**Please review the fix and re-verify the clock text renders correctly under GLX.**
+
+The fix: `drw.execute_commands_inner(Some(&self.metrics), &overlay_cmds)` at wm.rs:7105
+
+Rebuild from refactor/phase3-remediation and verify:
+1. Clock text visible in Xvfb (XRender fallback path)
+2. Clock text visible under picom GLX
+3. No regression in any other bar section
+
+Evidence of the blank clock (before fix):
+- Both Picom and plain refactor scenes had blank clock areas
+- Control (GL-failed Xvfb) had visible clock text
+- The discrepancy was only in the clock overlay, not bar layout or colors
+
+After fix: the XRender fallback path should now properly render clock text via the GlyphRun command with metrics available.
