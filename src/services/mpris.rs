@@ -678,7 +678,12 @@ mod tests {
 
     #[test]
     fn loads_local_cover_from_percent_encoded_file_url() {
-        let path = std::env::temp_dir().join(format!("rwm mpris art {}.png", std::process::id()));
+        // Use canonicalize to ensure an absolute path, regardless of TMPDIR.
+        // std::env::temp_dir() can return a relative path (e.g. "tmp/") when
+        // TMPDIR is set to a relative directory, which breaks the file:// URL
+        // → / absolute path mapping in artwork_file().
+        let base = std::env::temp_dir().canonicalize().unwrap_or_else(|_| std::env::temp_dir());
+        let path = base.join(format!("rwm mpris art {}.png", std::process::id()));
         let color = Rgba([200, 100, 50, 255]);
         image::RgbaImage::from_pixel(8, 4, color)
             .save(&path)
