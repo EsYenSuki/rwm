@@ -45,6 +45,8 @@ struct ClientState {
     configure_serial: Option<u32>,
     /// Latest configure serial per xdg_surface protocol id.
     surface_serials: HashMap<u32, u32>,
+    /// Every configure serial per xdg_surface protocol id, in arrival order.
+    surface_serial_log: HashMap<u32, Vec<u32>>,
     /// Latest configure seen per xdg_toplevel protocol id.
     toplevel_configures: HashMap<u32, ToplevelSeen>,
     /// Number of configure events per xdg_surface protocol id.
@@ -156,6 +158,11 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for ClientState {
         if let xdg_surface::Event::Configure { serial } = event {
             state.configure_serial = Some(serial);
             state.surface_serials.insert(proxy.id().protocol_id(), serial);
+            state
+                .surface_serial_log
+                .entry(proxy.id().protocol_id())
+                .or_default()
+                .push(serial);
             *state
                 .surface_configure_counts
                 .entry(proxy.id().protocol_id())
@@ -474,6 +481,148 @@ fn toplevel_seen(client: &TestClient, win: &Window) -> Result<ToplevelSeen, Stri
         .get(&win.top.id().protocol_id())
         .copied()
         .ok_or_else(|| "no toplevel configure received".to_string())
+}
+
+/// All configure serials the server sent for `xdg`, oldest first.
+fn serial_log(client: &TestClient, xdg: &xdg_surface::XdgSurface) -> Vec<u32> {
+    client
+        .state
+        .surface_serial_log
+        .get(&xdg.id().protocol_id())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Delayed older ack: the server queues a second configure for A while A's
+/// first one is still unacknowledged.  A then acks the older serial late and
+/// the newer one after it.  Both acks are valid.
+fn run_delayed_ack_client(socket_path: String) -> Result<(), String> {
+    let mut a = TestClient::connect(&socket_path)?;
+    let mut b = TestClient::connect(&socket_path)?;
+    let full = ToplevelSeen { size: (1920, 1080), activated: true };
+
+    let a_win = a.create_window()?;
+    a.ack_latest(&a_win.xdg)?;
+    a.attach_buffer(&a_win.surface)?;
+    if toplevel_seen(&a, &a_win)? != full {
+        return Err("A expected full size before B maps".into());
+    }
+    let acked = *serial_log(&a, &a_win.xdg)
+        .last()
+        .ok_or_else(|| "no configure for A".to_string())?;
+
+    // B maps and then unmaps: A reflows twice, leaving at least two configures
+    // that A has not acknowledged.
+    let b_win = b.create_window()?;
+    b.ack_latest(&b_win.xdg)?;
+    b.attach_buffer(&b_win.surface)?;
+    b.detach_buffer(&b_win.surface)?;
+    a.sync()?;
+    let outstanding: Vec<u32> = serial_log(&a, &a_win.xdg)
+        .into_iter()
+        .filter(|serial| *serial > acked)
+        .collect();
+    if outstanding.len() < 2 {
+        return Err(format!("expected two outstanding configures for A, got {outstanding:?}"));
+    }
+    let delayed = outstanding[0];
+    let newer = outstanding[outstanding.len() - 1];
+
+    // Older outstanding serial acked late: accepted, newer stays pending.
+    a_win.xdg.ack_configure(delayed);
+    a.sync()?;
+    // Then the newer serial: also accepted.
+    a_win.xdg.ack_configure(newer);
+    a.attach_buffer(&a_win.surface)?;
+    let seen = toplevel_seen(&a, &a_win)?;
+    if seen != full {
+        return Err(format!("A expected full focused after delayed acks, got {seen:?}"));
+    }
+    Ok(())
+}
+
+/// Acks a serial the server never sent.  The server must raise a protocol
+/// error for this client; the error is reported back as the expected outcome.
+fn run_unknown_ack_client(socket_path: String) -> Result<(), String> {
+    let mut client = TestClient::connect(&socket_path)?;
+    let win = client.create_window()?;
+    win.xdg.ack_configure(u32::MAX);
+    match client.sync() {
+        Err(_) => Ok(()),
+        Ok(()) => Err("unknown configure serial was accepted".into()),
+    }
+}
+
+/// Acks the same serial twice.  The second ack is no longer pending and must
+/// be a protocol error for this client only.
+fn run_duplicate_ack_client(socket_path: String) -> Result<(), String> {
+    let mut client = TestClient::connect(&socket_path)?;
+    let win = client.create_window()?;
+    client.ack_latest(&win.xdg)?;
+    client.sync()?;
+    client.ack_latest(&win.xdg)?;
+    match client.sync() {
+        Err(_) => Ok(()),
+        Ok(()) => Err("duplicate configure ack was accepted".into()),
+    }
+}
+
+/// Maps a toplevel, unmaps it through a null buffer and checks that the
+/// unmap produced a fresh configure, then remaps and checks another configure
+/// with a newer serial that restores full size and focus.
+fn run_unmap_remap_client(socket_path: String) -> Result<(), String> {
+    let mut client = TestClient::connect(&socket_path)?;
+    let full = ToplevelSeen { size: (1920, 1080), activated: true };
+    let win = client.create_window()?;
+    client.ack_latest(&win.xdg)?;
+    client.attach_buffer(&win.surface)?;
+    let mapped_serial = *serial_log(&client, &win.xdg)
+        .last()
+        .ok_or_else(|| "no configure before map".to_string())?;
+
+    client.detach_buffer(&win.surface)?;
+    let log = serial_log(&client, &win.xdg);
+    let unmap_serial = *log.last().ok_or_else(|| "no configure after unmap".to_string())?;
+    if unmap_serial <= mapped_serial {
+        return Err(format!("unmap did not send a fresh configure: {log:?}"));
+    }
+    let unmapped = toplevel_seen(&client, &win)?;
+    if unmapped.size != (0, 0) || unmapped.activated {
+        return Err(format!("unmapped toplevel expected client-chosen size, got {unmapped:?}"));
+    }
+
+    client.ack_latest(&win.xdg)?;
+    client.attach_buffer(&win.surface)?;
+    let log = serial_log(&client, &win.xdg);
+    let remap_serial = *log.last().ok_or_else(|| "no configure after remap".to_string())?;
+    if remap_serial <= unmap_serial {
+        return Err(format!("remap did not send a newer configure: {log:?}"));
+    }
+    let seen = toplevel_seen(&client, &win)?;
+    if seen != full {
+        return Err(format!("remapped toplevel expected {full:?}, got {seen:?}"));
+    }
+    Ok(())
+}
+
+/// Holds one connection open and blocks reading from it, as a stalled client
+/// would.  Signals `ready` once its toplevel is created, then returns only
+/// when the server drops the connection.
+fn stalled_client_until_server_drop(socket_path: String, ready: Arc<AtomicBool>) -> String {
+    let mut client = match TestClient::connect(&socket_path) {
+        Ok(client) => client,
+        Err(err) => return err,
+    };
+    let _win = match client.create_window() {
+        Ok(win) => win,
+        Err(err) => return err,
+    };
+    ready.store(true, Ordering::SeqCst);
+    loop {
+        if let Err(err) = client.queue.blocking_dispatch(&mut client.state) {
+            return format!("{err:?}");
+        }
+    }
 }
 
 /// Two toplevels over the real socket: the first maps full-size, the second
@@ -922,6 +1071,123 @@ fn test_two_clients_withheld_ack_popup_unmap_remap_over_listening_socket() {
     assert!(snapshot.toplevels_destroyed >= 2, "{snapshot:?}");
     assert_eq!(runtime.display().state().toplevel_count(), 0);
     assert_eq!(runtime.display().state().focused_leaf(), None);
+}
+
+#[test]
+fn test_delayed_older_ack_then_newer_serial_is_valid() {
+    let display = WaylandDisplay::new(Some("rwm-delayed-ack".into())).expect("WaylandDisplay::new");
+    let socket_path = display.socket_path().expect("socket_path").to_path_buf();
+    let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
+
+    run_client_on_loop(
+        &mut runtime,
+        &socket_path,
+        Duration::from_secs(10),
+        Box::new(run_delayed_ack_client),
+    )
+    .expect("delayed ack client");
+
+    wait_for_cleanup(&mut runtime, Instant::now() + Duration::from_secs(5), true)
+        .expect("delayed ack cleanup");
+    let snapshot = runtime.display().lifecycle();
+    assert_eq!(snapshot.clients_disconnected, 2, "{snapshot:?}");
+    assert_eq!(snapshot.active_clients, 0, "{snapshot:?}");
+}
+
+#[test]
+fn test_invalid_and_duplicate_acks_only_disconnect_offending_clients() {
+    let display = WaylandDisplay::new(Some("rwm-bad-ack".into())).expect("WaylandDisplay::new");
+    let socket_path = display.socket_path().expect("socket_path").to_path_buf();
+    let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
+
+    let good: ClientFn<()> = Box::new(|path| run_protocol_client(path).map(|_| ()));
+    let clients: Vec<ClientFn<()>> = vec![
+        Box::new(run_unknown_ack_client),
+        Box::new(run_duplicate_ack_client),
+        good,
+    ];
+    run_clients_on_loop(&mut runtime, &socket_path, Duration::from_secs(10), clients)
+        .expect("offending clients must fail only their own connection");
+
+    wait_for_cleanup(&mut runtime, Instant::now() + Duration::from_secs(5), true)
+        .expect("bad ack cleanup");
+    let snapshot = runtime.display().lifecycle();
+    assert_eq!(snapshot.clients_initialized, 3, "{snapshot:?}");
+    assert_eq!(snapshot.clients_disconnected, 3, "{snapshot:?}");
+    assert_eq!(snapshot.active_clients, 0, "{snapshot:?}");
+    assert_eq!(runtime.display().state().toplevel_count(), 0);
+}
+
+#[test]
+fn test_stalled_client_does_not_block_others_and_ends_on_server_drop() {
+    let display = WaylandDisplay::new(Some("rwm-stalled-peer".into())).expect("WaylandDisplay::new");
+    let socket_path = display.socket_path().expect("socket_path").to_path_buf();
+    let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
+
+    let stalled_ready = Arc::new(AtomicBool::new(false));
+    let good_done = Arc::new(AtomicBool::new(false));
+    let (stalled_tx, stalled_rx) = std::sync::mpsc::channel();
+    let (good_tx, good_rx) = std::sync::mpsc::channel();
+
+    let path = socket_path.to_string_lossy().into_owned();
+    let ready = Arc::clone(&stalled_ready);
+    thread::spawn(move || {
+        let _ = stalled_tx.send(stalled_client_until_server_drop(path, ready));
+    });
+    let path = socket_path.to_string_lossy().into_owned();
+    let done = Arc::clone(&good_done);
+    thread::spawn(move || {
+        let _ = good_tx.send(run_reflow_client(path));
+        done.store(true, Ordering::SeqCst);
+    });
+
+    runtime
+        .stop_after(Duration::from_secs(10))
+        .expect("arm loop deadline");
+    runtime
+        .run_until(|| {
+            stalled_ready.load(Ordering::SeqCst) && good_done.load(Ordering::SeqCst)
+        })
+        .expect("production loop");
+
+    good_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("good client reported")
+        .expect("good client must complete while another client stalls");
+    assert!(
+        stalled_rx.try_recv().is_err(),
+        "stalled client returned before the server dropped"
+    );
+
+    let snapshot = runtime.display().lifecycle();
+    assert_eq!(snapshot.clients_initialized, 2, "{snapshot:?}");
+    drop(runtime);
+
+    let reason = stalled_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("stalled client thread must terminate when the server drops");
+    assert!(!reason.is_empty(), "stalled client must observe the disconnect");
+}
+
+#[test]
+fn test_null_buffer_unmap_then_fresh_configure_on_remap() {
+    let display = WaylandDisplay::new(Some("rwm-unmap-remap".into())).expect("WaylandDisplay::new");
+    let socket_path = display.socket_path().expect("socket_path").to_path_buf();
+    let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
+
+    run_client_on_loop(
+        &mut runtime,
+        &socket_path,
+        Duration::from_secs(10),
+        Box::new(run_unmap_remap_client),
+    )
+    .expect("unmap/remap client");
+
+    wait_for_cleanup(&mut runtime, Instant::now() + Duration::from_secs(5), true)
+        .expect("unmap/remap cleanup");
+    let snapshot = runtime.display().lifecycle();
+    assert!(snapshot.surfaces_unmapped >= 1, "{snapshot:?}");
+    assert_eq!(snapshot.surfaces_mapped, 2, "{snapshot:?}");
 }
 
 #[test]
