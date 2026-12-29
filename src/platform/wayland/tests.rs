@@ -1932,7 +1932,7 @@ fn test_keyboard_focused_destroy_falls_back_in_insertion_order() {
         win_b.surface.destroy();
         client.sync().unwrap();
         loop {
-            client.queue.blocking_dispatch(&mut client.state).ok();
+            client.queue.blocking_dispatch(&mut client.state).expect("client dispatch");
         }
     });
 
@@ -1998,7 +1998,7 @@ fn test_keyboard_single_window_no_cycle() {
         client.attach_buffer(&win.surface).unwrap();
         client.sync().unwrap();
         loop {
-            client.queue.blocking_dispatch(&mut client.state).ok();
+            client.queue.blocking_dispatch(&mut client.state).expect("client dispatch");
         }
     });
 
