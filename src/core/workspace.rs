@@ -7,14 +7,13 @@
 //! Two sets are kept apart:
 //!
 //! * *Adopted* leaves are focusable members.  Adoption gives a new leaf focus
-//!   (adoption focus), and the stack orders them newest-focus-first.
+//!   (adoption focus).
 //! * *Tiled* leaves are the subset that lives in the layout tree and gets a
 //!   rectangle.  Tiling never changes focus, so a transient or floating leaf
 //!   can be adopted without reshaping the layout.
 //!
-//! Focus fallback follows the X11 `stack_order` policy: unmapping the focused
-//! member focuses the most recently used remaining member, not the last tree
-//! leaf.
+//! Focus cycling walks the stable insertion order (newest first).  The same
+//! order is used for fallback when the focused leaf is unmapped.
 
 use std::collections::HashSet;
 
@@ -29,8 +28,9 @@ pub struct Workspace {
     tiled: HashSet<LeafId>,
     /// Adopted leaves, tiled or not.
     members: HashSet<LeafId>,
-    /// Adopted leaves in focus recency order, most recent first.
-    stack: Vec<LeafId>,
+    /// Adopted leaves in creation order (newest first).  Stable: only
+    /// mutated by map/unmap; never reordered on focus or cycling.
+    insertion_order: Vec<LeafId>,
     focus: Option<LeafId>,
 }
 
@@ -45,7 +45,7 @@ impl Workspace {
         if !self.members.insert(id) {
             return false;
         }
-        self.touch(id);
+        self.insertion_order.insert(0, id);
         self.focus = Some(id);
         true
     }
@@ -76,24 +76,25 @@ impl Workspace {
         self.tile(id, area);
     }
 
-    /// Removes `id` entirely.  If it had focus, focus moves to the most
-    /// recently focused remaining member.  Returns false for unknown ids.
+    /// Removes `id` entirely.  If it had focus, focus moves to the first
+    /// remaining candidate in the stable insertion order.  Returns false for
+    /// unknown ids.
     pub fn unmap(&mut self, id: LeafId) -> bool {
         if !self.members.remove(&id) {
             return false;
         }
         self.untile(id);
-        self.stack.retain(|&member| member != id);
+        self.insertion_order.retain(|&member| member != id);
         if self.focus == Some(id) {
-            self.focus = choose_focus(None, self.stack.iter().map(|&member| (member, true)));
+            self.focus = choose_focus(None, self.insertion_order.iter().copied().map(|member| (member, true)));
         }
         true
     }
 
-    /// Focuses a member.  Returns false when `id` is not in the workspace.
+    /// Focuses a member without reordering the stable insertion order.
+    /// Returns false when `id` is not in the workspace.
     pub fn focus(&mut self, id: LeafId) -> bool {
         if self.members.contains(&id) {
-            self.touch(id);
             self.focus = Some(id);
             true
         } else {
@@ -101,25 +102,28 @@ impl Workspace {
         }
     }
 
-    /// Moves focus `delta` steps through the recency stack, wrapping around.
-    /// The target becomes most recent, so repeated steps alternate between
-    /// the two latest members, as Alt+Tab does.  Returns false when there is
-    /// no other member to move to.
+    /// Moves focus `delta` steps through the stable insertion order,
+    /// wrapping around.  Each step advances one position (positive delta)
+    /// or one position backwards (negative delta) without reordering the
+    /// candidate list — matching X11 `focusstack()` where dwm walks
+    /// `stack_order()` (insertion order) in place.
+    ///
+    /// When the current focus is not in the list (e.g. it was unmapped),
+    /// cycling picks the newest candidate for forward steps or the oldest
+    /// for backward steps.  Returns false when there is no other member
+    /// to move to.
     pub fn focus_step(&mut self, delta: i32) -> bool {
-        let len = self.stack.len();
+        let len = self.insertion_order.len();
         if len < 2 {
             return false;
         }
-        let current = self
-            .focus
-            .and_then(|id| self.stack.iter().position(|&member| member == id))
-            .unwrap_or(0);
-        let next = if delta >= 0 {
-            (current + 1) % len
-        } else {
-            (current + len - 1) % len
+        let Some(next) = crate::core::policy::focus_cycle_index(
+            &self.insertion_order, self.focus, delta,
+        ) else {
+            return false;
         };
-        self.focus(self.stack[next])
+        self.focus = Some(self.insertion_order[next]);
+        true
     }
 
     pub fn focused(&self) -> Option<LeafId> {
@@ -145,6 +149,11 @@ impl Workspace {
         self.members.is_empty()
     }
 
+    /// The stable insertion order (newest first).  For test assertions.
+    pub fn insertion_order(&self) -> Vec<LeafId> {
+        self.insertion_order.clone()
+    }
+
     /// Computes every tiled leaf's rectangle inside `area`, in tree order.
     pub fn layout(&self, area: Rect, gaps: &Gaps) -> Vec<(LeafId, Rect)> {
         let mut out = Vec::with_capacity(self.tiled.len());
@@ -152,11 +161,6 @@ impl Workspace {
             tree.layout(area, &self.tiled, gaps, &mut out);
         }
         out
-    }
-
-    fn touch(&mut self, id: LeafId) {
-        self.stack.retain(|&member| member != id);
-        self.stack.insert(0, id);
     }
 }
 
@@ -274,18 +278,20 @@ mod tests {
     }
 
     #[test]
-    fn unmap_falls_back_to_most_recently_focused_not_last_leaf() {
+    fn unmap_falls_back_to_first_remaining_candidate_in_insertion_order() {
         let mut ws = Workspace::new();
         ws.map(1, AREA);
         ws.map(2, AREA);
         ws.map(3, AREA);
         assert!(ws.focus(1));
         assert!(ws.unmap(1));
+        // insertion_order = [3, 2]; first remaining = 3.
         assert_eq!(ws.focused(), Some(3));
         assert!(ws.focus(2));
         ws.map(4, AREA);
         assert!(ws.unmap(4));
-        assert_eq!(ws.focused(), Some(2));
+        // insertion_order = [3, 2]; first remaining = 3.
+        assert_eq!(ws.focused(), Some(3));
     }
 
     #[test]
@@ -338,5 +344,149 @@ mod tests {
         assert!(ws.unmap(2));
         assert_eq!(ws.focused(), Some(1));
         assert_eq!(ws.layout(AREA, &no_gaps()), vec![(1, AREA)]);
+    }
+
+    // ── Focus cycling tests (stable insertion order) ─────────────────────
+
+    /// Forward cycling from newest (index 0): C→B→A→C.
+    #[test]
+    fn forward_focus_cycle_advances_newest_first() {
+        let mut ws = Workspace::new();
+        ws.map(1, AREA); // A
+        ws.map(2, AREA); // B
+        ws.map(3, AREA); // C (newest, index 0)
+        assert_eq!(ws.focused(), Some(3));
+
+        assert!(ws.focus_step(1)); assert_eq!(ws.focused(), Some(2)); // C→B
+        assert!(ws.focus_step(1)); assert_eq!(ws.focused(), Some(1)); // B→A
+        assert!(ws.focus_step(1)); assert_eq!(ws.focused(), Some(3)); // A→C (wrap)
+    }
+
+    /// Backward cycling from newest (index 0): C→A→B→C.
+    #[test]
+    fn backward_focus_cycle_wraps_correctly() {
+        let mut ws = Workspace::new();
+        ws.map(1, AREA);
+        ws.map(2, AREA);
+        ws.map(3, AREA);
+        assert_eq!(ws.focused(), Some(3));
+
+        assert!(ws.focus_step(-1)); assert_eq!(ws.focused(), Some(1)); // C→A
+        assert!(ws.focus_step(-1)); assert_eq!(ws.focused(), Some(2)); // A→B
+        assert!(ws.focus_step(-1)); assert_eq!(ws.focused(), Some(3)); // B→C (wrap)
+    }
+
+    /// Two windows alternate: A→B→A.
+    #[test]
+    fn two_window_alternate_cycle() {
+        let mut ws = Workspace::new();
+        ws.map(1, AREA);
+        ws.map(2, AREA);
+        assert_eq!(ws.focused(), Some(2));
+
+        assert!(ws.focus_step(1));  assert_eq!(ws.focused(), Some(1)); // 2→1
+        assert!(ws.focus_step(1));  assert_eq!(ws.focused(), Some(2)); // 1→2
+        assert!(ws.focus_step(-1)); assert_eq!(ws.focused(), Some(1)); // 2→1
+    }
+
+    /// Single window: focus_step returns false, focus unchanged.
+    #[test]
+    fn single_window_focus_step_noop() {
+        let mut ws = Workspace::new();
+        ws.map(42, AREA);
+        assert!(!ws.focus_step(1));
+        assert_eq!(ws.focused(), Some(42));
+        assert!(!ws.focus_step(-1));
+        assert_eq!(ws.focused(), Some(42));
+    }
+
+    /// Fallback after unmap picks first remaining candidate (insertion order).
+    #[test]
+    fn unmap_focused_picks_first_remaining_candidate() {
+        let mut ws = Workspace::new();
+        ws.map(1, AREA);
+        ws.map(2, AREA);
+        ws.map(3, AREA);
+        // insertion_order = [3, 2, 1]
+
+        // Unmap the focused C(3): fallback to first remaining = B(2).
+        assert!(ws.unmap(3));
+        assert_eq!(ws.focused(), Some(2));
+        assert_eq!(ws.insertion_order(), vec![2, 1]);
+
+        // Unmap focused B(2): fallback to first remaining = A(1).
+        assert!(ws.unmap(2));
+        assert_eq!(ws.focused(), Some(1));
+    }
+
+    /// The differentiating case: explicit focus to A then B, remove B → C
+    /// (first remaining candidate), NOT A (most recently focused before removal).
+    #[test]
+    fn explicit_focus_then_remove_picks_first_candidate_not_mru() {
+        let mut ws = Workspace::new();
+        ws.map(1, AREA); // A → insertion: [1]
+        ws.map(2, AREA); // B → insertion: [2, 1]
+        ws.map(3, AREA); // C → insertion: [3, 2, 1]
+        // insertion_order = [3(C), 2(B), 1(A)]
+
+        // Explicit focus to A (1): does not reorder insertion_order.
+        assert!(ws.focus(1));
+        assert_eq!(ws.focused(), Some(1));
+
+        // Explicit focus to B (2): does not reorder insertion_order.
+        assert!(ws.focus(2));
+        assert_eq!(ws.focused(), Some(2));
+
+        // insertion_order is still [3, 2, 1] — explicit focus doesn't touch it.
+        assert_eq!(ws.insertion_order(), vec![3, 2, 1]);
+
+        // Unmap B (2): B was focused, fallback to first remaining = C(3).
+        assert!(ws.unmap(2));
+        assert_eq!(ws.focused(), Some(3));
+        assert_eq!(ws.insertion_order(), vec![3, 1]);
+    }
+
+    /// Cycling from an explicitly-focused leaf that is not at index 0.
+    #[test]
+    fn cycle_from_middle_of_insertion_order() {
+        let mut ws = Workspace::new();
+        ws.map(1, AREA);
+        ws.map(2, AREA);
+        ws.map(3, AREA); // [3, 2, 1], focus=3
+
+        // Explicit focus to A(1) which is at index 2.
+        assert!(ws.focus(1));
+
+        // Forward from index 2: (2+1)%3 = 0 → C(3).
+        assert!(ws.focus_step(1));
+        assert_eq!(ws.focused(), Some(3));
+
+        // Backward from A(1) at index 2: (2+2)%3 = 1 → B(2).
+        assert!(ws.focus(1));
+        assert!(ws.focus_step(-1));
+        assert_eq!(ws.focused(), Some(2));
+    }
+
+    /// Cycling after focused leaf is unmapped (not in list):
+    /// forward cycles from newest (index 0), backward from oldest.
+    #[test]
+    fn cycle_after_focused_unmapped_falls_through() {
+        let mut ws = Workspace::new();
+        ws.map(1, AREA);
+        ws.map(2, AREA);
+        ws.map(3, AREA); // [3, 2, 1], focus=3
+
+        // Unmap focused C(3): fallback to B(2).
+        assert!(ws.unmap(3));
+        assert_eq!(ws.focused(), Some(2));
+
+        // C is gone, so 2 is at index 0.
+        // Forward from index 0: → A(1) at index 1.
+        assert!(ws.focus_step(1));
+        assert_eq!(ws.focused(), Some(1));
+
+        // Backward from index 1: (1+1)%2 = 0 → B(2).
+        assert!(ws.focus_step(-1));
+        assert_eq!(ws.focused(), Some(2));
     }
 }

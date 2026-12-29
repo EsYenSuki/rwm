@@ -13249,13 +13249,10 @@ impl Wm {
         if order.is_empty() {
             return Ok(());
         }
-        let next = match order.iter().position(|&w| w == sel) {
-            Some(idx) if d > 0 => (idx + 1) % order.len(),
-            Some(idx) => (idx + order.len() - 1) % order.len(),
-            // The current selection is hidden behind fullscreen (e.g. a tiled
-            // window selected before fullscreen was entered): start at the top.
-            None if d > 0 => 0,
-            None => order.len() - 1,
+        // The policy falls through when `sel` is hidden behind fullscreen
+        // (e.g. a tiled window selected before fullscreen was entered).
+        let Some(next) = crate::core::policy::focus_cycle_index(&order, Some(sel), d) else {
+            return Ok(());
         };
         let c = order[next];
         self.monitors[mi].sel = Some(c);

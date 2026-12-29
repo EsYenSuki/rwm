@@ -1783,15 +1783,24 @@ fn test_display_rejects_invalid_socket_names() {
 /// Three-window Alt+Tab cycling: focus cycles through A, B, C, then wraps
 /// back to A, matching X11 Alt+Tab behaviour (MRU touch alternates the
 /// two latest members).  Server state is verified at each step.
+///
+/// Insertion-order stepping through the stable candidate list, matching X11
+/// dwm's `focusstack()`.  With 3 windows [C(3), B(2), A(1)] in creation order,
+/// each Alt+Tab (FocusStack(+1)) advances the pointer one slot forward in the
+/// stable insertion order rather than alternating via MRU touch.
+///
+/// Injects Left Alt (XKB 64 = evdev 56), Shift (XKB 50) and Tab (XKB 23) via
+/// a private Wayland socket to verify real XKB→keysym→binding dispatch,
+/// through workspace.focus_step(), without MRU touches.
 #[test]
 fn test_keyboard_three_window_focus_cycling() {
     let display = WaylandDisplay::new(Some("rwm-3win-test".into()))
         .expect("WaylandDisplay::new");
     let socket_path = display.socket_path().expect("socket_path").to_path_buf();
     let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
-
     let path = socket_path.to_string_lossy().into_owned();
-    let client_thread = std::thread::spawn(move || {
+
+    std::thread::spawn(move || {
         let mut client = TestClient::connect(&path).unwrap();
         let win_a = client.create_window().unwrap();
         client.ack_latest(&win_a.xdg).unwrap();
@@ -1802,17 +1811,14 @@ fn test_keyboard_three_window_focus_cycling() {
         let win_c = client.create_window().unwrap();
         client.ack_latest(&win_c.xdg).unwrap();
         client.attach_buffer(&win_c.surface).unwrap();
-        client.ack_latest(&win_a.xdg).unwrap();
         client.sync().unwrap();
-        // Block — test drives the loop and injects input externally.
         loop {
             client.queue.blocking_dispatch(&mut client.state).ok();
         }
     });
 
-    // Wait for 3 toplevels with C (leaf 3) focused.
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut setup_ok = false;
+    let mut ok = false;
     while Instant::now() < deadline {
         for _ in 0..100 {
             let _ = runtime.dispatch_bounded(Duration::ZERO);
@@ -1820,50 +1826,200 @@ fn test_keyboard_three_window_focus_cycling() {
         if runtime.display().state().toplevel_count() >= 3
             && runtime.display().state().focused_leaf() == Some(3)
         {
-            setup_ok = true;
+            ok = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(setup_ok, "3 toplevels should map with focus on C (leaf 3)");
+    assert!(ok, "3 toplevels should map with focus on C (leaf 3)");
 
-    // Alt+Tab cycles through the stack with MRU touch.  With stack
-    // [C(3), B(2), A(1)] and focus on C, each Alt+Tab (FocusStack(1))
-    // touches the target making it MRU, so repeated steps alternate
-    // between the two latest members — this is X11 Alt+Tab behaviour.
+    // Forward cycle from C: C(3)→B(2)→A(1)→C(3).
     for i in 0..3 {
-        runtime.display_mut().key_input(108, true, i * 100 + 200);
+        runtime.display_mut().key_input(64, true, i * 100 + 200);
         runtime.display_mut().key_input(23, true, i * 100 + 201);
         runtime.display_mut().key_input(23, false, i * 100 + 202);
-        runtime.display_mut().key_input(108, false, i * 100 + 203);
+        runtime.display_mut().key_input(64, false, i * 100 + 203);
         for _ in 0..100 {
             let _ = runtime.dispatch_bounded(Duration::ZERO);
             std::thread::yield_now();
         }
-        if i == 0 {
-            assert_eq!(
-                runtime.display().state().focused_leaf(),
-                Some(2),
-                "step 0: C→B"
-            );
-        } else if i == 1 {
-            // MRU touch: B is now MRU, so next Alt+Tab cycles back to C.
-            assert_eq!(
-                runtime.display().state().focused_leaf(),
-                Some(3),
-                "step 1: B→C (MRU alternate)"
-            );
-        } else {
-            // C touched again, so next goes back to B.
-            assert_eq!(
-                runtime.display().state().focused_leaf(),
-                Some(2),
-                "step 2: C→B again"
-            );
-        }
+        let expected = [Some(2), Some(1), Some(3)][i as usize];
+        assert_eq!(
+            runtime.display().state().focused_leaf(),
+            expected,
+            "forward step {i}: cycle to {expected:?}"
+        );
     }
 
-    let _ = client_thread;
+    // Reverse cycle from C: C(3)→A(1)→B(2)→C(3).
+    for i in 0..3 {
+        runtime.display_mut().key_input(64, true, i * 200 + 300);
+        runtime.display_mut().key_input(50, true, i * 200 + 301);
+        runtime.display_mut().key_input(23, true, i * 200 + 302);
+        runtime.display_mut().key_input(23, false, i * 200 + 303);
+        runtime.display_mut().key_input(50, false, i * 200 + 304);
+        runtime.display_mut().key_input(64, false, i * 200 + 305);
+        for _ in 0..100 {
+            let _ = runtime.dispatch_bounded(Duration::ZERO);
+            std::thread::yield_now();
+        }
+        let expected = [Some(1), Some(2), Some(3)][i as usize];
+        assert_eq!(
+            runtime.display().state().focused_leaf(),
+            expected,
+            "reverse step {i}: cycle to {expected:?}"
+        );
+    }
+}
+
+fn alt_tab_left_alt(runtime: &mut WaylandRuntime, reverse: bool, time: u32) {
+    let display = runtime.display_mut();
+    display.key_input(64, true, time);
+    if reverse {
+        display.key_input(50, true, time + 1);
+    }
+    display.key_input(23, true, time + 2);
+    display.key_input(23, false, time + 3);
+    if reverse {
+        display.key_input(50, false, time + 4);
+    }
+    display.key_input(64, false, time + 5);
+    for _ in 0..100 {
+        let _ = runtime.dispatch_bounded(Duration::ZERO);
+        std::thread::yield_now();
+    }
+}
+
+/// Explicit focus A then B via Alt+Tab steps (insertion order [C, B, A]),
+/// then the client destroys focused B while C remains.  Fallback must pick
+/// C, the first remaining candidate in insertion order, not A (the most
+/// recently focused before B).
+#[test]
+fn test_keyboard_focused_destroy_falls_back_in_insertion_order() {
+    let display = WaylandDisplay::new(Some("rwm-destroy-fallback-test".into()))
+        .expect("WaylandDisplay::new");
+    let socket_path = display.socket_path().expect("socket_path").to_path_buf();
+    let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
+    let path = socket_path.to_string_lossy().into_owned();
+    let (destroy_tx, destroy_rx) = std::sync::mpsc::channel::<()>();
+
+    std::thread::spawn(move || {
+        let mut client = TestClient::connect(&path).unwrap();
+        let win_a = client.create_window().unwrap();
+        client.ack_latest(&win_a.xdg).unwrap();
+        client.attach_buffer(&win_a.surface).unwrap();
+        let win_b = client.create_window().unwrap();
+        client.ack_latest(&win_b.xdg).unwrap();
+        client.attach_buffer(&win_b.surface).unwrap();
+        let win_c = client.create_window().unwrap();
+        client.ack_latest(&win_c.xdg).unwrap();
+        client.attach_buffer(&win_c.surface).unwrap();
+        client.sync().unwrap();
+        destroy_rx.recv().unwrap();
+        win_b.top.destroy();
+        win_b.xdg.destroy();
+        win_b.surface.destroy();
+        client.sync().unwrap();
+        loop {
+            client.queue.blocking_dispatch(&mut client.state).ok();
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut ok = false;
+    while Instant::now() < deadline {
+        for _ in 0..100 {
+            let _ = runtime.dispatch_bounded(Duration::ZERO);
+        }
+        if runtime.display().state().toplevel_count() >= 3
+            && runtime.display().state().focused_leaf() == Some(3)
+        {
+            ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ok, "3 toplevels should map with focus on C (leaf 3)");
+
+    alt_tab_left_alt(&mut runtime, false, 100);
+    assert_eq!(runtime.display().state().focused_leaf(), Some(2), "C→B");
+    alt_tab_left_alt(&mut runtime, false, 200);
+    assert_eq!(runtime.display().state().focused_leaf(), Some(1), "B→A");
+    alt_tab_left_alt(&mut runtime, true, 300);
+    assert_eq!(runtime.display().state().focused_leaf(), Some(2), "A→B reverse");
+
+    destroy_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline
+        && runtime.display().lifecycle().toplevels_destroyed < 1
+    {
+        let _ = runtime.dispatch_bounded(Duration::ZERO);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        runtime.display().lifecycle().toplevels_destroyed >= 1,
+        "client should destroy focused B"
+    );
+    for _ in 0..100 {
+        let _ = runtime.dispatch_bounded(Duration::ZERO);
+    }
+    assert_eq!(
+        runtime.display().state().focused_leaf(),
+        Some(3),
+        "after focused B destroyed, C (first remaining in insertion order) is selected"
+    );
+}
+
+/// Alt+Tab with a single window must be a no-op: no other member to
+/// cycle to, so the key event is consumed but focus remains unchanged.
+#[test]
+fn test_keyboard_single_window_no_cycle() {
+    let display = WaylandDisplay::new(Some("rwm-1win-test".into()))
+        .expect("WaylandDisplay::new");
+    let socket_path = display.socket_path().expect("socket_path").to_path_buf();
+    let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
+    let path = socket_path.to_string_lossy().into_owned();
+
+    std::thread::spawn(move || {
+        let mut client = TestClient::connect(&path).unwrap();
+        let win = client.create_window().unwrap();
+        client.ack_latest(&win.xdg).unwrap();
+        client.attach_buffer(&win.surface).unwrap();
+        client.sync().unwrap();
+        loop {
+            client.queue.blocking_dispatch(&mut client.state).ok();
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut ok = false;
+    while Instant::now() < deadline {
+        for _ in 0..100 {
+            let _ = runtime.dispatch_bounded(Duration::ZERO);
+        }
+        if runtime.display().state().toplevel_count() >= 1
+            && runtime.display().state().focused_leaf() == Some(1)
+        {
+            ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ok, "1 toplevel should map");
+
+    // Alt+Tab with only 1 window: no-op.
+    runtime.display_mut().key_input(108, true, 500);
+    runtime.display_mut().key_input(23, true, 501);
+    runtime.display_mut().key_input(23, false, 502);
+    runtime.display_mut().key_input(108, false, 503);
+    for _ in 0..100 {
+        let _ = runtime.dispatch_bounded(Duration::ZERO);
+    }
+    assert_eq!(
+        runtime.display().state().focused_leaf(),
+        Some(1),
+        "single window: Alt+Tab no-op"
+    );
 }
 
 /// Wire-level keyboard test: Alt+Tab triggers xdg_toplevel activate state

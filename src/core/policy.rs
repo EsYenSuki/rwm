@@ -230,6 +230,38 @@ pub fn choose_focus<T: Copy + PartialEq>(
     first
 }
 
+/// Find the next index in `candidates` to cycle to from `current`.
+///
+/// When `current` is in the list, advance one position: forward (+1) for
+/// positive `direction` or backward (-1) for negative `direction`, wrapping
+/// around the list edges.
+///
+/// When `current` is not in the list (e.g. hidden behind fullscreen), pick
+/// the first candidate (index 0) for forward cycling or the last candidate
+/// for backward cycling — matching the X11 `focusstack()` semantics where
+/// a hidden selection starts from the top of the candidate stack.
+///
+/// Returns `None` for an empty list.
+pub fn focus_cycle_index<T: PartialEq>(
+    candidates: &[T],
+    current: Option<T>,
+    direction: i32,
+) -> Option<usize> {
+    let len = candidates.len();
+    if len == 0 {
+        return None;
+    }
+    let pos = current.and_then(|cur| candidates.iter().position(|c| *c == cur));
+    Some(match pos {
+        Some(idx) if direction > 0 => (idx + 1) % len,
+        Some(idx) => (idx + len - 1) % len,
+        // Current is hidden (e.g. behind fullscreen): start at the top for
+        // forward cycling or the bottom for backward cycling.
+        None if direction > 0 => 0,
+        None => len - 1,
+    })
+}
+
 // ── Fullscreen filtering policy ────────────────────────────────────────────
 
 /// Fullscreen windows on a monitor: list of (index, window_id) for
@@ -623,5 +655,61 @@ mod tests {
         assert_eq!(result1.len(), 2);
         assert_eq!(result1[0].1, 2);
         assert_eq!(result1[1].1, 3);
+    }
+
+    // ── focus_cycle_index tests ──────────────────────────────────────────
+
+    #[test]
+    fn focus_cycle_index_forward_advances_one_position() {
+        let cands = [1u64, 2, 3, 4];
+        assert_eq!(focus_cycle_index(&cands, Some(1), 1), Some(1));
+        assert_eq!(focus_cycle_index(&cands, Some(4), 1), Some(0)); // wrap
+    }
+
+    #[test]
+    fn focus_cycle_index_backward_advances_one_position() {
+        let cands = [1u64, 2, 3, 4];
+        assert_eq!(focus_cycle_index(&cands, Some(1), -1), Some(3)); // wrap
+        assert_eq!(focus_cycle_index(&cands, Some(4), -1), Some(2));
+    }
+
+    #[test]
+    fn focus_cycle_index_hidden_current_starts_top_or_bottom() {
+        let cands = [1u64, 2, 3, 4];
+        assert_eq!(focus_cycle_index(&cands, Some(99), 1), Some(0)); // forward from hidden
+        assert_eq!(focus_cycle_index(&cands, Some(99), -1), Some(3)); // backward from hidden
+    }
+
+    #[test]
+    fn focus_cycle_index_two_candidates_alternate() {
+        let cands = [1u64, 2];
+        assert_eq!(focus_cycle_index(&cands, Some(1), 1), Some(1));
+        assert_eq!(focus_cycle_index(&cands, Some(2), 1), Some(0));
+        // Backward: from index 1 → index 0, from index 0 → index 1
+        assert_eq!(focus_cycle_index(&cands, Some(2), -1), Some(0));
+        assert_eq!(focus_cycle_index(&cands, Some(1), -1), Some(1));
+    }
+
+    #[test]
+    fn focus_cycle_index_negative_direction_backwards() {
+        let cands = [1u64, 2, 3];
+        assert_eq!(focus_cycle_index(&cands, Some(3), -1), Some(1));
+        assert_eq!(focus_cycle_index(&cands, Some(2), -1), Some(0));
+        assert_eq!(focus_cycle_index(&cands, Some(1), -1), Some(2));
+    }
+
+    #[test]
+    fn focus_cycle_index_no_focus_falls_through() {
+        // No current focus: forward cycling goes to newest (index 0)
+        let cands = [1u64, 2, 3];
+        assert_eq!(focus_cycle_index(&cands, None, 1), Some(0));
+        assert_eq!(focus_cycle_index(&cands, None, -1), Some(2));
+    }
+
+    #[test]
+    fn focus_cycle_index_empty_list_is_none() {
+        let cands: [u64; 0] = [];
+        assert_eq!(focus_cycle_index(&cands, None, 1), None);
+        assert_eq!(focus_cycle_index(&cands, Some(1), -1), None);
     }
 }
