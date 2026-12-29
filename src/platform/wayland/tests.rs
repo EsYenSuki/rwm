@@ -804,6 +804,49 @@ fn run_two_client_scenario(socket_path: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Transient child of a mapped parent.  The child is focused and keeps the
+/// client-chosen (0,0) size; the parent keeps the full output.  Destroying the
+/// child returns focus and the full size to the parent.
+fn run_transient_client(socket_path: String) -> Result<(), String> {
+    let mut client = TestClient::connect(&socket_path)?;
+    let full = ToplevelSeen {
+        size: (1920, 1080),
+        activated: true,
+    };
+    let parent = client.create_window()?;
+    client.ack_latest(&parent.xdg)?;
+    client.attach_buffer(&parent.surface)?;
+
+    let surface = client.compositor.create_surface(&client.qh, ());
+    let xdg = client.wm_base.get_xdg_surface(&surface, &client.qh, ());
+    let top = xdg.get_toplevel(&client.qh, ());
+    top.set_parent(Some(&parent.top));
+    surface.commit();
+    client.sync()?;
+    let child = Window { surface, xdg, top };
+    client.ack_latest(&child.xdg)?;
+    client.attach_buffer(&child.surface)?;
+
+    let child_seen = toplevel_seen(&client, &child)?;
+    if child_seen != (ToplevelSeen { size: (0, 0), activated: true }) {
+        return Err(format!("transient child expected client geometry and focus, got {child_seen:?}"));
+    }
+    let parent_seen = toplevel_seen(&client, &parent)?;
+    if parent_seen != (ToplevelSeen { size: full.size, activated: false }) {
+        return Err(format!("parent expected full and idle under a transient child, got {parent_seen:?}"));
+    }
+
+    child.top.destroy();
+    child.xdg.destroy();
+    child.surface.destroy();
+    client.sync()?;
+    let parent_back = toplevel_seen(&client, &parent)?;
+    if parent_back != full {
+        return Err(format!("parent expected focus and full size after child destroy, got {parent_back:?}"));
+    }
+    Ok(())
+}
+
 type ClientFn<T> = Box<dyn FnOnce(String) -> Result<T, String> + Send>;
 
 /// Runs each client on a detached worker against the production loop.  The
@@ -1231,6 +1274,27 @@ fn test_stalled_client_is_abandoned_at_loop_deadline() {
         "stalled client held the loop for {:?}",
         start.elapsed()
     );
+}
+
+#[test]
+fn test_transient_child_keeps_client_geometry_and_focus_returns_to_parent() {
+    let display = WaylandDisplay::new(Some("rwm-transient".into())).expect("WaylandDisplay::new");
+    let socket_path = display.socket_path().expect("socket_path").to_path_buf();
+    let mut runtime = WaylandRuntime::new(display).expect("WaylandRuntime::new");
+
+    run_client_on_loop(
+        &mut runtime,
+        &socket_path,
+        Duration::from_secs(10),
+        Box::new(run_transient_client),
+    )
+    .expect("transient parent scenario");
+
+    wait_for_cleanup(&mut runtime, Instant::now() + Duration::from_secs(5), true)
+        .expect("transient cleanup");
+    let snapshot = runtime.display().lifecycle();
+    assert_eq!(snapshot.surfaces_mapped, 2, "{snapshot:?}");
+    assert_eq!(runtime.display().state().toplevel_count(), 0);
 }
 
 #[test]
