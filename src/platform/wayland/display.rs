@@ -1657,11 +1657,6 @@ impl WaylandDisplay {
         Ok(count)
     }
 
-    /// Flush pending wire events to all connected clients.
-    pub fn flush_clients(&mut self) {
-        let _ = self.display.flush_clients();
-    }
-
     pub(crate) fn dispatch_clients(&mut self) -> io::Result<usize> {
         self.display.dispatch_clients(&mut self.state)
     }

@@ -678,9 +678,8 @@ impl Harness {
             stop_horizontal,
             time,
         );
-        // Flush the server to write wire events to client sockets.
-        self.runtime.display_mut().flush_clients();
-        // Pump the runtime so that pending client requests are processed.
+        // Pump the runtime so that pending client requests are processed;
+        // WaylandDisplay::dispatch() internally flushes clients.
         let deadline = Instant::now() + Duration::from_millis(200);
         while Instant::now() < deadline {
             self.runtime.dispatch_bounded(Duration::ZERO);
@@ -1976,6 +1975,126 @@ fn finger_scroll_then_another_frame_has_separate_stop() {
     assert!(
         (seen3.axis_events[2].vertical_value - 3.0).abs() < 0.01,
         "value ≈ 3.0",
+    );
+
+    h.finish();
+}
+
+/// Axis delivered to the surface under the pointer (popup vs parent),
+/// keyboard focus unchanged by scroll or motion.
+///
+/// Uses the `grabbed_popup` fixture which maps a parent toplevel and a
+/// popup at compositor (64,64).  After the grab is released the popup
+/// remains mapped.  We exercise axis delivery from parent → popup → parent,
+/// verifying surface identity each time and that keyboard focus never
+/// changes.
+#[test]
+fn axis_delivered_to_popup_when_pointer_moved_across_popup_and_parent() {
+    let mut h = grabbed_popup("rwm-axis-popup-parent");
+
+    // After the grab release the popup is still mapped but the grab is gone.
+    // Keyboard focus should be on the parent (restored after grab).
+    // If it is still on the popup from the grab, that is fine — the point
+    // is that scroll/motion never changes it.
+    let seen0 = h.sync();
+    let kb_focus_before = seen0.keyboard_focus;
+    let parent_id = seen0.parent;
+    let popup_surf = seen0.popup_wl_surface;
+
+    // Track previous axis event count for delta checks (events accumulate).
+    let mut prev_axis = seen0.axis_events.len();
+
+    // --- Move pointer over the parent, wheel scroll ---
+    h.move_to(PRESS_POINT, 310);
+    h.axis(0, 60.0, 0.0, Some(1), None, false, false, 320);
+    let seen = h.sync();
+    let delta = seen.axis_events.len().saturating_sub(prev_axis);
+    prev_axis = seen.axis_events.len();
+
+    assert_eq!(delta, 1, "one wheel axis on parent surface");
+    let ax = &seen.axis_events[prev_axis - 1];
+    assert_eq!(ax.surface, Some(parent_id), "wheel axis delivered to parent");
+    assert_eq!(ax.source, 0, "source is Wheel");
+    assert_eq!(ax.vertical_discrete, 1, "v120 step = 1");
+
+    // Keyboard focus must not have changed due to the scroll.
+    assert_eq!(
+        seen.keyboard_focus,
+        kb_focus_before,
+        "keyboard focus unchanged after parent wheel scroll",
+    );
+    assert_eq!(
+        seen.popup_done,
+        0,
+        "popup not dismissed by axis on parent",
+    );
+
+    // --- Move pointer over the popup, finger scroll ---
+    h.move_to(POPUP_POINT, 330);
+    let seen_enter = h.sync();
+    assert_eq!(
+        seen_enter.enters.last().copied(),
+        Some((popup_surf, 16.0, 16.0)),
+        "pointer entered the popup at local (16,16)",
+    );
+
+    h.axis(1, 2.5, 0.0, None, None, false, false, 340);
+    let seen = h.sync();
+    // move_to doesn't inject axis events, so prev_axis is unchanged.
+    let delta = seen.axis_events.len().saturating_sub(prev_axis);
+    prev_axis = seen.axis_events.len();
+
+    assert_eq!(
+        delta,
+        1,
+        "one finger axis on popup surface",
+    );
+    let ax = &seen.axis_events[prev_axis - 1];
+    assert_eq!(
+        ax.surface,
+        Some(popup_surf),
+        "finger axis delivered to popup",
+    );
+    assert_eq!(ax.source, 1, "source is Finger");
+
+    // Keyboard focus must still not have changed.
+    assert_eq!(
+        seen.keyboard_focus,
+        kb_focus_before,
+        "keyboard focus unchanged after popup finger scroll",
+    );
+    assert_eq!(
+        seen.popup_done,
+        0,
+        "popup not dismissed by finger axis on popup",
+    );
+
+    // --- Move pointer back to parent, wheel stop ---
+    h.move_to(PRESS_POINT, 350);
+    h.axis(0, 0.001, 0.0, None, None, true, false, 360);
+    let seen = h.sync();
+    let delta = seen.axis_events.len().saturating_sub(prev_axis);
+    prev_axis = seen.axis_events.len();
+
+    assert_eq!(delta, 1, "one stop axis on parent surface");
+    let ax = &seen.axis_events[prev_axis - 1];
+    assert_eq!(
+        ax.surface,
+        Some(parent_id),
+        "stop axis delivered to parent",
+    );
+    assert!(ax.vertical_stop, "vertical stop on parent");
+
+    // Keyboard focus and popup state still unchanged.
+    assert_eq!(
+        seen.keyboard_focus,
+        kb_focus_before,
+        "keyboard focus unchanged after parent stop",
+    );
+    assert_eq!(
+        seen.popup_done,
+        0,
+        "popup not dismissed by stop on parent",
     );
 
     h.finish();
