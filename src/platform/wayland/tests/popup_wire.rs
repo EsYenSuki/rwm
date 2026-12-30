@@ -430,6 +430,9 @@ struct Seen {
     keyboard_enters: Vec<u32>,
     pointer_focus: Option<u32>,
     keyboard_focus: Option<u32>,
+    /// The negotiated `wl_pointer` version for this client socket
+    /// (typically 8–9 with Smithay).
+    pointer_version: u32,
     parent: u32,
     popup_wl_surface: u32,
     popup_done: usize,
@@ -550,6 +553,7 @@ fn snapshot(client: &TestClient, parent: Option<&Window>, popup: Option<&Popup>)
     let popup_wl_id = popup.map_or(0, |p| p.surface.id().protocol_id());
     let parent_id = parent.map_or(0, |w| w.surface.id().protocol_id());
     let kb_enters = client.state.keyboard_enters.clone();
+    let pointer_version = client.pointer.version();
     let fullscreen = parent
         .as_ref()
         .and_then(|w| client.state.toplevel_fullscreen.get(&w.top.id().protocol_id()))
@@ -563,6 +567,7 @@ fn snapshot(client: &TestClient, parent: Option<&Window>, popup: Option<&Popup>)
         keyboard_enters: kb_enters,
         pointer_focus: client.state.pointer_focus,
         keyboard_focus: client.state.keyboard_focus,
+        pointer_version,
         parent: parent_id,
         popup_wl_surface: popup_wl_id,
         popup_done: client
@@ -1761,6 +1766,8 @@ fn dismiss_grab_no_release_test(button: u32, name: &str) {
 // synthesised via the Harness.
 
 /// A wheel scroll (source=Wheel, v120) on an ordinary mapped surface.
+/// Verifies wl_pointer version ≥ 8: v120 events fire and legacy discrete
+/// is NOT used (axis_discrete deprecated-since="8").
 #[test]
 fn wheel_scroll_delivers_v120_to_pointer_focus() {
     let mut h = Harness::start("rwm-axis-wheel");
@@ -1774,6 +1781,14 @@ fn wheel_scroll_delivers_v120_to_pointer_focus() {
     h.axis(0, 360.0, 0.0, Some(360), None, false, false, 200);
     let seen = h.sync();
 
+    // Verify negotiated wl_pointer version ≥ 8, which determines
+    // that v120 fires and legacy axis_discrete does not.
+    assert!(
+        seen.pointer_version >= 8,
+        "wl_pointer version must be ≥ 8 (got {})",
+        seen.pointer_version,
+    );
+
     assert_eq!(
         seen.axis_events.len(),
         1,
@@ -1781,11 +1796,27 @@ fn wheel_scroll_delivers_v120_to_pointer_focus() {
     );
     let ax = &seen.axis_events[0];
     assert_eq!(ax.source, 0, "axis source is Wheel (0)");
+
+    // At v8+ the server sends axis_value120, NOT axis_discrete.
+    // axis_discrete is deprecated-since="8".
     assert_eq!(
-        ax.vertical_discrete, 360,
-        "vertical discrete (v120) steps = 360",
+        ax.vertical_v120, 360,
+        "vertical v120 = 360 at wl_pointer ≥ 8",
     );
-    assert_eq!(ax.horizontal_discrete, 0, "no horizontal discrete");
+    assert_eq!(
+        ax.horizontal_v120, 0,
+        "no horizontal v120",
+    );
+    // Legacy discrete must be zero — Smithay only sends axis_value120
+    // (not axis_discrete) for version ≥ 8 clients.
+    assert_eq!(
+        ax.vertical_discrete, 0,
+        "at v8+ discrete must be 0 (deprecated), v120 carries value",
+    );
+    assert_eq!(
+        ax.horizontal_discrete, 0,
+        "no horizontal discrete",
+    );
     // The surface that the pointer is over matches the mapped parent.
     let parent_id = seen.parent;
     assert_eq!(ax.surface, Some(parent_id), "axis delivered to pointer focus surface");
@@ -1838,7 +1869,8 @@ fn finger_scroll_delivers_smooth_value_and_stop() {
     h.finish();
 }
 
-/// Horizontal scroll with v120 discrete steps.
+/// Horizontal scroll with v120 values.
+/// Verifies v120 and discrete separation at wl_pointer ≥ 8.
 #[test]
 fn horizontal_scroll_delivers_discrete_steps() {
     let mut h = Harness::start("rwm-axis-horz");
@@ -1853,13 +1885,17 @@ fn horizontal_scroll_delivers_discrete_steps() {
     assert_eq!(seen.axis_events.len(), 1, "one axis event");
     let ax = &seen.axis_events[0];
     assert_eq!(ax.source, 0, "axis source is Wheel (0)");
-    assert_eq!(ax.horizontal_discrete, -120, "horizontal discrete = -120");
+    // At v8+ v120 carries the value, discrete is zero.
+    assert_eq!(ax.horizontal_v120, -120, "horizontal v120 = -120 at ≥ v8");
+    assert_eq!(ax.vertical_v120, 0, "no vertical v120");
+    assert_eq!(ax.horizontal_discrete, 0, "discrete = 0 at v8+ (deprecated)");
     assert_eq!(ax.vertical_discrete, 0, "no vertical discrete");
 
     h.finish();
 }
 
 /// Combined horizontal and vertical wheel scroll.
+/// Verifies both v120 fields populated and discrete = 0 at v8+.
 #[test]
 fn combined_wheel_scroll_includes_both_discrete() {
     let mut h = Harness::start("rwm-axis-combo");
@@ -1872,8 +1908,12 @@ fn combined_wheel_scroll_includes_both_discrete() {
 
     assert_eq!(seen.axis_events.len(), 1);
     let ax = &seen.axis_events[0];
-    assert_eq!(ax.vertical_discrete, 3, "vertical v120 = 3");
-    assert_eq!(ax.horizontal_discrete, -2, "horizontal v120 = -2");
+    // v120 values from axis_value120 at v8+.
+    assert_eq!(ax.vertical_v120, 3, "vertical v120 = 3");
+    assert_eq!(ax.horizontal_v120, -2, "horizontal v120 = -2");
+    // Legacy discrete must be 0 at v8+.
+    assert_eq!(ax.vertical_discrete, 0, "vertical discrete = 0 at v8+");
+    assert_eq!(ax.horizontal_discrete, 0, "horizontal discrete = 0 at v8+");
     assert!(
         (ax.vertical_value - 120.0).abs() < 0.01,
         "vertical raw value ≈ 120",
@@ -1909,7 +1949,8 @@ fn scroll_falls_to_pointer_focus_not_keyboard_focus() {
     assert_eq!(seen.axis_events.len(), 1);
     let ax = &seen.axis_events[0];
     assert_eq!(ax.source, 0, "source is Wheel");
-    assert_eq!(ax.vertical_discrete, 1, "v120 vertical = 1");
+    assert_eq!(ax.vertical_v120, 1, "v120 vertical = 1 at ≥ v8");
+    assert_eq!(ax.vertical_discrete, 0, "discrete = 0 at v8+");
     assert_eq!(
         ax.surface,
         Some(seen.parent),
@@ -1935,9 +1976,10 @@ fn discrete_scroll_events_are_separate_wire_events() {
 
     assert_eq!(seen.axis_events.len(), 3, "three separate axis events");
 
-    // All should have the same discrete value.
+    // All should have the same v120 value at wl_pointer ≥ 8.
     for (i, ax) in seen.axis_events.iter().enumerate() {
-        assert_eq!(ax.vertical_discrete, 1, "event {i} v120 = 1");
+        assert_eq!(ax.vertical_v120, 1, "event {i} v120 = 1");
+        assert_eq!(ax.vertical_discrete, 0, "event {i} discrete = 0 at v8+");
         assert_eq!(ax.source, 0, "event {i} source = Wheel");
     }
 
@@ -2015,7 +2057,8 @@ fn axis_delivered_to_popup_when_pointer_moved_across_popup_and_parent() {
     let ax = &seen.axis_events[prev_axis - 1];
     assert_eq!(ax.surface, Some(parent_id), "wheel axis delivered to parent");
     assert_eq!(ax.source, 0, "source is Wheel");
-    assert_eq!(ax.vertical_discrete, 1, "v120 step = 1");
+    assert_eq!(ax.vertical_v120, 1, "v120 step = 1 at v8+");
+    assert_eq!(ax.vertical_discrete, 0, "discrete = 0 at v8+");
 
     // Keyboard focus must not have changed due to the scroll.
     assert_eq!(
@@ -2096,6 +2139,52 @@ fn axis_delivered_to_popup_when_pointer_moved_across_popup_and_parent() {
         0,
         "popup not dismissed by stop on parent",
     );
+
+    h.finish();
+}
+
+/// Horizontal finger scroll with stop.
+/// Verifies v120 fields on horizontal axis and stop flag at wl_pointer ≥ 8.
+#[test]
+fn horizontal_finger_scroll_delivers_v120_and_stop() {
+    let mut h = Harness::start("rwm-axis-horz-finger");
+    h.ask(Cmd::Map);
+    h.move_to(PRESS_POINT, 100);
+    h.sync();
+
+    // Verify version ≥ 8.
+    assert!(
+        h.sync().pointer_version >= 8,
+        "wl_pointer version must be ≥ 8",
+    );
+
+    // Horizontal finger scroll.
+    h.axis(1, 0.0, 2.5, None, None, false, false, 200);
+    let seen = h.sync();
+
+    assert_eq!(seen.axis_events.len(), 1);
+    let ax = &seen.axis_events[0];
+    assert_eq!(ax.source, 1, "axis source is Finger (1)");
+    assert_eq!(
+        ax.horizontal_v120, 0,
+        "horizontal v120 is raw wl_fixed, not discrete",
+    );
+    assert!(
+        (ax.horizontal_value - 2.5).abs() < 0.01,
+        "horizontal finger value ≈ 2.5",
+    );
+    assert_eq!(ax.vertical_v120, 0, "no vertical v120");
+    assert_eq!(ax.vertical_discrete, 0, "no vertical discrete");
+    assert_eq!(ax.horizontal_discrete, 0, "discrete = 0 at v8+");
+
+    // Horizontal stop.
+    h.axis(1, 0.0, 0.001, None, None, false, true, 210);
+    let seen = h.sync();
+    assert_eq!(seen.axis_events.len(), 2);
+    let ax2 = &seen.axis_events[1];
+    assert!(ax2.horizontal_stop, "horizontal stop is recorded");
+    assert!(!ax2.vertical_stop, "vertical stop not set");
+    assert_eq!(ax2.vertical_discrete, 0, "discrete = 0 at v8+");
 
     h.finish();
 }

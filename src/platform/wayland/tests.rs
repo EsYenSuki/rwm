@@ -86,7 +86,14 @@ struct ClientState {
     pending_frame_source: u32,
     /// Buffered discrete values (horizontal, vertical) for the current
     /// pending axis event.
+    /// Discrete step values from `wl_pointer::axis_discrete` (v5–v7 only;
+    /// deprecated since v8).  Recorded separately from v120 so that v7 and
+    /// v8+ clients can be tested independently.
     pending_frame_discrete: (i32, i32),
+    /// High-resolution v120 values from `wl_pointer::axis_value120` (v8+).
+    /// Recorded separately from legacy discrete per the wl_pointer protocol:
+    /// axis_discrete since="5" deprecated-since="8", axis_value120 since="8".
+    pending_frame_v120: (i32, i32),
     /// Accumulated value for the current pending axis event on the
     /// horizontal axis (raw wl_fixed_t converted to f64).
     pending_frame_value_h: f64,
@@ -124,6 +131,8 @@ impl ClientState {
             source: self.pending_frame_source,
             horizontal_discrete: self.pending_frame_discrete.0,
             vertical_discrete: self.pending_frame_discrete.1,
+            horizontal_v120: self.pending_frame_v120.0,
+            vertical_v120: self.pending_frame_v120.1,
             horizontal_value: self.pending_frame_value_h,
             vertical_value: self.pending_frame_value_v,
             horizontal_stop: self.pending_frame_stop_h,
@@ -133,6 +142,7 @@ impl ClientState {
         });
         self.pending_frame_source = 0;
         self.pending_frame_discrete = (0, 0);
+        self.pending_frame_v120 = (0, 0);
         self.pending_frame_value_h = 0.0;
         self.pending_frame_value_v = 0.0;
         self.pending_frame_axis_h = 0;
@@ -156,13 +166,17 @@ struct PressSeen {
 struct AxisSeen {
     /// wl_pointer.source enum value (0=wheel, 1=finger, 2=continuous, 3=wheel tilt)
     source: u32,
-    /// Discrete scroll steps on horizontal axis (v120)
+    /// Discrete scroll steps from `axis_discrete` event (v5–v7 only; deprecated in v8).
     horizontal_discrete: i32,
-    /// Discrete scroll steps on vertical axis (v120)
+    /// Discrete scroll steps from `axis_discrete` event (v5–v7 only).
     vertical_discrete: i32,
-    /// Accumulated value on horizontal axis (raw wl_fixed_t)
+    /// High-resolution v120 value from `axis_value120` event (v8+).
+    horizontal_v120: i32,
+    /// High-resolution v120 value from `axis_value120` event (v8+).
+    vertical_v120: i32,
+    /// Accumulated value on horizontal axis (raw wl_fixed_t).
     horizontal_value: f64,
-    /// Accumulated value on vertical axis (raw wl_fixed_t)
+    /// Accumulated value on vertical axis (raw wl_fixed_t).
     vertical_value: f64,
     /// True if the horizontal axis has stopped
     horizontal_stop: bool,
@@ -472,6 +486,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for ClientState {
             wl_pointer::Event::AxisDiscrete {
                 axis, discrete, ..
             } => {
+                // axis_discrete since="5", deprecated-since="8".
+                // Smithay only sends this for clients at version < 8.
                 match axis {
                     WEnum::Value(wl_pointer::Axis::HorizontalScroll) => {
                         state.pending_frame_discrete.0 = discrete;
@@ -483,12 +499,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for ClientState {
                 }
             }
             wl_pointer::Event::AxisValue120 { axis, value120, .. } => {
+                // axis_value120 since="8".  Smithay sends v120 for clients
+                // at version ≥ 8 instead of axis_discrete.
                 match axis {
                     WEnum::Value(wl_pointer::Axis::HorizontalScroll) => {
-                        state.pending_frame_discrete.0 = value120;
+                        state.pending_frame_v120.0 = value120;
                     }
                     WEnum::Value(wl_pointer::Axis::VerticalScroll) => {
-                        state.pending_frame_discrete.1 = value120;
+                        state.pending_frame_v120.1 = value120;
                     }
                     _ => {}
                 }
