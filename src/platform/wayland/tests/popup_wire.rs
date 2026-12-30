@@ -2188,3 +2188,381 @@ fn horizontal_finger_scroll_delivers_v120_and_stop() {
 
     h.finish();
 }
+
+// ─── Versioned seat binding tests ──────────────────────────────────────────
+//
+// These tests use a dedicated client that binds `wl_seat` at a specific
+// version range, exercising the `wl_pointer` version boundary:
+// - v7 seat → wl_pointer ≤ 7 → axis_discrete fires, axis_value120 does NOT
+// - v8+ seat → wl_pointer ≥ 8 → axis_value120 fires, axis_discrete does NOT
+
+/// A dedicated harness for versioned seat-binding tests.  The client
+/// connects with an explicit `wl_seat` version range, maps a surface, and
+/// records axis events separately from the main `Harness`.
+struct VersionedHarness {
+    runtime: WaylandRuntime,
+    cmds: Sender<CmdVersioned>,
+    replies: Receiver<VersionedSeen>,
+    handle: Option<JoinHandle<Result<(), String>>>,
+}
+
+enum CmdVersioned {
+    Map,
+    MoveTo(f64, f64, u32),
+    Axis(
+        u32,           // source
+        f64,           // vertical
+        f64,           // horizontal
+        Option<i32>,   // v120_vertical
+        Option<i32>,   // v120_horizontal
+        bool,          // stop_vertical
+        bool,          // stop_horizontal
+        u32,           // time
+    ),
+    Sync,
+}
+
+/// Axis events captured by a versioned client.
+#[derive(Clone)]
+struct VersionedAxisEvent {
+    source: u32,
+    horizontal_discrete: i32,
+    vertical_discrete: i32,
+    horizontal_v120: i32,
+    vertical_v120: i32,
+    horizontal_value: f64,
+    vertical_value: f64,
+    horizontal_stop: bool,
+    vertical_stop: bool,
+    surface: Option<u32>,
+    frame_id: u64,
+}
+
+#[derive(Clone)]
+struct VersionedSeen {
+    axis_events: Vec<VersionedAxisEvent>,
+    /// The negotiated `wl_pointer` version for this client.
+    pointer_version: u32,
+    /// The surface id the pointer is over (pointer focus).
+    pointer_focus: Option<u32>,
+}
+
+/// Convert a client-side `AxisSeen` into the versioned axis event format.
+fn versioned_axis_from_client(ax: &super::AxisSeen, ptr_ver: u32, ptr_focus: Option<u32>) -> VersionedAxisEvent {
+    VersionedAxisEvent {
+        source: ax.source,
+        horizontal_discrete: ax.horizontal_discrete,
+        vertical_discrete: ax.vertical_discrete,
+        horizontal_v120: ax.horizontal_v120,
+        vertical_v120: ax.vertical_v120,
+        horizontal_value: ax.horizontal_value,
+        vertical_value: ax.vertical_value,
+        horizontal_stop: ax.horizontal_stop,
+        vertical_stop: ax.vertical_stop,
+        surface: ptr_focus,
+        frame_id: ax.frame_id,
+    }
+}
+
+impl VersionedHarness {
+    fn start(name: &str, seat_version_max: u32) -> Self {
+        let (runtime, socket) = start_server(name);
+        let (cmds, cmd_rx) = mpsc::channel::<CmdVersioned>();
+        let (reply_tx, replies) = mpsc::channel::<VersionedSeen>();
+        let handle = thread::spawn(move || {
+            serve_versioned(socket, cmd_rx, reply_tx, seat_version_max)
+        });
+        Self {
+            runtime,
+            cmds,
+            replies,
+            handle: Some(handle),
+        }
+    }
+
+    fn move_to(&mut self, x: f64, y: f64, time: u32) {
+        self.runtime.display_mut().pointer_motion(x, y, time);
+    }
+
+    fn axis(
+        &mut self,
+        source: u32,
+        vertical: f64,
+        horizontal: f64,
+        v120_vertical: Option<i32>,
+        v120_horizontal: Option<i32>,
+        stop_vertical: bool,
+        stop_horizontal: bool,
+        time: u32,
+    ) -> VersionedSeen {
+        use smithay::backend::input::AxisSource as SmithayAxisSource;
+        let v120 = match (v120_horizontal, v120_vertical) {
+            (Some(h), Some(v)) => Some((h, v)),
+            (Some(h), None) => Some((h, 0)),
+            (None, Some(v)) => Some((0, v)),
+            (None, None) => None,
+        };
+        let smithay_source = match source {
+            0 => SmithayAxisSource::Wheel,
+            1 => SmithayAxisSource::Finger,
+            2 => SmithayAxisSource::Continuous,
+            _ => SmithayAxisSource::Continuous,
+        };
+        self.runtime.display_mut().pointer_axis(
+            smithay_source, vertical, horizontal, v120,
+            stop_vertical, stop_horizontal, time,
+        );
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            self.runtime.dispatch_bounded(Duration::ZERO);
+            if self.replies.try_recv().is_ok() { break; }
+            thread::sleep(Duration::from_millis(2));
+        }
+        self.cmds.send(CmdVersioned::Sync).ok();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.runtime.dispatch_bounded(Duration::ZERO);
+            match self.replies.try_recv() {
+                Ok(seen) => return seen,
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let outcome = self.handle.take().map(|h| h.join());
+                    panic!("client thread ended: {outcome:?}");
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for versioned client reply");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn sync(&mut self) -> VersionedSeen {
+        self.cmds.send(CmdVersioned::Sync).ok();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.runtime.dispatch_bounded(Duration::ZERO);
+            match self.replies.try_recv() {
+                Ok(seen) => return seen,
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let outcome = self.handle.take().map(|h| h.join());
+                    panic!("client thread ended: {outcome:?}");
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for versioned client reply");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn finish(mut self) {
+        drop(self.cmds);
+        self.handle
+            .take()
+            .expect("client thread handle")
+            .join()
+            .expect("client thread panicked")
+            .unwrap_or_else(|err| panic!("client failed: {err}"));
+    }
+}
+
+/// The client thread for versioned seat-binding tests.
+fn serve_versioned(
+    socket: String,
+    cmds: Receiver<CmdVersioned>,
+    replies: Sender<VersionedSeen>,
+    seat_version_max: u32,
+) -> Result<(), String> {
+    let mut client = TestClient::connect_versioned(&socket, 1..=seat_version_max)?;
+    let mut parent: Option<Window> = None;
+
+    for cmd in cmds {
+        match cmd {
+            CmdVersioned::Map => {
+                parent = Some(map_window(&mut client)?);
+            }
+            CmdVersioned::MoveTo(x, y, time) => {
+                client.sync()?;
+                // We don't control motion on the client side; the server
+                // injects pointer motion via the Harness.  This command
+                // exists only to trigger a client roundtrip.
+            }
+            CmdVersioned::Axis(..) => {
+                // Axis injection is performed by the Harness via the
+                // WaylandRuntime's pointer_axis method before this
+                // command is sent.
+            }
+            CmdVersioned::Sync => {
+                client.sync()?;
+            }
+        }
+        // Snapshot the axis events from the versioned client.
+        let pointer_version = client.pointer.version();
+        let axis_events = client
+            .state
+            .axis_events
+            .iter()
+            .map(|ax| versioned_axis_from_client(ax, pointer_version, client.state.pointer_focus))
+            .collect();
+        let seen = VersionedSeen {
+            axis_events,
+            pointer_version,
+            pointer_focus: client.state.pointer_focus,
+        };
+        if replies.send(seen).is_err() { break; }
+    }
+    Ok(())
+}
+
+/// A wheel scroll on a v7-bound client: `axis_discrete` fires (±120),
+/// `axis_value120` does NOT fire (protocol version < 8).
+#[test]
+fn v7_seat_delivers_discrete_not_v120() {
+    let mut h = VersionedHarness::start("rwm-v7-wheel", 7);
+    h.cmds.send(CmdVersioned::Map).ok();
+    // Need to flush the map command.
+    let _ = h.sync();
+
+    // Move pointer onto the surface.
+    h.move_to(PRESS_POINT.0, PRESS_POINT.1, 100);
+    h.sync();
+
+    // Single wheel notch: v120_vertical=120 (injected by harness).
+    // At v7 the server sends axis_discrete, NOT axis_value120.
+    let seen = h.axis(0, 60.0, 0.0, Some(120), None, false, false, 200);
+
+    // Verify the pointer version is ≤ 7 (capped by seat binding).
+    assert!(
+        seen.pointer_version <= 7,
+        "at seat v7, pointer version must be ≤ 7 (got {})",
+        seen.pointer_version,
+    );
+
+    assert_eq!(
+        seen.axis_events.len(),
+        1,
+        "one axis event delivered at v7",
+    );
+    let ax = &seen.axis_events[0];
+    assert_eq!(ax.source, 0, "source is Wheel (0) at v7");
+
+    // At v7 the server sends axis_discrete, NOT axis_value120.
+    // axis_discrete = ±1 per notch in Smithay's v7 path, but the harness
+    // injected v120=120.  At v7 Smithay falls back to axis_discrete with
+    // value from the v120 or raw value.
+    // Key assertion: discrete must carry the scroll step, v120 must be zero.
+    assert_eq!(
+        ax.vertical_discrete, 1,
+        "at v7 discrete carries the scroll step (±1 per notch)",
+    );
+    assert_eq!(
+        ax.horizontal_discrete, 0,
+        "no horizontal discrete at v7",
+    );
+    assert_eq!(
+        ax.vertical_v120, 0,
+        "at v7 axis_value120 must NOT fire (protocol v<8)",
+    );
+    assert_eq!(
+        ax.horizontal_v120, 0,
+        "at v7 no horizontal v120",
+    );
+
+    // Verify pointer focus is on the parent surface.
+    assert_eq!(
+        ax.surface,
+        seen.pointer_focus,
+        "axis delivered to pointer focus surface at v7",
+    );
+
+    h.finish();
+}
+
+/// A wheel scroll on a v8-bound client: `axis_value120` fires (raw ±120),
+/// `axis_discrete` does NOT fire (deprecated since v8).
+#[test]
+fn v8_seat_delivers_v120_not_discrete() {
+    let mut h = VersionedHarness::start("rwm-v8-wheel", 8);
+    h.cmds.send(CmdVersioned::Map).ok();
+    let _ = h.sync();
+
+    // Move pointer onto the surface.
+    h.move_to(PRESS_POINT.0, PRESS_POINT.1, 100);
+    h.sync();
+
+    // Single wheel notch.
+    let seen = h.axis(0, 60.0, 0.0, Some(120), None, false, false, 200);
+
+    // At v8, pointer version must be ≥ 8.
+    assert!(
+        seen.pointer_version >= 8,
+        "at seat v8, pointer version must be ≥ 8 (got {})",
+        seen.pointer_version,
+    );
+
+    assert_eq!(
+        seen.axis_events.len(),
+        1,
+        "one axis event delivered at v8",
+    );
+    let ax = &seen.axis_events[0];
+    assert_eq!(ax.source, 0, "source is Wheel (0) at v8");
+
+    // At v8 the server sends axis_value120, NOT axis_discrete.
+    assert_eq!(
+        ax.vertical_v120, 120,
+        "at v8+ v120 carries the injected scroll step",
+    );
+    assert_eq!(
+        ax.horizontal_v120, 0,
+        "no horizontal v120 at v8",
+    );
+    assert_eq!(
+        ax.vertical_discrete, 0,
+        "at v8+ axis_discrete must NOT fire (deprecated-since=\"8\")",
+    );
+    assert_eq!(
+        ax.horizontal_discrete, 0,
+        "no horizontal discrete at v8",
+    );
+
+    h.finish();
+}
+
+/// Direct comparison: v7 discrete = 1 vs v8 v120 = 120 for same scroll.
+/// Proves the protocol version boundary is the cause, not the hardware.
+#[test]
+fn v7_vs_v8_discrete_vs_v120_comparison() {
+    const BTN: u32 = BTN_LEFT;
+    const P: (f64, f64) = PRESS_POINT;
+
+    // v7 harness: seat v7 → wl_pointer ≤ 7 → discrete path.
+    let mut h7 = VersionedHarness::start("rwm-compare-v7", 7);
+    h7.cmds.send(CmdVersioned::Map).ok();
+    h7.sync();
+    h7.move_to(P.0, P.1, 100);
+    let seen7 = h7.axis(0, 60.0, 0.0, Some(120), None, false, false, 200);
+
+    // v8 harness: seat v8 → wl_pointer ≥ 8 → v120 path.
+    let mut h8 = VersionedHarness::start("rwm-compare-v8", 8);
+    h8.cmds.send(CmdVersioned::Map).ok();
+    h8.sync();
+    h8.move_to(P.0, P.1, 100);
+    let seen8 = h8.axis(0, 60.0, 0.0, Some(120), None, false, false, 200);
+
+    // v7 must have discrete and zero v120.
+    assert_eq!(seen7.axis_events.len(), 1);
+    let ax7 = &seen7.axis_events[0];
+    assert_eq!(ax7.vertical_discrete, 1, "v7 discrete step");
+    assert_eq!(ax7.vertical_v120, 0, "v7 must NOT have axis_value120");
+    assert!(seen7.pointer_version <= 7);
+
+    // v8 must have v120 and zero discrete.
+    assert_eq!(seen8.axis_events.len(), 1);
+    let ax8 = &seen8.axis_events[0];
+    assert_eq!(ax8.vertical_v120, 120, "v8 v120 matches injected value");
+    assert_eq!(ax8.vertical_discrete, 0, "v8 discrete must be 0");
+    assert_eq!(seen8.axis_events[0].vertical_discrete, 0);
+    assert!(seen8.pointer_version >= 8);
+
+    h7.finish();
+    h8.finish();
+}

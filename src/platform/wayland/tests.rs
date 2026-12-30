@@ -782,6 +782,49 @@ impl TestClient {
         })
     }
 
+    /// Connects with an explicit `wl_seat` version range.  The negotiated
+    /// `wl_pointer` version will be ≤ `seat_max_version` because `wl_pointer`
+    /// is a child of `wl_seat` and cannot negotiate a higher version than the
+    /// seat itself was bound at.
+    pub fn connect_versioned(
+        socket_path: &str,
+        seat_version_range: std::ops::RangeInclusive<u32>,
+    ) -> Result<Self, String> {
+        let stream = UnixStream::connect(socket_path)
+            .map_err(|err| format!("connect {socket_path}: {err}"))?;
+        let conn = Connection::from_socket(stream)
+            .map_err(|err| format!("Connection::from_socket: {err}"))?;
+        let (globals, queue) = registry_queue_init::<ClientState>(&conn)
+            .map_err(|err| format!("registry_queue_init: {err}"))?;
+        let qh = queue.handle();
+        let compositor: wl_compositor::WlCompositor = globals
+            .bind(&qh, 1..=4, ())
+            .map_err(|err| format!("bind wl_compositor: {err}"))?;
+        let wm_base: xdg_wm_base::XdgWmBase = globals
+            .bind(&qh, 1..=6, ())
+            .map_err(|err| format!("bind xdg_wm_base: {err}"))?;
+        let wl_shm_global: wl_shm::WlShm = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|err| format!("bind wl_shm: {err}"))?;
+        let seat: wl_seat::WlSeat = globals
+            .bind(&qh, seat_version_range, ())
+            .map_err(|err| format!("bind wl_seat: {err}"))?;
+        let keyboard = seat.get_keyboard(&qh, ());
+        let pointer = seat.get_pointer(&qh, ());
+        Ok(Self {
+            queue,
+            state: ClientState::default(),
+            qh,
+            compositor,
+            wm_base,
+            seat,
+            keyboard,
+            pointer,
+            shm: Shm::from(wl_shm_global),
+            pools: Vec::new(),
+        })
+    }
+
     fn sync(&mut self) -> Result<(), String> {
         roundtrip(&mut self.queue, &mut self.state)
     }
