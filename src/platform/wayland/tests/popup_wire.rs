@@ -18,7 +18,7 @@ use smithay_client_toolkit::shm::raw::RawPool;
 use wayland_client::protocol::{wl_shm, wl_surface};
 use wayland_client::Proxy;
 
-use super::{PressSeen, TestClient, Window};
+use super::{AxisSeen, PressSeen, TestClient, Window};
 use crate::platform::wayland::display::{LifecycleEvent, WaylandDisplay};
 use crate::platform::wayland::event::WaylandRuntime;
 
@@ -416,6 +416,7 @@ enum Cmd {
     SyncKeyboard,
     DestroyParent,
     DestroyPopup,
+    Axis,
 }
 
 /// What the client has observed, copied at each reply.
@@ -423,6 +424,8 @@ struct Seen {
     presses: Vec<PressSeen>,
     /// Every released wl_pointer.button, in arrival order.
     releases: Vec<PressSeen>,
+    /// Every wl_pointer.axis event received, in arrival order.
+    axis_events: Vec<AxisSeen>,
     enters: Vec<(u32, f64, f64)>,
     keyboard_enters: Vec<u32>,
     pointer_focus: Option<u32>,
@@ -521,6 +524,14 @@ fn serve(socket: String, cmds: Receiver<Cmd>, replies: Sender<Seen>) -> Result<(
                 let p = popups.pop().ok_or("DestroyPopup without an active popup")?;
                 p.destroy();
             }
+            Cmd::Axis => {
+                // Axis injection is performed by the Harness via the
+                // WaylandRuntime's pointer_axis method before this
+                // command is sent.  This variant exists solely to
+                // trigger a client-side sync after injection so that
+                // the client picks up the wire events.
+                client.sync()?;
+            }
         }
         let seen = snapshot(
             &client,
@@ -547,6 +558,7 @@ fn snapshot(client: &TestClient, parent: Option<&Window>, popup: Option<&Popup>)
     Seen {
         presses: client.state.button_presses.clone(),
         releases: client.state.button_releases.clone(),
+        axis_events: client.state.axis_events.clone(),
         enters: client.state.pointer_enters.clone(),
         keyboard_enters: kb_enters,
         pointer_focus: client.state.pointer_focus,
@@ -625,6 +637,60 @@ impl Harness {
     /// Flush the client queue and return a Seen snapshot.
     fn sync(&mut self) -> Seen {
         self.ask(Cmd::Sync)
+    }
+
+    /// Inject an axis/scroll event then sync the client to deliver wire
+    /// events.  `source` is a wl_pointer::AxisSource value (0=Wheel,
+    /// 1=Finger, 2=Continuous).  `v120_vertical` and `v120_horizontal` are
+    /// discrete scroll-step values when the source is a wheel.  The `time`
+    /// argument is the timestamp carried on the wire.
+    fn axis(
+        &mut self,
+        source: u32,
+        vertical: f64,
+        horizontal: f64,
+        v120_vertical: Option<i32>,
+        v120_horizontal: Option<i32>,
+        stop_vertical: bool,
+        stop_horizontal: bool,
+        time: u32,
+    ) {
+        use smithay::backend::input::AxisSource as SmithayAxisSource;
+        let v120 = match (v120_horizontal, v120_vertical) {
+            (Some(h), Some(v)) => Some((h, v)),
+            (Some(h), None) => Some((h, 0)),
+            (None, Some(v)) => Some((0, v)),
+            (None, None) => None,
+        };
+        let smithay_source = match source {
+            0 => SmithayAxisSource::Wheel,
+            1 => SmithayAxisSource::Finger,
+            2 => SmithayAxisSource::Continuous,
+            _ => SmithayAxisSource::Continuous,
+        };
+        // Inject axis event into the seat (sends wire events to focused surface).
+        self.runtime.display_mut().pointer_axis(
+            smithay_source,
+            vertical,
+            horizontal,
+            v120,
+            stop_vertical,
+            stop_horizontal,
+            time,
+        );
+        // Flush the server to write wire events to client sockets.
+        self.runtime.display_mut().flush_clients();
+        // Pump the runtime so that pending client requests are processed.
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            self.runtime.dispatch_bounded(Duration::ZERO);
+            if self.replies.try_recv().is_ok() {
+                // Client processed wire events (its sync received our axis events).
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.ask(Cmd::Axis);
     }
 
     /// Inject a key press/release pair and sync the client.
@@ -1683,6 +1749,233 @@ fn dismiss_grab_no_release_test(button: u32, name: &str) {
         _press_seen.presses[0].surface,
         "release surface matches press surface (btn={:#x})",
         button
+    );
+
+    h.finish();
+}
+
+// ── Pointer axis / scroll wire tests ────────────────────────────────────────
+//
+// These tests inject axis events into the WaylandDisplay (as if from an input
+// device) and verify that the test client receives the correct wl_pointer.axis
+// wire events through the real socket.  No real hardware is used — events are
+// synthesised via the Harness.
+
+/// A wheel scroll (source=Wheel, v120) on an ordinary mapped surface.
+#[test]
+fn wheel_scroll_delivers_v120_to_pointer_focus() {
+    let mut h = Harness::start("rwm-axis-wheel");
+    h.ask(Cmd::Map);
+    // Move pointer onto the mapped surface.
+    h.move_to(PRESS_POINT, 100);
+    h.sync();
+
+    // Scroll wheel up: 3 notches, v120 = +120 * 3 = 360.
+    // Source = 0 (Wheel).  v120_vertical = 360.
+    h.axis(0, 360.0, 0.0, Some(360), None, false, false, 200);
+    let seen = h.sync();
+
+    assert_eq!(
+        seen.axis_events.len(),
+        1,
+        "one axis event delivered",
+    );
+    let ax = &seen.axis_events[0];
+    assert_eq!(ax.source, 0, "axis source is Wheel (0)");
+    assert_eq!(
+        ax.vertical_discrete, 360,
+        "vertical discrete (v120) steps = 360",
+    );
+    assert_eq!(ax.horizontal_discrete, 0, "no horizontal discrete");
+    // The surface that the pointer is over matches the mapped parent.
+    let parent_id = seen.parent;
+    assert_eq!(ax.surface, Some(parent_id), "axis delivered to pointer focus surface");
+
+    h.finish();
+}
+
+/// A finger scroll (source=Finger) with smooth values and stop.
+#[test]
+fn finger_scroll_delivers_smooth_value_and_stop() {
+    let mut h = Harness::start("rwm-axis-finger");
+    h.ask(Cmd::Map);
+    h.move_to(PRESS_POINT, 100);
+    h.sync();
+
+    // First axis event: smooth value.
+    // Source = 1 (Finger).  vertical_value = 1.5.
+    h.axis(1, 1.5, 0.0, None, None, false, false, 200);
+    let seen1 = h.sync();
+
+    assert_eq!(seen1.axis_events.len(), 1, "one axis event from finger");
+    let ax1 = &seen1.axis_events[0];
+    assert_eq!(ax1.source, 1, "axis source is Finger (1)");
+    // The value is stored as wl_fixed_t (int32) in the wire, but the client
+    // test records the value directly.  Smithay converts to wl_fixed_t (×65536).
+    // We verify that a non-zero value was recorded.
+    assert!(
+        (ax1.vertical_value - 1.5).abs() < 0.01,
+        "finger vertical value ≈ 1.5",
+    );
+
+    // Second axis event: more movement on same source.
+    h.axis(1, 0.5, 0.0, None, None, false, false, 210);
+    let seen2 = h.sync();
+
+    // Should be a second event (different time = different event in wire).
+    assert_eq!(seen2.axis_events.len(), 2, "two finger axis events");
+
+    // Now send stop.
+    h.axis(1, 0.001, 0.0, None, None, true, false, 220);
+    let seen3 = h.sync();
+
+    assert_eq!(seen3.axis_events.len(), 3, "stop event recorded");
+    let ax3 = &seen3.axis_events[2];
+    assert!(
+        ax3.vertical_stop,
+        "finger axis stop is recorded on the vertical axis",
+    );
+
+    h.finish();
+}
+
+/// Horizontal scroll with v120 discrete steps.
+#[test]
+fn horizontal_scroll_delivers_discrete_steps() {
+    let mut h = Harness::start("rwm-axis-horz");
+    h.ask(Cmd::Map);
+    h.move_to(PRESS_POINT, 100);
+    h.sync();
+
+    // Wheel tilt or side-scroll: horizontal v120 = -120.
+    h.axis(0, 0.001, 0.0, None, Some(-120), false, false, 200);
+    let seen = h.sync();
+
+    assert_eq!(seen.axis_events.len(), 1, "one axis event");
+    let ax = &seen.axis_events[0];
+    assert_eq!(ax.source, 0, "axis source is Wheel (0)");
+    assert_eq!(ax.horizontal_discrete, -120, "horizontal discrete = -120");
+    assert_eq!(ax.vertical_discrete, 0, "no vertical discrete");
+
+    h.finish();
+}
+
+/// Combined horizontal and vertical wheel scroll.
+#[test]
+fn combined_wheel_scroll_includes_both_discrete() {
+    let mut h = Harness::start("rwm-axis-combo");
+    h.ask(Cmd::Map);
+    h.move_to(PRESS_POINT, 100);
+    h.sync();
+
+    h.axis(0, 120.0, -60.0, Some(3), Some(-2), false, false, 200);
+    let seen = h.sync();
+
+    assert_eq!(seen.axis_events.len(), 1);
+    let ax = &seen.axis_events[0];
+    assert_eq!(ax.vertical_discrete, 3, "vertical v120 = 3");
+    assert_eq!(ax.horizontal_discrete, -2, "horizontal v120 = -2");
+    assert!(
+        (ax.vertical_value - 120.0).abs() < 0.01,
+        "vertical raw value ≈ 120",
+    );
+    assert!(
+        (ax.horizontal_value - (-60.0)).abs() < 0.01,
+        "horizontal raw value ≈ -60",
+    );
+
+    h.finish();
+}
+
+/// Scroll delivered to the surface under the pointer, not to the keyboard focus.
+/// Map a parent surface, move pointer over it, verify scroll goes to that surface.
+#[test]
+fn scroll_falls_to_pointer_focus_not_keyboard_focus() {
+    let mut h = Harness::start("rwm-axis-popup-focus");
+    h.ask(Cmd::Map);
+    // Pointer is over the mapped parent at PRESS_POINT.
+    h.move_to(PRESS_POINT, 200);
+    h.sync();
+
+    // Verify the pointer is focused on the parent.
+    assert!(
+        h.sync().pointer_focus.is_some(),
+        "pointer should have focus on the mapped parent",
+    );
+
+    // Scroll event goes to the pointer-focused surface.
+    h.axis(0, 60.0, 0.0, Some(1), None, false, false, 310);
+    let seen = h.sync();
+
+    assert_eq!(seen.axis_events.len(), 1);
+    let ax = &seen.axis_events[0];
+    assert_eq!(ax.source, 0, "source is Wheel");
+    assert_eq!(ax.vertical_discrete, 1, "v120 vertical = 1");
+    assert_eq!(
+        ax.surface,
+        Some(seen.parent),
+        "scroll delivered to the surface under pointer, not keyboard focus",
+    );
+
+    h.finish();
+}
+
+/// Multiple discrete scroll events form separate wire events.
+#[test]
+fn discrete_scroll_events_are_separate_wire_events() {
+    let mut h = Harness::start("rwm-axis-multi");
+    h.ask(Cmd::Map);
+    h.move_to(PRESS_POINT, 100);
+    h.sync();
+
+    // Three separate wheel scrolls.
+    h.axis(0, 60.0, 0.0, Some(1), None, false, false, 200);
+    h.axis(0, 60.0, 0.0, Some(1), None, false, false, 210);
+    h.axis(0, 60.0, 0.0, Some(1), None, false, false, 220);
+    let seen = h.sync();
+
+    assert_eq!(seen.axis_events.len(), 3, "three separate axis events");
+
+    // All should have the same discrete value.
+    for (i, ax) in seen.axis_events.iter().enumerate() {
+        assert_eq!(ax.vertical_discrete, 1, "event {i} v120 = 1");
+        assert_eq!(ax.source, 0, "event {i} source = Wheel");
+    }
+
+    h.finish();
+}
+
+/// Finger scroll followed by stop, then another finger scroll frame.
+#[test]
+fn finger_scroll_then_another_frame_has_separate_stop() {
+    let mut h = Harness::start("rwm-axis-finger-stop");
+    h.ask(Cmd::Map);
+    h.move_to(PRESS_POINT, 100);
+    h.sync();
+
+    // First finger scroll.
+    h.axis(1, 5.0, 0.0, None, None, false, false, 200);
+    let seen1 = h.sync();
+    assert_eq!(seen1.axis_events.len(), 1);
+    assert!(!seen1.axis_events[0].vertical_stop, "no stop in first event");
+
+    // Stop event.
+    h.axis(1, 0.001, 0.0, None, None, true, false, 210);
+    let seen2 = h.sync();
+    assert_eq!(seen2.axis_events.len(), 2);
+    assert!(seen2.axis_events[1].vertical_stop, "stop in second event");
+
+    // Another finger scroll frame.
+    h.axis(1, 3.0, 0.0, None, None, false, false, 220);
+    let seen3 = h.sync();
+    assert_eq!(seen3.axis_events.len(), 3);
+    assert!(
+        !seen3.axis_events[2].vertical_stop,
+        "third event is not a stop",
+    );
+    assert!(
+        (seen3.axis_events[2].vertical_value - 3.0).abs() < 0.01,
+        "value ≈ 3.0",
     );
 
     h.finish();

@@ -21,9 +21,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use smithay::backend::input::{ButtonState, KeyState};
+use smithay::backend::input::{ButtonState, KeyState, Axis as SmithayAxis, AxisSource as SmithayAxisSource};
 use smithay::input::keyboard::{FilterResult, Keycode, ModifiersState, XkbConfig};
-use smithay::input::pointer::{ButtonEvent, MotionEvent};
+use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent};
 use smithay::input::{Seat, SeatState};
 use smithay::output::Output;
 use smithay::utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER};
@@ -50,6 +50,15 @@ pub enum SeatInput {
     Key { keycode: Keycode, pressed: bool, time: u32 },
     PointerMotion { x: f64, y: f64, time: u32 },
     PointerButton { button: u32, pressed: bool, time: u32 },
+    PointerAxis {
+        source: u32,   // AxisSource enum value (wire-compatible)
+        vertical: f64,  // raw scroll value on vertical axis
+        horizontal: f64, // raw scroll value on horizontal axis
+        v120: Option<(i32, i32)>,
+        stop_vertical: bool,
+        stop_horizontal: bool,
+        time: u32,
+    },
 }
 
 /// Offset between a Linux evdev `KEY_*` code and its XKB keycode.
@@ -769,6 +778,47 @@ impl RwmState {
         let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
         let serial: smithay::utils::Serial = SERIAL_COUNTER.next_serial();
         pointer.button(self, &ButtonEvent { serial, time, button, state });
+        pointer.frame(self);
+    }
+
+    /// Pointer axis/scroll.  Axis events are delivered to the current pointer
+    /// focus (the surface under the cursor).  This does not affect keyboard
+    /// focus or selection; scroll is purely the pointer's concern.
+    pub fn pointer_axis(
+        &mut self,
+        source: SmithayAxisSource,
+        vertical: f64,
+        horizontal: f64,
+        v120: Option<(i32, i32)>,
+        stop_vertical: bool,
+        stop_horizontal: bool,
+        time: u32,
+    ) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let mut frame = AxisFrame::new(time).source(source);
+        if vertical != 0.0 {
+            frame = frame.value(SmithayAxis::Vertical, vertical);
+        }
+        if horizontal != 0.0 {
+            frame = frame.value(SmithayAxis::Horizontal, horizontal);
+        }
+        if let Some((h, v)) = v120 {
+            if h != 0 {
+                frame = frame.v120(SmithayAxis::Horizontal, h);
+            }
+            if v != 0 {
+                frame = frame.v120(SmithayAxis::Vertical, v);
+            }
+        }
+        if stop_vertical {
+            frame = frame.stop(SmithayAxis::Vertical);
+        }
+        if stop_horizontal {
+            frame = frame.stop(SmithayAxis::Horizontal);
+        }
+        pointer.axis(self, frame);
         pointer.frame(self);
     }
 
@@ -1522,6 +1572,31 @@ impl WaylandDisplay {
             SeatInput::PointerButton { button, pressed, time } => {
                 self.state.pointer_button(button, pressed, time)
             }
+            SeatInput::PointerAxis {
+                source,
+                vertical,
+                horizontal,
+                v120,
+                stop_vertical,
+                stop_horizontal,
+                time,
+            } => {
+                self.state.pointer_axis(
+                    if source == SmithayAxisSource::Finger as u32 {
+                        SmithayAxisSource::Finger
+                    } else if source == SmithayAxisSource::Wheel as u32 {
+                        SmithayAxisSource::Wheel
+                    } else {
+                        SmithayAxisSource::Continuous
+                    },
+                    vertical,
+                    horizontal,
+                    v120,
+                    stop_vertical,
+                    stop_horizontal,
+                    time,
+                )
+            }
         }
         if let Err(err) = self.display.flush_clients() {
             self.record_error("flush input", err);
@@ -1553,11 +1628,38 @@ impl WaylandDisplay {
         self.apply_input(SeatInput::PointerButton { button, pressed, time });
     }
 
+    /// Convenience wrapper: inject a pointer axis/scroll event.
+    pub fn pointer_axis(
+        &mut self,
+        source: SmithayAxisSource,
+        vertical: f64,
+        horizontal: f64,
+        v120: Option<(i32, i32)>,
+        stop_vertical: bool,
+        stop_horizontal: bool,
+        time: u32,
+    ) {
+        self.apply_input(SeatInput::PointerAxis {
+            source: source as u32,
+            vertical,
+            horizontal,
+            v120,
+            stop_vertical,
+            stop_horizontal,
+            time,
+        });
+    }
+
     /// Dispatch pending client requests and flush queued events.
     pub fn dispatch(&mut self) -> io::Result<usize> {
         let count = self.display.dispatch_clients(&mut self.state)?;
         self.display.flush_clients()?;
         Ok(count)
+    }
+
+    /// Flush pending wire events to all connected clients.
+    pub fn flush_clients(&mut self) {
+        let _ = self.display.flush_clients();
     }
 
     pub(crate) fn dispatch_clients(&mut self) -> io::Result<usize> {

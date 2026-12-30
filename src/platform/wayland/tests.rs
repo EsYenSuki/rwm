@@ -75,6 +75,31 @@ struct ClientState {
     button_presses: Vec<PressSeen>,
     /// Every released wl_pointer.button, in arrival order.
     button_releases: Vec<PressSeen>,
+    /// Every wl_pointer.axis event received, in arrival order.
+    axis_events: Vec<AxisSeen>,
+    /// Monotonically increasing frame counter.  Each new wl_pointer.frame
+    /// increments this, ensuring that axis events from different frames are
+    /// never accumulated into the same AxisSeen entry.
+    frame_id: u64,
+    /// Pending (uncommitted) axis event data for the current frame.
+    /// Events are only committed to `axis_events` on `frame`.
+    pending_frame_source: u32,
+    /// Buffered discrete values (horizontal, vertical) for the current
+    /// pending axis event.
+    pending_frame_discrete: (i32, i32),
+    /// Accumulated value for the current pending axis event on the
+    /// horizontal axis (raw wl_fixed_t converted to f64).
+    pending_frame_value_h: f64,
+    /// Accumulated value for the current pending axis event on the
+    /// vertical axis (raw wl_fixed_t converted to f64).
+    pending_frame_value_v: f64,
+    /// Which axis has data for horizontal (0=none, 1=has).
+    pending_frame_axis_h: u8,
+    /// Which axis has data for vertical (0=none, 2=has).
+    pending_frame_axis_v: u8,
+    /// Pending stop flags for the current frame.
+    pending_frame_stop_h: bool,
+    pending_frame_stop_v: bool,
     /// wl_surface protocol id the pointer is over, per the last enter/leave.
     pointer_focus: Option<u32>,
     /// `(surface, x, y)` for every wl_pointer.enter, in arrival order.
@@ -85,12 +110,69 @@ struct ClientState {
     keyboard_enters: Vec<u32>,
 }
 
+impl ClientState {
+    /// Flush any pending (uncommitted) axis event data into `axis_events`.
+    /// Called on `wl_pointer.frame` to finalize all wire events for the
+    /// current frame.  Also resets the pending state so the next frame
+    /// starts fresh.
+    fn flush_frame(&mut self) {
+        if self.pending_frame_axis_h == 0 && self.pending_frame_axis_v == 0 {
+            // No axis event for this frame.
+            return;
+        }
+        self.axis_events.push(AxisSeen {
+            source: self.pending_frame_source,
+            horizontal_discrete: self.pending_frame_discrete.0,
+            vertical_discrete: self.pending_frame_discrete.1,
+            horizontal_value: self.pending_frame_value_h,
+            vertical_value: self.pending_frame_value_v,
+            horizontal_stop: self.pending_frame_stop_h,
+            vertical_stop: self.pending_frame_stop_v,
+            surface: self.pointer_focus,
+            frame_id: self.frame_id,
+        });
+        self.pending_frame_source = 0;
+        self.pending_frame_discrete = (0, 0);
+        self.pending_frame_value_h = 0.0;
+        self.pending_frame_value_v = 0.0;
+        self.pending_frame_axis_h = 0;
+        self.pending_frame_axis_v = 0;
+        self.pending_frame_stop_h = false;
+        self.pending_frame_stop_v = false;
+    }
+}
+
 /// A pressed wl_pointer.button and the surface it was delivered to.
 #[derive(Clone, Copy, Debug)]
 struct PressSeen {
     serial: u32,
     button: u32,
     surface: Option<u32>,
+}
+
+/// A wl_pointer.axis event received by the test client.
+/// Values are the raw accumulated `wl_fixed_t` values (in 1/2^16) scaled to f64.
+#[derive(Clone, Debug)]
+struct AxisSeen {
+    /// wl_pointer.source enum value (0=wheel, 1=finger, 2=continuous, 3=wheel tilt)
+    source: u32,
+    /// Discrete scroll steps on horizontal axis (v120)
+    horizontal_discrete: i32,
+    /// Discrete scroll steps on vertical axis (v120)
+    vertical_discrete: i32,
+    /// Accumulated value on horizontal axis (raw wl_fixed_t)
+    horizontal_value: f64,
+    /// Accumulated value on vertical axis (raw wl_fixed_t)
+    vertical_value: f64,
+    /// True if the horizontal axis has stopped
+    horizontal_stop: bool,
+    /// True if the vertical axis has stopped
+    vertical_stop: bool,
+    /// wl_surface protocol id the pointer was over when this axis event arrived
+    surface: Option<u32>,
+    /// wl_pointer frame counter at the time this event was received,
+    /// used to distinguish events across frames.
+    frame_id: u64,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ClientState {
@@ -353,6 +435,67 @@ impl Dispatch<wl_pointer::WlPointer, ()> for ClientState {
                 } else {
                     state.button_releases.push(press);
                 }
+            }
+            wl_pointer::Event::AxisSource { axis_source, .. } => {
+                state.pending_frame_source = u32::from(WEnum::Value(axis_source));
+            }
+            wl_pointer::Event::Axis { axis, value, .. } => {
+                // Accumulate values per-axis.  We store horizontal and vertical
+                // separately so that a single frame can carry both axes.
+                match axis {
+                    WEnum::Value(wl_pointer::Axis::HorizontalScroll) => {
+                        state.pending_frame_value_h += value;
+                        if state.pending_frame_axis_h == 0 {
+                            state.pending_frame_axis_h = 1;
+                        }
+                    }
+                    WEnum::Value(wl_pointer::Axis::VerticalScroll) => {
+                        state.pending_frame_value_v += value;
+                        if state.pending_frame_axis_v == 0 {
+                            state.pending_frame_axis_v = 2;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            wl_pointer::Event::AxisStop { axis, .. } => {
+                match axis {
+                    WEnum::Value(wl_pointer::Axis::HorizontalScroll) => {
+                        state.pending_frame_stop_h = true;
+                    }
+                    WEnum::Value(wl_pointer::Axis::VerticalScroll) => {
+                        state.pending_frame_stop_v = true;
+                    }
+                    _ => {}
+                }
+            }
+            wl_pointer::Event::AxisDiscrete {
+                axis, discrete, ..
+            } => {
+                match axis {
+                    WEnum::Value(wl_pointer::Axis::HorizontalScroll) => {
+                        state.pending_frame_discrete.0 = discrete;
+                    }
+                    WEnum::Value(wl_pointer::Axis::VerticalScroll) => {
+                        state.pending_frame_discrete.1 = discrete;
+                    }
+                    _ => {}
+                }
+            }
+            wl_pointer::Event::AxisValue120 { axis, value120, .. } => {
+                match axis {
+                    WEnum::Value(wl_pointer::Axis::HorizontalScroll) => {
+                        state.pending_frame_discrete.0 = value120;
+                    }
+                    WEnum::Value(wl_pointer::Axis::VerticalScroll) => {
+                        state.pending_frame_discrete.1 = value120;
+                    }
+                    _ => {}
+                }
+            }
+            wl_pointer::Event::Frame => {
+                state.frame_id += 1;
+                state.flush_frame();
             }
             _ => {}
         }
